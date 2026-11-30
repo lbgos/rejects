@@ -1,7 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
-import { isMissedFixedTimeRun, isSameSchedule, nextScheduledRunAt } from "./Schedule.ts";
+import {
+  hasExpired,
+  isMissedFixedTimeRun,
+  isSameSchedule,
+  nextScheduledRunAt,
+  scheduleEndAt,
+} from "./Schedule.ts";
 
 const kyiv = DateTime.zoneMakeNamedUnsafe("Europe/Kyiv");
 
@@ -56,6 +62,60 @@ describe("scheduled task schedule calculation", () => {
         nextScheduledRunAt(daily, DateTime.makeUnsafe("2026-11-18T06:30:04Z"), kyiv)!,
       ),
     ).toBe("2026-11-19T06:30:00.000Z");
+  });
+
+  it.each([
+    [
+      "a fixed time before the end",
+      { type: "fixed_time", timeOfDay: "10:00" },
+      "2026-11-30T09:00:00Z",
+      "2026-11-30T08:00:00.000Z",
+    ],
+    [
+      "a fixed time at the end",
+      { type: "fixed_time", timeOfDay: "10:00" },
+      "2026-11-30T08:00:00Z",
+      "2026-11-30T08:00:00.000Z",
+    ],
+    [
+      "a fixed time after the end",
+      { type: "fixed_time", timeOfDay: "10:00" },
+      "2026-11-30T07:30:00Z",
+      null,
+    ],
+    [
+      "an interval after the end",
+      { type: "interval", everyMs: 3_600_000 },
+      "2026-11-30T07:30:00Z",
+      null,
+    ],
+    [
+      "a one-time run after the end",
+      { type: "once", runAt: "2026-12-01T00:00:00Z" },
+      "2026-11-30T12:00:00Z",
+      null,
+    ],
+    ["no end", { type: "interval", everyMs: 3_600_000 }, null, "2026-11-30T08:00:00.000Z"],
+  ] as const)("ends at the task's end: %s", (_name, schedule, expiresAt, expected) => {
+    const next = nextScheduledRunAt(
+      schedule,
+      DateTime.makeUnsafe("2026-11-30T07:00:00Z"),
+      kyiv,
+      expiresAt,
+    );
+    expect(next === null ? null : DateTime.formatIso(next)).toBe(expected);
+  });
+
+  it("a bare end date lasts through that day in the user's zone", () => {
+    expect(scheduleEndAt("2026-12-24", kyiv)).toBe("2026-12-24T21:59:59.999Z");
+    expect(scheduleEndAt("2026-12-24T18:00:00+02:00", kyiv)).toBe("2026-12-24T16:00:00.000Z");
+  });
+
+  it("an end has passed only after its instant", () => {
+    const end = "2026-11-30T12:00:00Z";
+    expect(hasExpired(end, DateTime.makeUnsafe("2026-11-30T12:00:00Z"))).toBe(false);
+    expect(hasExpired(end, DateTime.makeUnsafe("2026-11-30T12:00:01Z"))).toBe(true);
+    expect(hasExpired(null, DateTime.makeUnsafe("2030-01-01T00:00:00Z"))).toBe(false);
   });
 
   it("compares schedules structurally", () => {

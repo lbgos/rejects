@@ -63,6 +63,8 @@ import { TelegramDetail, telegramStatus } from "./TelegramDetail";
 import { rememberBackPage } from "../bots/backPage";
 import { EdgeSwipeBack } from "../bots/EdgeSwipeBack";
 import { YouNotes } from "../bots/BotOverlays";
+import { useAutomations } from "../automations/AutomationsScreen";
+import { activeCount } from "../automations/format";
 
 const FIELD_LABEL: Record<string, UiText> = {
   clientId: "Client ID",
@@ -257,6 +259,9 @@ export function ConnectionsScreen({
           {isMobile && page === null ? (
             <h1 className="truncate px-5 pt-1 pb-2 text-bot-title font-bold">{title}</h1>
           ) : null}
+          {page === null ? (
+            <AutomationsEntry environmentId={environmentId} visible={visible} />
+          ) : null}
           {/* Connect leads the page. Notes need no vault, so they are there while it loads. */}
           {home && state ? (
             <ConnectSection
@@ -354,6 +359,36 @@ export function ConnectionsScreen({
         />
       ) : null}
     </div>
+  );
+}
+
+/** The way to everything that runs on its own; it pushes the Automations page. */
+function AutomationsEntry({
+  environmentId,
+  visible,
+}: {
+  environmentId: EnvironmentId;
+  visible: boolean;
+}) {
+  const { automations } = useAutomations(environmentId, visible);
+  const navigate = useNavigate();
+  const { isMobile } = useSidebar();
+  return (
+    <Section>
+      <li data-ui-target="automations">
+        <Row
+          title={t("Automations")}
+          value={automations === null ? "" : activeCount(automations)}
+          onClick={() => {
+            rememberBackPage();
+            void navigate({
+              to: "/automations",
+              viewTransition: isMobile ? { types: ["bots-push"] } : false,
+            });
+          }}
+        />
+      </li>
+    </Section>
   );
 }
 

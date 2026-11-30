@@ -21,6 +21,7 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import {
+  isIsoWithOffset,
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
   ScheduledTaskUpsertSchedule,
@@ -698,6 +699,20 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
 });
 export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabilitiesResult.Type;
 
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** A last day, or an instant with its offset; checked by filter to keep the tool schema small. */
+const OrchestratorMcpScheduleEnd = TrimmedNonEmptyString.check(
+  Schema.makeFilter(
+    (value) =>
+      (ISO_DATE.test(value) && isIsoWithOffset(`${value}T00:00Z`)) ||
+      isIsoWithOffset(value) ||
+      "Expected YYYY-MM-DD or an ISO date and time with an offset.",
+  ),
+).annotate({
+  description: "Last day (YYYY-MM-DD, through its end) or ISO time with offset. null removes it.",
+});
+
 export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   projectId: OrchestratorMcpProjectTarget,
@@ -717,6 +732,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
         "Runs share one thread but each starts a fresh session. Unbound: the first run makes the thread.",
     }),
   ),
+  expires: Schema.optional(Schema.NullOr(OrchestratorMcpScheduleEnd)),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpScheduleTaskInput = typeof OrchestratorMcpScheduleTaskInput.Type;
@@ -782,6 +798,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   enabled: Schema.optional(Schema.Boolean),
   bindToCurrentThread: Schema.optional(Schema.Boolean),
   freshSession: Schema.optional(Schema.Boolean),
+  expires: Schema.optional(Schema.NullOr(OrchestratorMcpScheduleEnd)),
 });
 export type OrchestratorMcpUpdateScheduledTaskInput =
   typeof OrchestratorMcpUpdateScheduledTaskInput.Type;

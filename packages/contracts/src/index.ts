@@ -82,6 +82,7 @@ export * from "./botTemplates.ts";
 export * from "./zdr.ts";
 export * from "./botBridge.ts";
 export * from "./connections.ts";
+export * from "./automation.ts";
 export * from "./lab.ts";
 export * from "./telegram.ts";
 export * from "./voice.ts";

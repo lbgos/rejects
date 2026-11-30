@@ -493,6 +493,7 @@ export const UI_TARGETS = [
   "dictation",
   "notifications",
   "accounts",
+  "automations",
   "bots",
   "new_bot",
   "settings",

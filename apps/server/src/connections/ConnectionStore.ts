@@ -6,6 +6,7 @@ import {
   ConnectionAlert,
   type ConnectionKind,
   ConnectionSettings,
+  ConnectionWatchState,
   LoginRequest,
   MailSendRequest,
   type ThreadId,
@@ -38,6 +39,8 @@ export const ConnectionsFile = Schema.Struct({
   sends: Schema.optionalKey(Schema.Array(Schema.Unknown)),
   seen: Schema.Record(Schema.String, Schema.Array(Schema.String)),
   alerts: Schema.Array(Schema.Unknown),
+  /** The watcher's last poll per kind. */
+  watch: Schema.optionalKey(Schema.Record(Schema.String, ConnectionWatchState)),
 });
 type StoredFile = typeof ConnectionsFile.Type;
 
@@ -50,6 +53,7 @@ export interface ConnectionsFileState {
   readonly sends: ReadonlyArray<MailSendRequest>;
   readonly seen: Readonly<Record<string, ReadonlyArray<string>>>;
   readonly alerts: ReadonlyArray<ConnectionAlert>;
+  readonly watch: Readonly<Partial<Record<ConnectionKind, ConnectionWatchState>>>;
 }
 export type ConnectionsFile = ConnectionsFileState;
 const isAlert = Schema.is(ConnectionAlert);
@@ -69,6 +73,7 @@ const emptyConnectionsFile: ConnectionsFile = {
   sends: [],
   seen: {},
   alerts: [],
+  watch: {},
 };
 
 const fromStored = (stored: StoredFile): ConnectionsFile => ({
@@ -84,6 +89,9 @@ const fromStored = (stored: StoredFile): ConnectionsFile => ({
   sends: (stored.sends ?? []).flatMap((row) => Option.toArray(decodeSend(row))),
   seen: Object.fromEntries(Object.entries(stored.seen).filter(([kind]) => isConnectionKind(kind))),
   alerts: stored.alerts.filter(isAlert),
+  watch: Object.fromEntries(
+    Object.entries(stored.watch ?? {}).filter(([kind]) => isConnectionKind(kind)),
+  ),
 });
 
 const decodeFile = Schema.decodeUnknownOption(Schema.fromJsonString(ConnectionsFile));

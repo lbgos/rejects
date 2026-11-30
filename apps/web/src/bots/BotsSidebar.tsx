@@ -1,5 +1,12 @@
 import { EnvironmentId } from "@t3tools/contracts";
-import { SearchIcon, SettingsIcon, SquarePenIcon, UserIcon, XIcon } from "lucide-react";
+import {
+  CalendarClockIcon,
+  SearchIcon,
+  SettingsIcon,
+  SquarePenIcon,
+  UserIcon,
+  XIcon,
+} from "lucide-react";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { useState } from "react";
 import { isElectron } from "../env";
@@ -88,6 +95,15 @@ export function BotsSidebar() {
             onClick={() => {
               noteTabSwitch("sidebar", "you");
               void navigate({ to: "/connections", viewTransition: BOT_TAB_TRANSITION });
+            }}
+          />
+          <SidebarUtilityItem
+            icon={<CalendarClockIcon />}
+            label={t("Automations")}
+            uiTarget="automations"
+            onClick={() => {
+              noteTabSwitch("sidebar", "automations");
+              void navigate({ to: "/automations", viewTransition: BOT_TAB_TRANSITION });
             }}
           />
           <SidebarUtilityItem

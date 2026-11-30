@@ -144,6 +144,8 @@ export function UiSpotlight() {
     if (tip.target === "dictation") {
       if (chat) void navigate({ to: "/$environmentId/$threadId", params: chat });
     } else if (tip.target === "notifications") void navigate({ to: "/settings/general" });
+    // On a phone Automations is the first row of You.
+    else if (tip.target === "automations" && phone) void navigate({ to: "/connections" });
     else if (phone) void navigate({ to: "/bots", search: { thread: undefined } });
     else setOpen(true);
   };

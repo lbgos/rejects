@@ -146,6 +146,7 @@ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingEr
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import { scheduleEndAt, scheduleTimeZone } from "../scheduledTasks/Schedule.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
@@ -1271,6 +1272,14 @@ function timelineItemsWithinBudget(
 
 const make = Effect.gen(function* () {
   const bots = yield* Effect.serviceOption(BotStore.BotStore);
+  // A bare date is a day in the user's zone, as fixed-time schedules are.
+  const scheduleEnd = (expires: string | null) =>
+    expires === null
+      ? Effect.succeed(null)
+      : Option.match(bots, {
+          onNone: () => Effect.succeed(scheduleTimeZone(undefined)),
+          onSome: (store) => Effect.map(store.timeZone, scheduleTimeZone),
+        }).pipe(Effect.map((zone) => scheduleEndAt(expires, zone)));
   const memory = yield* Effect.serviceOption(BotMemoryStore.BotMemoryStore);
   const SIMILAR_MIN = 0.35;
   const notifications = yield* Effect.serviceOption(BotNotifications.BotNotifications);
@@ -2577,6 +2586,7 @@ const make = Effect.gen(function* () {
         .replace(/[\uD800-\uDBFF]$/, "");
       const title = input.title ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");
       const upsertInput: ScheduledTaskUpsertInput = {
+        ...(input.expires === undefined ? {} : { expiresAt: yield* scheduleEnd(input.expires) }),
         title,
         prompt: input.prompt,
         enabled: input.enabled ?? true,
@@ -2698,6 +2708,7 @@ const make = Effect.gen(function* () {
             ? existing.workspaceStrategy
             : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
         const upsertInput: ScheduledTaskUpsertInput = {
+          ...(input.expires === undefined ? {} : { expiresAt: yield* scheduleEnd(input.expires) }),
           id: existing.id,
           title: input.title ?? existing.title,
           prompt: input.prompt ?? existing.prompt,

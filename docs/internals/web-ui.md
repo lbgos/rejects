@@ -48,8 +48,9 @@ dark appearance; light appearance keeps its own look whole. On the default theme
 `primary` and `message`; a named theme (`data-theme-id`) keeps its own and gets the rest on top,
 with links in the text colour, since a theme's accent is not always readable as text.
 The rest is the `bot-unread` token and paint on elements that carry a `data-holiday-*` attribute:
-`data-holiday-string` (a solid top bar: chat header, sidebar header), `data-holiday-stars` (the
-time label), `data-holiday-dot` (typing dots) and `HolidayWreath` (empty chat). Keep these
+`data-holiday-string` (a solid top bar: chat header, sidebar header, Automations), `data-holiday-stars`
+(the time label), `data-holiday-dot` (typing dots, the Automations `live` dot) and `HolidayWreath`
+(empty chat). Keep these
 attributes when refactoring those elements; a new screen needs nothing unless it uses a colour
 literal. Nothing animates.
 

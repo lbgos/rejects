@@ -46,7 +46,15 @@ export function setUiLanguageChoice(choice: UiLanguageChoice) {
 export const uiLocales: ReadonlyArray<string> = uiLanguage === "en" ? [] : [uiLanguage];
 
 export function t(text: UiText, values?: Readonly<Record<string, string | number>>): string {
-  const template: string = uiLanguage === "uk" ? UK[text] : uiLanguage === "ru" ? RU[text] : text;
+  return tIn(uiLanguage, text, values);
+}
+
+export function tIn(
+  language: UiLanguage,
+  text: UiText,
+  values?: Readonly<Record<string, string | number>>,
+): string {
+  const template: string = language === "uk" ? UK[text] : language === "ru" ? RU[text] : text;
   return values === undefined
     ? template
     : template.replace(/\{(\w+)\}/g, (match, key: string) =>

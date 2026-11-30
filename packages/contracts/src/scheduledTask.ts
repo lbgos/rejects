@@ -52,7 +52,7 @@ const YEAR_0000 = Date.parse("0000-01-01T00:00:00Z");
 const YEAR_10000 = Date.parse("+010000-01-01T00:00:00Z");
 
 /** Date.parse rolls impossible days like Feb 30 into the next month, so check the day too. */
-function isIsoWithOffset(value: string): boolean {
+export function isIsoWithOffset(value: string): boolean {
   const match = ISO_WITH_OFFSET.exec(value);
   // The server stores UTC, which must stay a four-digit year to decode again.
   const time = Date.parse(value);
@@ -241,6 +241,8 @@ export function scheduledTaskThreadMode(
   return task.threadMode ?? (task.threadId === null ? "new_thread" : "continue");
 }
 
+export const SCHEDULED_TASK_OUTPUT_MAX = 500;
+
 /** What a task's `lastRunError` holds when its time passed while the server was down. */
 export const SCHEDULED_TASK_MISSED_RUN =
   "Missed a scheduled run because the server was not running at that time.";
@@ -268,6 +270,10 @@ export const ScheduledTask = Schema.Struct({
   lastRunError: Schema.NullOr(Schema.String),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
+  /** No run starts after this instant; a webhook request after it is skipped. */
+  expiresAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  /** The final reply of the last run that succeeded, cut to `SCHEDULED_TASK_OUTPUT_MAX` chars. */
+  lastRunOutput: Schema.optional(Schema.NullOr(Schema.String)),
   /** Why the task cannot run regardless of `enabled`, such as a managed policy refusing webhooks. */
   blockedByPolicy: Schema.optionalKey(Schema.String),
 });
@@ -303,6 +309,8 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   createdBy: Schema.optional(OrchestrationV2Actor),
   creationSource: Schema.optional(OrchestrationV2CreationSource),
+  /** Omitted: keep the stored end. Null: no end. */
+  expiresAt: Schema.optional(Schema.NullOr(IsoDateTime)),
 });
 export type ScheduledTaskUpsertInput = typeof ScheduledTaskUpsertInput.Type;
 

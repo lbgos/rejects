@@ -103,7 +103,7 @@ export const BotFilesToolkit = Toolkit.make(
     .annotate(Tool.Destructive, false),
   Tool.make("show_ui", {
     description:
-      "Highlight a place in the app for the user, with `text` as a one-sentence tip in the chat language; they dismiss it. On a phone they get a Show button when the place is on another screen. Targets: dictation (the microphone in the message box: tap and speak instead of typing), notifications (this device's bot notifications in Settings), accounts (the You page, where connected accounts show), bots (the bot list), new_bot (the button that makes a bot), settings. Several calls in one reply show one after another.",
+      "Highlight a place in the app for the user, with `text` as a one-sentence tip in the chat language; they dismiss it. On a phone they get a Show button when the place is on another screen. Targets: dictation (the microphone in the message box: tap and speak instead of typing), notifications (this device's bot notifications in Settings), accounts (the You page, where connected accounts show), automations (every schedule and mail watcher, to pause or run one), bots (the bot list), new_bot (the button that makes a bot), settings. Several calls in one reply show one after another.",
     parameters: ShowUiInput,
     success: Schema.Struct({ shown: UiTarget, next: Schema.String }),
     failure: OrchestratorMcpFailure,
