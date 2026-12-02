@@ -89,6 +89,12 @@ const learnRow = (row: StoredLearnRow): LearnRow => ({ ...row, forwarded: row.fo
 
 const REPLY_WINDOW_MS = 30 * 60_000;
 
+interface LearnCursor {
+  readonly at: string;
+  readonly chatId: number;
+  readonly messageId: number;
+}
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const memory = yield* Memory.BotMemoryStore;
@@ -134,16 +140,18 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const ownerRows = (botThreadId: ThreadId, since: string) => sql<StoredLearnRow>`
+  /** Owner messages after the cursor; one second can hold several, so the order is (at, chat, id). */
+  const ownerRows = (botThreadId: ThreadId, since: LearnCursor) => sql<StoredLearnRow>`
     SELECT m.chat_id AS "chatId", c.title AS "chatTitle", c.kind AS "chatKind",
       m.message_id AS "messageId", m.at, m.sender, m.sender_name AS "senderName", m.text,
       m.reply_to AS "replyTo", m.forwarded
     FROM tg_messages m
     JOIN tg_chats c ON c.bot_thread_id = m.bot_thread_id AND c.chat_id = m.chat_id
     WHERE m.bot_thread_id = ${botThreadId} AND m.sender = 'owner' AND m.deleted = 0
-      AND c.mode != 'off' AND m.at > ${since}
+      AND m.forwarded = 0 AND c.mode != 'off'
+      AND (m.at, m.chat_id, m.message_id) > (${since.at}, ${since.chatId}, ${since.messageId})
     GROUP BY m.chat_id, m.message_id
-    ORDER BY m.at, m.message_id
+    ORDER BY m.at, m.chat_id, m.message_id
     LIMIT ${LEARN_BATCH * LEARN_CALLS}
   `;
 
@@ -185,10 +193,19 @@ const make = Effect.gen(function* () {
     let proposed = 0;
     let refused = 0;
     let calls = 0;
-    const since =
-      (yield* sql<{ readonly learnedAt: string | null }>`
-        SELECT learned_at AS "learnedAt" FROM tg_learn WHERE bot_thread_id = ${botThreadId}
-      `)[0]?.learnedAt ?? "";
+    const stored = (yield* sql<{
+      readonly at: string | null;
+      readonly chatId: number | null;
+      readonly messageId: number | null;
+    }>`
+      SELECT learned_at AS at, learned_chat AS "chatId", learned_message AS "messageId"
+      FROM tg_learn WHERE bot_thread_id = ${botThreadId}
+    `)[0];
+    const since: LearnCursor = {
+      at: stored?.at ?? "",
+      chatId: stored?.chatId ?? 0,
+      messageId: stored?.messageId ?? 0,
+    };
     const rows = (yield* ownerRows(botThreadId, since)).map(learnRow);
     for (let start = 0; start < rows.length; start += LEARN_BATCH) {
       const batch = rows.slice(start, start + LEARN_BATCH);
@@ -204,9 +221,12 @@ const make = Effect.gen(function* () {
       if (notes.length + waiting >= BOT_MEMORY_NOTES_MAX - LEARN_NOTES_MARGIN) break;
       const context = yield* contextRows(botThreadId, batch);
       const messages = learnMessages(batch, context);
+      const last = batch.at(-1)!;
       const advance = sql`
-        INSERT INTO tg_learn (bot_thread_id, learned_at) VALUES (${botThreadId}, ${batch.at(-1)!.at})
-        ON CONFLICT (bot_thread_id) DO UPDATE SET learned_at = excluded.learned_at
+        INSERT INTO tg_learn (bot_thread_id, learned_at, learned_chat, learned_message)
+        VALUES (${botThreadId}, ${last.at}, ${last.chatId}, ${last.messageId})
+        ON CONFLICT (bot_thread_id) DO UPDATE SET learned_at = excluded.learned_at,
+          learned_chat = excluded.learned_chat, learned_message = excluded.learned_message
       `;
       if (messages.length === 0) {
         yield* advance;

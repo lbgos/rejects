@@ -30,12 +30,14 @@ export default Effect.gen(function* () {
   `;
   yield* sql`CREATE INDEX bot_note_proposals_bot ON bot_note_proposals (bot_thread_id, status)`;
 
-  // Per bot: owner messages up to `learned_at` were read by the learning pass; `digest_day` is the
-  // last day the morning digest went out.
+  // Per bot: the learning pass read owner messages up to (learned_at, learned_chat,
+  // learned_message), its reading order; `digest_day` is the last day the morning digest went out.
   yield* sql`
     CREATE TABLE tg_learn (
       bot_thread_id TEXT PRIMARY KEY,
       learned_at TEXT,
+      learned_chat INTEGER,
+      learned_message INTEGER,
       digest_day TEXT
     )
   `;

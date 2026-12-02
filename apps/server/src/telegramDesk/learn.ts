@@ -59,7 +59,9 @@ export function learnMessages(
   owner: ReadonlyArray<LearnRow>,
   context: ReadonlyArray<LearnRow>,
 ): ReadonlyArray<LearnMessage> {
-  const others = context.filter((row) => row.sender === "them" && row.text.trim() !== "");
+  const others = context
+    .filter((row) => row.sender === "them" && row.text.trim() !== "")
+    .toSorted((a, b) => a.at.localeCompare(b.at) || a.messageId - b.messageId);
   return owner
     .filter(
       (row) =>
@@ -166,30 +168,46 @@ const proposalHash = (kind: NoteProposalKind, text: string) => `${kind}:${forget
 
 const NAME = /(?<![\p{L}\p{N}])\p{Lu}[\p{L}'’-]+/gu;
 const SENTENCE_START = /(?:^|[.!?]\s+|\n\s*|["«(]\s*)$/u;
-/** Four letters, as `newFacts` compares names, so case endings may change. */
-const stem = (word: string) => word.toLowerCase().slice(0, 4);
-const hasStem = (text: string, word: string) =>
-  text
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .some((token) => token.startsWith(stem(word)));
+const leading = (text: string, index: number) => SENTENCE_START.test(text.slice(0, index));
+/** Chat writing also opens a sentence after an emoji or a closing bracket. */
+const opensSentence = (text: string, index: number) =>
+  !/[\p{L}\p{N}]/u.test(
+    text
+      .slice(0, index)
+      .split(/[.!?…)]\s+|\n/u)
+      .at(-1) ?? "",
+  );
+
+/** The same name in another case ending: only the last two letters of the longer one differ. */
+function sameName(word: string, name: string) {
+  const a = word.toLowerCase();
+  const b = name.toLowerCase();
+  if (Math.min(a.length, b.length) < 3) return a === b;
+  let shared = 0;
+  while (shared < a.length && a[shared] === b[shared]) shared += 1;
+  return shared >= Math.max(3, Math.max(a.length, b.length) - 2);
+}
 
 /**
- * Stems of people the batch names: every sender, and every capitalised word other people wrote
- * mid-sentence (their children's names). `newFacts` lets a capitalised word open a sentence, so a
- * note starting with a parent's name would otherwise pass.
+ * People the batch names. `senders` are the owner and everyone who wrote; `written` adds every
+ * capitalised word other people wrote mid-sentence, such as their children's names.
  */
-function peopleStems(names: ReadonlyArray<string>, messages: ReadonlyArray<LearnMessage>) {
-  const people = new Set<string>();
-  for (const name of [...names, ...messages.flatMap((m) => (m.replyTo ? [m.replyTo.name] : []))])
-    for (const match of name.matchAll(NAME)) people.add(stem(match[0]));
-  for (const message of messages) {
+function batchPeople(names: ReadonlyArray<string>, messages: ReadonlyArray<LearnMessage>) {
+  const senders = [
+    ...names,
+    ...messages.flatMap((m) => (m.replyTo ? [m.replyTo.name] : [])),
+  ].flatMap((name) => [...name.matchAll(NAME)].map((match) => match[0]));
+  const written = messages.flatMap((message) => {
     const text = message.replyTo?.text ?? "";
-    for (const match of text.matchAll(NAME))
-      if (!SENTENCE_START.test(text.slice(0, match.index))) people.add(stem(match[0]));
-  }
-  return people;
+    return [...text.matchAll(NAME)]
+      .filter((match) => !opensSentence(text, match.index))
+      .map((match) => match[0]);
+  });
+  return { senders, written: [...senders, ...written] };
 }
+
+const named = (word: string, people: ReadonlyArray<string>) =>
+  people.some((name) => sameName(word, name));
 
 /** Models copy the id with its brackets, or only the message number after the colon. */
 function citedMessage(cited: string, messages: ReadonlyArray<LearnMessage>) {
@@ -215,7 +233,7 @@ export interface CheckedProposal {
 /**
  * The checks every proposal passes before the owner sees it. The note rests on the owner's message
  * alone; a person the batch names appears only where that message names them, never in a style
- * note, which holds no name or number at all; the question adds nothing to the answered message.
+ * note or a question; a style note holds no name or number; the question adds nothing new.
  */
 export function checkProposal(
   note: LearnNote,
@@ -233,16 +251,24 @@ export function checkProposal(
     const named = newFacts(text, []);
     if (named.length > 0) return `style names ${named.join(", ")}`;
   }
-  const people = peopleStems(names, messages);
+  // `newFacts` lets a capitalised word open a sentence; a name there must still come from the owner.
+  const people = batchPeople(names, messages);
+  const owned = message.text.split(/[^\p{L}\p{N}]+/u);
   const person = [...text.matchAll(NAME)]
+    .filter((match) => leading(text, match.index))
     .map((match) => match[0])
-    .filter((word) => people.has(stem(word)))
-    .find((word) => note.kind === "style" || !hasStem(message.text, word));
+    .find((word) =>
+      note.kind === "style"
+        ? named(word, people.senders)
+        : named(word, people.written) && !named(word, owned),
+    );
   if (person !== undefined) return `names ${person}`;
   if (question.length > QUESTION_CHARS) return "question too long";
   if (LINK.test(question)) return "question holds a link";
   if (looksSecret(question)) return "question looks like a secret";
   if (LONG_NUMBER.test(question)) return "question holds a long number";
+  const asks = [...question.matchAll(NAME)].find((match) => named(match[0], people.written));
+  if (asks !== undefined) return `question names ${asks[0]}`;
   const asked = newFacts(question, message.replyTo ? [message.replyTo.text] : []);
   if (asked.length > 0) return `question adds ${asked.join(", ")}`;
   return {
