@@ -8,6 +8,8 @@ import { BotFilesToolkit } from "./toolkits/botFiles/tools.ts";
 import * as ConnectionStore from "../connections/ConnectionStore.ts";
 import { ConnectionsToolkit } from "./toolkits/connections/tools.ts";
 import * as ConnectionsHandlers from "./toolkits/connections/handlers.ts";
+import { TelegramDeskToolkit } from "./toolkits/telegramDesk/tools.ts";
+import * as TelegramDeskHandlers from "./toolkits/telegramDesk/handlers.ts";
 import { MailToolkit } from "./toolkits/mail/tools.ts";
 import * as MailHandlers from "./toolkits/mail/handlers.ts";
 import { SecretsToolkit } from "./toolkits/secrets/tools.ts";
@@ -1517,6 +1519,10 @@ export const layerTools = Layer.mergeAll(
     Layer.provide(HtmlRender.layer),
   ),
   toolkitRegistration(ConnectionsToolkit, ConnectionsHandlers.layer),
+  // The same OrchestratorMcpService instance as the orchestrator tools, so a seal set here holds there.
+  toolkitRegistration(TelegramDeskToolkit, TelegramDeskHandlers.layer).pipe(
+    Layer.provide(OrchestratorMcpService.layer),
+  ),
   toolkitRegistration(MailToolkit, MailHandlers.layer),
   toolkitRegistration(SecretsToolkit, SecretsHandlers.layer),
   toolkitRegistration(MusicToolkit, MusicHandlers.layer),

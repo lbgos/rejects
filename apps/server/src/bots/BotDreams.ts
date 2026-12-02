@@ -21,6 +21,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -29,6 +30,7 @@ import * as ServerConfig from "../config.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { nextScheduledRunAt, scheduleTimeZone } from "../scheduledTasks/Schedule.ts";
 import { forkParked } from "../serverActivation.ts";
+import { NoteProposals } from "../telegramDesk/NoteProposals.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as Memory from "./BotMemoryStore.ts";
 import * as Store from "./BotStore.ts";
@@ -132,15 +134,22 @@ const COUNT_WORDS: Record<MemoryChange["op"] | "refused", string> = {
   refused: "refused",
 };
 
-function runResult(changes: ReadonlyArray<Pick<MemoryChange, "op">>, refused: number, skills = 0) {
+function runResult(
+  changes: ReadonlyArray<Pick<MemoryChange, "op">>,
+  refused: number,
+  skills = 0,
+  proposed = 0,
+) {
   const counts: Record<string, number> = refused > 0 ? { refused } : {};
   for (const change of changes) counts[change.op] = (counts[change.op] ?? 0) + 1;
   if (skills > 0) counts.skills = skills;
+  if (proposed > 0) counts.proposed = proposed;
   const parts = [
     ...Object.entries(COUNT_WORDS).flatMap(([key, word]) =>
       counts[key] === undefined ? [] : [`${counts[key]} ${word}`],
     ),
     ...(skills > 0 ? [`${skills} ${skills === 1 ? "skill" : "skills"} written`] : []),
+    ...(proposed > 0 ? [`${proposed} proposed from Telegram`] : []),
   ];
   return { counts, summary: parts.length > 0 ? parts.join(", ") : "No changes" };
 }
@@ -173,6 +182,7 @@ type RunEntry = {
   called: boolean;
   refused: number;
   skills: number;
+  proposed: number;
   error?: string;
 };
 
@@ -199,6 +209,8 @@ const make = Effect.gen(function* () {
   const memory = yield* Memory.BotMemoryStore;
   const threads = yield* Threads.ThreadManagementService;
   const textGeneration = yield* TextGeneration.TextGeneration;
+  // Present when the server holds Telegram accounts: the pass learns from the owner's answers there.
+  const proposals = yield* Effect.serviceOption(NoteProposals);
   const file = path.join(config.stateDir, "bot-dreams.json");
   const lock = yield* Semaphore.make(1);
   const runs = yield* Semaphore.make(1);
@@ -403,6 +415,7 @@ const make = Effect.gen(function* () {
         called: false,
         refused: 0,
         skills: 0,
+        proposed: 0,
       };
       entries.set(scope.threadId ?? "you", entry);
       const target: Memory.MemoryScope = scope.threadId ?? "you";
@@ -612,6 +625,34 @@ const make = Effect.gen(function* () {
           }),
         ).pipe(Effect.ignore({ log: true }));
     }
+    // Telegram learning only proposes: the owner's Accept is what writes a note.
+    let proposedTotal = 0;
+    const bound = new Set<ThreadId>(
+      Option.isSome(proposals) ? yield* proposals.value.boundBots : [],
+    );
+    for (const bot of roster) {
+      const entry = entries.get(bot.threadId);
+      if (Option.isNone(proposals) || entry === undefined || !bound.has(bot.threadId)) continue;
+      const started = yield* Clock.currentTimeMillis;
+      const learned = yield* proposals.value.learn({
+        bot,
+        model,
+        onUsage: (usage) => {
+          entry.input += usage.input;
+          entry.cached += usage.cached;
+          entry.output += usage.output;
+        },
+      });
+      entry.durationMs += (yield* Clock.currentTimeMillis) - started;
+      if (learned.calls > 0) entry.called = true;
+      entry.refused += learned.refused;
+      entry.proposed = learned.proposed;
+      proposedTotal += learned.proposed;
+      if (learned.error !== undefined) {
+        errors.push(`Could not learn from Telegram for ${bot.name}.`);
+        entry.error ??= learned.error;
+      }
+    }
     const endedMs = yield* Clock.currentTimeMillis;
     const rows: Array<BotDreamRun> = [];
     for (const bot of roster) {
@@ -636,6 +677,7 @@ const make = Effect.gen(function* () {
                   changes.filter((change) => change.threadId === bot.threadId),
                   entry.refused,
                   entry.skills,
+                  entry.proposed,
                 ).summary,
       });
     }
@@ -696,7 +738,7 @@ const make = Effect.gen(function* () {
     yield* save({
       ...stored,
       ...(errors.length === 0 ? { lastRunAt: now } : {}),
-      lastRun: { at: now, ...runResult(changes, refused, skillsWritten), errors },
+      lastRun: { at: now, ...runResult(changes, refused, skillsWritten, proposedTotal), errors },
       changes: [...logged.toReversed(), ...stored.changes].slice(0, CHANGES_KEPT),
       runs: keepRuns([...rows, ...(stored.runs ?? [])]),
     });

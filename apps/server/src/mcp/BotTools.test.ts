@@ -63,6 +63,8 @@ const tools = [
   "inbox_alerts",
   "connect_account",
   "gmail_send",
+  "tg_read",
+  "record_list",
   "music_search",
   "music_download",
   "music_status",
@@ -200,6 +202,26 @@ it.effect.each([
       "mail_read",
       "slack_unread",
       "inbox_alerts",
+    ],
+  },
+  {
+    // Sealed like a connection reader; reads its chats and records, and nothing reaches out.
+    who: "a bot bound to Telegram chats",
+    allowed: botToolNames({ readsAccounts: true, desk: true }),
+    sees: [
+      "cortex_read",
+      "notify_user",
+      "offer_replies",
+      "react",
+      "status",
+      "hand_off",
+      "cortex_search",
+      "mail_search",
+      "mail_read",
+      "slack_unread",
+      "inbox_alerts",
+      "tg_read",
+      "record_list",
     ],
   },
   {
@@ -400,6 +422,7 @@ it.effect("wakes and workers act as their bot, with its tools", () =>
       "agents-wake": "agents",
       "agents-worker": "agents",
       "inbox-wake": "inbox",
+      "kindergarten-wake": "kindergarten",
       "music-wake": "music",
       "homelab-wake": "homelab",
       "manager-wake": "manager",
@@ -428,7 +451,7 @@ it.effect("wakes and workers act as their bot, with its tools", () =>
       wake: (id: ThreadId) => Effect.succeed(id.endsWith("-wake") ? { threadId: id } : undefined),
     };
     const bridgedIds = new Set(["agents", "manager"]);
-    const heldIds = new Set(["inbox"]);
+    const heldIds = new Set(["inbox", "kindergarten"]);
     const bridge = Option.some({
       access: (id: ThreadId) =>
         Effect.sync(() => (bridgedIds.has(id) ? ("operate" as const) : undefined)),
@@ -436,6 +459,7 @@ it.effect("wakes and workers act as their bot, with its tools", () =>
     const connections = Option.some({
       held: (id: ThreadId) => Effect.sync(() => heldIds.has(id)),
       grantsOf: (id: ThreadId) => Effect.succeed(id === "inbox" ? (["slack"] as const) : []),
+      desk: (id: ThreadId) => Effect.succeed(id === "kindergarten"),
     });
     const scope = (id: string) =>
       botScope(
@@ -460,6 +484,11 @@ it.effect("wakes and workers act as their bot, with its tools", () =>
       botThreadId: ThreadId.make("inbox"),
       allowedToolNames: botToolNames({ readsAccounts: true }),
     });
+    assert.deepEqual(yield* scope("kindergarten-wake"), {
+      botThreadId: ThreadId.make("kindergarten"),
+      allowedToolNames: botToolNames({ readsAccounts: true, desk: true }),
+    });
+    assert.isFalse(botToolNames({ desk: true }).has("tg_read"));
     assert.deepEqual(yield* scope("manager-wake"), {
       botThreadId: ThreadId.make("manager"),
       allowedToolNames: botToolNames({ bridge: "operate" }),

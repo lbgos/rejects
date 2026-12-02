@@ -1,5 +1,6 @@
 /** What crosses the vault socket for Telegram accounts, shared by the vault and the server. */
 import { TgAccount, TgChatId, TgChatKind, TgMode, ThreadId } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 /** `owner` wrote it from this account or another of the owner's; `desk` is the vault's own send (PR 4). */
@@ -18,6 +19,8 @@ export const TgMessageRow = Schema.Struct({
   replyTo: Schema.NullOr(Schema.Int),
   mentioned: Schema.Boolean,
   edited: Schema.Boolean,
+  /** Absent from a vault older than the learning pass. */
+  forwarded: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
 export type TgMessageRow = typeof TgMessageRow.Type;
 

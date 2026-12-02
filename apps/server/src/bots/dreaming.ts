@@ -444,6 +444,20 @@ function ownWords(text: string): string {
     .replaceAll(QUOTED_SPAN, " ");
 }
 
+/**
+ * Why a note does not rest on `source`, or undefined: the quote must be the author's own words in
+ * it, and the text may hold no number, name or link the source lacks.
+ */
+export function evidenceRefusal(
+  op: { readonly quote: string; readonly text: string },
+  source: string,
+): string | undefined {
+  if (source.length > OWN_WORDS_CHARS) return "message too long to be the user's own words";
+  if (!op.quote.trim() || !quotes(source, op.quote)) return "quote is not in the message";
+  if (!quotes(ownWords(source), op.quote)) return "quote is not in the user's own words";
+  return invalidText(oneLine(op.text), [source]);
+}
+
 function addedNote(
   op: DreamOp,
   notes: ReadonlyArray<MemoryNote>,
@@ -456,12 +470,9 @@ function addedNote(
   if (notes.some((note) => note.source.messageId === message.id))
     return "a note already rests on that message";
   if (forgotten?.messages.has(message.id)) return "the user forgot the note from that message";
-  if (message.text.length > OWN_WORDS_CHARS) return "message too long to be the user's own words";
-  if (!op.quote.trim() || !quotes(message.text, op.quote)) return "quote is not in the message";
-  if (!quotes(ownWords(message.text), op.quote)) return "quote is not in the user's own words";
-  const text = oneLine(op.text);
-  const invalid = invalidText(text, [message.text]);
+  const invalid = evidenceRefusal(op, message.text);
   if (invalid) return invalid;
+  const text = oneLine(op.text);
   if (forgotten?.hashes.has(forgetKey(text))) return "the user forgot this note";
   if (notes.some((note) => note.text.toLowerCase() === text.toLowerCase())) return "already noted";
   return {

@@ -2,12 +2,14 @@ import { TELEGRAM_DESK_ENDPOINTS as ENDPOINTS } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { route } from "../bots/http.ts";
+import { NoteProposals } from "./NoteProposals.ts";
 import { TelegramDesk } from "./TelegramDesk.ts";
 
-/** Owner routes only. No MCP tool reaches a login, a binding or a move. */
+/** Owner routes only. No MCP tool reaches a login, a binding, a move or a proposal decision. */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const desk = yield* TelegramDesk;
+    const proposals = yield* NoteProposals;
     const ok = Effect.map(() => ({}));
     return Layer.mergeAll(
       route(ENDPOINTS.state, () => desk.state),
@@ -23,6 +25,9 @@ export const layer = Layer.unwrap(
       route(ENDPOINTS.move, (input) => desk.move(input).pipe(ok)),
       route(ENDPOINTS.pause, (input) => desk.pause(input).pipe(ok)),
       route(ENDPOINTS.disconnect, ({ accountKey }) => desk.disconnect(accountKey)),
+      route(ENDPOINTS.proposals, ({ threadId }) => proposals.list(threadId)),
+      route(ENDPOINTS.acceptProposal, ({ id, text }) => proposals.accept(id, text).pipe(ok)),
+      route(ENDPOINTS.rejectProposal, ({ id }) => proposals.reject(id).pipe(ok)),
     );
   }),
 );
