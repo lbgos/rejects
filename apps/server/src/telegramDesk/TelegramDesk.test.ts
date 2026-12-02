@@ -78,6 +78,7 @@ const live = (seq: number, chatId: number, messageId: number, accountKey = "a"):
 /** The vault as the server sees it: bindings, queued `/tg/wait` answers and a history source. */
 const makeVault = () => {
   const vault = {
+    accounts: [account("a", "Olena"), account("b", "Sadok")],
     chats: [] as Array<TgVaultChat>,
     waits: [] as Array<TgWaitResult>,
     last: { stream: "s1", next: 0 },
@@ -92,7 +93,7 @@ const makeVault = () => {
       case "/tg/state":
         return {
           apiSetAt: iso(NOW),
-          accounts: [account("a", "Olena"), account("b", "Sadok")],
+          accounts: vault.accounts,
           chats: vault.chats,
         };
       case "/tg/wait": {
@@ -343,6 +344,35 @@ describe("TelegramDesk backfill", () => {
       assert.strictEqual(pages, 4);
       assert.strictEqual((yield* messages).length, 300);
       assert.strictEqual((yield* chatRow(BOT, NEWS))?.backfillDone, 1);
+    }));
+});
+
+describe("TelegramDesk accounts", () => {
+  test("a paused or errored account's chats wait, unread, until it reads again", () =>
+    Effect.gen(function* () {
+      const { vault, layer: vaultLayer } = makeVault();
+      vault.chats = [bound(PARENTS)];
+      vault.history = () => ({ messages: [row(PARENTS, 11)], retryAfter: null });
+      const desk = yield* setup(vaultLayer);
+      yield* desk.state;
+      const olena = account("a", "Olena");
+      vault.accounts[0] = { ...olena, status: "error", error: "Telegram ended this session." };
+      yield* desk.tick;
+      vault.accounts[0] = { ...olena, paused: true };
+      yield* TestClock.adjust("1 minute");
+      yield* desk.tick;
+      assert.deepStrictEqual(historyRequests(vault.requests), []);
+      vault.accounts[0] = olena;
+      yield* TestClock.adjust("1 minute");
+      yield* desk.tick;
+      assert.strictEqual(historyRequests(vault.requests).length, 1);
+    }));
+
+  test("a vault that answers a disconnect without deviceLeft still decodes", () =>
+    Effect.gen(function* () {
+      const { layer: vaultLayer } = makeVault();
+      const desk = yield* setup(vaultLayer);
+      assert.deepStrictEqual(yield* desk.disconnect("a"), { deviceLeft: false });
     }));
 });
 

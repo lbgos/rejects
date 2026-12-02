@@ -247,11 +247,26 @@ export const make = Effect.gen(function* () {
       yield* store.prune(isoOf(at - RETENTION_DAYS * DAY_MS)).pipe(saved);
     }
     const rows = (yield* store.chats.pipe(saved)).filter((row) => row.mode !== "off");
-    const accounts = [...new Set(rows.map((row) => row.accountKey))];
+    const due = [
+      ...new Set(
+        rows
+          .filter((row) => row.reconcile === 1 || row.backfillDone === 0)
+          .map((row) => row.accountKey),
+      ),
+    ].filter((accountKey) => (parked.get(accountKey) ?? 0) <= at);
+    if (due.length === 0) return;
+    // A paused or errored account refuses reads; its chats keep their marks until it reads again.
+    const remote = yield* call("/tg/state", {}, TgVaultState).pipe(Effect.option);
+    if (Option.isNone(remote)) return;
+    const reading = new Set(
+      remote.value.accounts
+        .filter((account) => account.status === "connected" && !account.paused)
+        .map((account) => account.key),
+    );
     yield* Effect.forEach(
-      accounts,
+      due,
       (accountKey) => {
-        if ((parked.get(accountKey) ?? 0) > at) return Effect.void;
+        if (!reading.has(accountKey)) return park(accountKey, at + PARK_ON_ERROR_MS);
         const mine = rows.filter((row) => row.accountKey === accountKey);
         const gap = mine.find((row) => row.reconcile === 1);
         const behind = mine.find((row) => row.backfillDone === 0);

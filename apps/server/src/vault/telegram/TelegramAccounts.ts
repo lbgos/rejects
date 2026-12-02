@@ -90,7 +90,10 @@ interface Login {
   changed: Deferred.Deferred<void>;
   answer: Deferred.Deferred<string> | undefined;
   client: TgClient | undefined;
-  /** Telegram took a first factor, so the session may already be in the owner's Devices list. */
+  /**
+   * Set before the first sign-in call: Telegram may take it even when its answer is lost, so from
+   * then on the session may be in the owner's Devices list.
+   */
   authorized: boolean;
   deviceLeft: boolean;
   finished: boolean;
@@ -453,30 +456,23 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
     return yield* Deferred.await(answer);
   });
 
-  const askPassword = Effect.fn("TelegramAccounts.askPassword")(function* (
-    current: Login,
-    wrong: boolean,
-  ) {
-    current.authorized = true;
-    return yield* ask(current, { step: "password", wrong });
-  });
-
   const qrFlow = (current: Login, client: TgClient) => {
     let wrong = 0;
-    return call((signal) =>
-      client.signInQr({
+    return call((signal) => {
+      current.authorized = true;
+      return client.signInQr({
         onUrl: (url, expiresAt) =>
           void runFork(setStep(current, { step: "qr", url, expiresAt: isoOf(expiresAt) })),
         password: () =>
           wrong >= PASSWORD_TRIES
             ? Promise.reject(tgFault("failed", "Too many wrong passwords."))
-            : runPromise(askPassword(current, wrong > 0)),
+            : runPromise(ask(current, { step: "password", wrong: wrong > 0 })),
         onWrongPassword: () => {
           wrong += 1;
         },
         signal,
-      }),
-    );
+      });
+    });
   };
 
   const passwordFlow = Effect.fn("TelegramAccounts.passwordFlow")(function* (
@@ -485,7 +481,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
   ) {
     for (let tries = 0; ; tries += 1) {
       if (tries >= PASSWORD_TRIES) return yield* tgFault("failed", "Too many wrong passwords.");
-      const password = yield* askPassword(current, tries > 0);
+      const password = yield* ask(current, { step: "password", wrong: tries > 0 });
       const result = yield* call((signal) => client.checkPassword(password, signal)).pipe(
         Effect.result,
       );
@@ -508,6 +504,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         length: sent.length,
         wrong: tries > 0,
       });
+      current.authorized = true;
       const result = yield* call((signal) =>
         client.signIn({ phone, hash: sent.hash, code, signal }),
       ).pipe(Effect.result);
@@ -591,7 +588,6 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         current.method === "qr" || current.phone === undefined
           ? yield* qrFlow(current, client)
           : yield* phoneFlow(current, client, current.phone);
-      current.authorized = true;
       const known = Object.entries(store.telegram().accounts).find(
         ([, account]) => account.userId === user.id,
       );
