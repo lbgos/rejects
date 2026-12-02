@@ -19,6 +19,7 @@ import {
 } from "../components/ui/dialog";
 import { Input } from "../components/ui/input";
 import { QRCodeSvg } from "../components/ui/qr-code";
+import { toastManager } from "../components/ui/toast";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { t } from "../i18n";
@@ -31,6 +32,14 @@ interface LoginTarget {
 
 const message = (error: unknown) =>
   error instanceof Error ? error.message : t("That did not work.");
+
+/** Telegram did not take a logout, so the session may stay in the owner's Devices list. */
+export const warnDeviceLeft = () =>
+  toastManager.add({
+    type: "warning",
+    title: t("Telegram may still list this login"),
+    description: t("Remove it in Telegram: Settings, Devices."),
+  });
 
 /**
  * Opens the login sheet. A wide screen starts on the QR code, so the login starts in the tap; a
@@ -111,11 +120,17 @@ export function TelegramLoginSheet({
           if (controller.signal.aborted) return;
           after = next.seq;
           setWait(next);
-          if (next.step.step === "done") return done(next.step.accountKey);
-          if (next.step.step === "failed") return;
+          if (next.step.step === "done" || next.step.step === "failed") {
+            if (next.step.deviceLeft) warnDeviceLeft();
+            if (next.step.step === "done") done(next.step.accountKey);
+            return;
+          }
         } catch (error) {
           if (controller.signal.aborted) return;
-          setWait({ seq: after, step: { step: "failed", message: message(error) } });
+          setWait({
+            seq: after,
+            step: { step: "failed", message: message(error), deviceLeft: false },
+          });
           return;
         }
       }
@@ -125,7 +140,10 @@ export function TelegramLoginSheet({
 
   const cancelRunning = () => {
     if (loginId !== null && !finished)
-      void botRequest(environmentId, TG.loginCancel, { loginId }).catch(() => undefined);
+      void botRequest(environmentId, TG.loginCancel, { loginId }).then(
+        ({ deviceLeft }) => deviceLeft && warnDeviceLeft(),
+        () => undefined,
+      );
   };
   const close = () => {
     cancelRunning();

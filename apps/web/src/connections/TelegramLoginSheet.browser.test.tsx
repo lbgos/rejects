@@ -95,7 +95,7 @@ it("walks the phone steps and empties the code and password after each submit", 
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   await vi.waitFor(() => expect(sent("confirm")).toEqual([{ loginId: "login-2" }]));
 
-  await step({ step: "done", accountKey: "account-1" });
+  await step({ step: "done", accountKey: "account-1", deviceLeft: false });
   await vi.waitFor(() => expect(onClose).toHaveBeenCalledWith("account-1"));
 });
 

@@ -656,4 +656,6 @@ export const UK = {
     "Особисті чати приховані, доки ви їх не відкриєте.",
   "{name} reads this chat": "Цей чат читає {name}",
   "Reading history": "Читає історію",
+  "Telegram may still list this login": "Telegram може й далі показувати цей вхід",
+  "Remove it in Telegram: Settings, Devices.": "Видаліть його в Telegram: Налаштування, Пристрої.",
 } as const satisfies Record<string, string>;

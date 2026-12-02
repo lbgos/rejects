@@ -5,7 +5,7 @@ export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   // The vault decides modes; `mode` here is its cache. A chat rebound to another bot gets a new
-  // row, and the old bot's row and messages stay with the old bot.
+  // row and its own copy of the messages; the old bot keeps what it had.
   yield* sql`
     CREATE TABLE tg_chats (
       bot_thread_id TEXT NOT NULL,
@@ -38,7 +38,7 @@ export default Effect.gen(function* () {
       reply_to INTEGER,
       mentioned INTEGER NOT NULL,
       deleted INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (account_key, chat_id, message_id)
+      PRIMARY KEY (account_key, chat_id, message_id, bot_thread_id)
     )
   `;
   yield* sql`CREATE INDEX tg_messages_chat ON tg_messages (bot_thread_id, chat_id, at)`;

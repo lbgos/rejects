@@ -239,6 +239,30 @@ describe("TelegramDesk pump", () => {
       );
     }));
 
+  test("an account back from a pause or a new login reconciles its own chats", () =>
+    Effect.gen(function* () {
+      const { vault, layer: vaultLayer } = makeVault();
+      vault.chats = [bound(PARENTS), bound(NEWS, { accountKey: "b" })];
+      vault.waits.push(
+        { stream: "s1", next: 2, events: [live(1, PARENTS, 10), live(2, NEWS, 20, "b")] },
+        {
+          stream: "s1",
+          next: 3,
+          events: [{ type: "account", seq: 3, accountKey: "a", status: "connected", error: null }],
+        },
+      );
+      const desk = yield* setup(vaultLayer);
+      yield* desk.pumpOnce;
+      yield* desk.pumpOnce;
+      assert.deepStrictEqual(
+        (yield* chatRows).map((chat) => [chat.chatId, chat.reconcile]),
+        [
+          [NEWS, 0],
+          [PARENTS, 1],
+        ],
+      );
+    }));
+
   test("a delete without a chat id finds the message by account and id", () =>
     Effect.gen(function* () {
       const { vault, layer: vaultLayer } = makeVault();
@@ -360,7 +384,7 @@ describe("TelegramDesk bindings", () => {
       assert.strictEqual((yield* chatRow(BOT, OKSANA))?.backfillDone, 1);
     }));
 
-  test("a chat rebound to another bot keeps the old rows with the old bot", () =>
+  test("a chat rebound to another bot stores its own copy and the old bot keeps its rows", () =>
     Effect.gen(function* () {
       const { vault, layer: vaultLayer } = makeVault();
       vault.chats = [bound(PARENTS)];
@@ -383,14 +407,16 @@ describe("TelegramDesk bindings", () => {
       assert.deepStrictEqual(
         (yield* messages).map((m) => [m.bot, m.id]),
         [
+          [OTHER_BOT, 10],
           [OTHER_BOT, 11],
           [BOT, 10],
-        ].toSorted(([a], [b]) => String(a).localeCompare(String(b))),
+        ],
       );
+      assert.strictEqual((yield* chatRow(OTHER_BOT, PARENTS))?.lastMessageId, 11);
       const state = yield* desk.state;
       assert.deepStrictEqual(
         state.chats.map((chat) => [chat.botThreadId, chat.stored]),
-        [[OTHER_BOT, 1]],
+        [[OTHER_BOT, 2]],
       );
     }));
 });

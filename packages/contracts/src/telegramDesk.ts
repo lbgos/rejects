@@ -85,8 +85,16 @@ export const TgLoginStep = Schema.Union([
     username: Schema.NullOr(Schema.String),
     phoneTail: Schema.NullOr(Schema.String),
   }),
-  Schema.Struct({ step: Schema.Literal("done"), accountKey: Schema.String }),
-  Schema.Struct({ step: Schema.Literal("failed"), message: Schema.String }),
+  Schema.Struct({
+    step: Schema.Literal("done"),
+    accountKey: Schema.String,
+    deviceLeft: Schema.Boolean,
+  }),
+  Schema.Struct({
+    step: Schema.Literal("failed"),
+    message: Schema.String,
+    deviceLeft: Schema.Boolean,
+  }),
 ]);
 export type TgLoginStep = typeof TgLoginStep.Type;
 
@@ -101,6 +109,13 @@ export const TgDeskState = Schema.Struct({
   chats: Schema.Array(TgChat),
 });
 export type TgDeskState = typeof TgDeskState.Type;
+
+/**
+ * How a session ended. `deviceLeft` is true when Telegram did not take the logout, so the session
+ * may stay in the owner's Devices list until they remove it there.
+ */
+export const TgSessionEnd = Schema.Struct({ deviceLeft: Schema.Boolean });
+export type TgSessionEnd = typeof TgSessionEnd.Type;
 
 const Ok = Schema.Struct({});
 const LoginId = Schema.Struct({ loginId: Schema.String });
@@ -160,7 +175,7 @@ export const TELEGRAM_DESK_ENDPOINTS = {
   loginCancel: {
     path: "/api/connections/tg/login/cancel",
     payload: LoginId,
-    success: Ok,
+    success: TgSessionEnd,
     scope: AuthOrchestrationOperateScope,
   },
   /** People stay out unless asked for, so opening a personal account lists no private chats. */
@@ -200,7 +215,7 @@ export const TELEGRAM_DESK_ENDPOINTS = {
   disconnect: {
     path: "/api/connections/tg/disconnect",
     payload: Schema.Struct({ accountKey: Schema.String }),
-    success: Ok,
+    success: TgSessionEnd,
     scope: AuthOrchestrationOperateScope,
   },
 } as const;

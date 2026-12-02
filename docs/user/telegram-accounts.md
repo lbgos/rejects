@@ -38,5 +38,7 @@ A chat goes to one account at a time. When a desk account of the same bot can al
 another account reads, the top row offers to move them in one step; the history already read
 stays with the bot.
 
-**Pause** stops new messages and history reads until you resume. **Disconnect** logs the session
-out and removes the account and its chat choices; what the bot already received stays.
+**Pause** stops new messages and history reads until you resume; the bot then reads what it missed.
+**Disconnect** logs the session out and removes the account and its chat choices; what the bot
+already received stays. If Telegram does not answer the logout, a warning says so: end the session
+in Telegram under **Settings → Devices**.

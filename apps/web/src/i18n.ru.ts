@@ -655,4 +655,6 @@ export const RU = {
   "Private chats stay hidden until you open them.": "Личные чаты скрыты, пока вы их не откроете.",
   "{name} reads this chat": "Этот чат читает {name}",
   "Reading history": "Читает историю",
+  "Telegram may still list this login": "Telegram может по-прежнему показывать этот вход",
+  "Remove it in Telegram: Settings, Devices.": "Удалите его в Telegram: Настройки, Устройства.",
 } as const satisfies Record<UiText, string>;
