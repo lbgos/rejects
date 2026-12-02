@@ -41,9 +41,17 @@ const messages = [
     name: "Оксана",
     text: "Сьогодні Данилу забере тато",
   }),
+  message("-100:7", "Добрий день! Так, приносьте 🌸", {
+    name: "Ірина",
+    text: "👋 Добрий день! Можна завтра принести торт?",
+  }),
+  message("-100:8", "Так, звісно, попередьте вихователя заздалегідь", {
+    name: "Оксана",
+    text: "Оксана тут) Можна завтра принести торт?",
+  }),
 ];
 /** Sender names in the batch, the owner's among them. */
-const names = ["Олена", "Оксана Петренко", "Ірина", "Марта"];
+const names = ["Олена", "Оксана Петренко", "Ірина", "Марта", "Віталій"];
 
 const note = (fields: Partial<LearnNote>): LearnNote => ({
   kind: "sop",
@@ -185,6 +193,77 @@ describe("checkProposal", () => {
       refused: /names Олена/,
     },
     {
+      name: "a style note quoting a greeting a parent wrote after an emoji",
+      note: note({
+        kind: "style",
+        messageId: "-100:7",
+        text: "Пише «Добрий день!» і коротко",
+        quote: "Добрий день!",
+      }),
+      refused: undefined,
+    },
+    {
+      name: "a style note opening with a word that shares four letters with a sender's name",
+      note: note({
+        kind: "style",
+        messageId: "-100:3",
+        text: "Вітається «Добрий день!», бажає гарного дня",
+        quote: "Добрий день!",
+      }),
+      refused: undefined,
+    },
+    {
+      name: "a style note opening with a greeting close to a sender's name",
+      note: note({
+        kind: "style",
+        messageId: "-100:3",
+        text: "Вітаю «Добрий день!» і коротко",
+        quote: "Добрий день!",
+      }),
+      refused: undefined,
+    },
+    {
+      name: "a question opening with the word a parent wrote after a bracket",
+      note: note({
+        messageId: "-100:8",
+        text: "Попередьте вихователя заздалегідь",
+        quote: "попередьте вихователя заздалегідь",
+        question: "Можна завтра принести торт?",
+      }),
+      refused: undefined,
+    },
+    {
+      name: "a question copying a greeting a parent wrote after an emoji",
+      note: note({
+        messageId: "-100:7",
+        text: "Так, приносьте",
+        quote: "Так, приносьте",
+        question: "Добрий день! Можна завтра принести торт?",
+      }),
+      refused: undefined,
+    },
+    {
+      name: "a parent's name opening the question",
+      note: note({
+        messageId: "-100:8",
+        text: "Попередьте вихователя заздалегідь",
+        quote: "попередьте вихователя заздалегідь",
+        question: "Оксана принести торт?",
+      }),
+      refused: /question names Оксана/,
+    },
+    {
+      name: "a child's name inside the question",
+      note: note({
+        kind: "context",
+        messageId: "-100:6",
+        text: "Передам вихователю",
+        quote: "передам вихователю",
+        question: "Сьогодні Данилу забере тато?",
+      }),
+      refused: /question names Данилу/,
+    },
+    {
       name: "a note with a link",
       note: note({
         messageId: "-100:5",
@@ -267,6 +346,8 @@ describe("learnMessages", () => {
       row({ messageId: 1, at: "2026-11-10T08:00:00.000Z", text: "Хто забере дітей?" }),
       row({ messageId: 2, at: "2026-11-10T08:50:00.000Z", text: "Коли відкриваєтесь?" }),
       row({ messageId: 3, chatId: -200, at: "2026-11-10T08:55:00.000Z", text: "Інший чат" }),
+      // Another answer's reply target, older than 10's own question and listed after it.
+      row({ messageId: 4, at: "2026-11-10T08:45:00.000Z", text: "Що на обід?" }),
     ];
     const owner = [
       row({ messageId: 10, sender: "owner", text: "О 7:30", at: "2026-11-10T09:00:00.000Z" }),
@@ -274,6 +355,7 @@ describe("learnMessages", () => {
       row({ messageId: 12, sender: "owner", text: "Сам", at: "2026-11-10T10:00:00.000Z" }),
       row({ messageId: 13, sender: "owner", text: "Переслане", forwarded: true }),
       row({ messageId: 14, sender: "owner", text: "Оголошення", chatKind: "channel" }),
+      row({ messageId: 15, sender: "owner", text: "Суп", replyTo: 4 }),
     ];
     expect(
       learnMessages(owner, context).map((m) => [m.messageId, m.replyTo?.text ?? null]),
@@ -281,6 +363,7 @@ describe("learnMessages", () => {
       [10, "Коли відкриваєтесь?"],
       [11, "Хто забере дітей?"],
       [12, null],
+      [15, "Що на обід?"],
     ]);
   });
 });

@@ -235,6 +235,7 @@ it.effect("a night reads at most 13 batches of 40 answers, each with its questio
       sender: string,
       start: string,
       step: string,
+      forwarded: number | null = 0,
     ) => sql`
       WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
       INSERT INTO tg_messages (account_key, chat_id, message_id, bot_thread_id, at, sender,
@@ -242,13 +243,20 @@ it.effect("a night reads at most 13 batches of 40 answers, each with its questio
       SELECT 'a', ${GROUP}, ${from} + i, ${BOT},
         strftime('%Y-%m-%dT%H:%M:%fZ', ${start}, '+' || (i * ${step}) || ' seconds'),
         ${sender}, ${sender === "owner" ? 1 : 2}, ${sender === "owner" ? "Олена" : "Оксана"},
-        ${sender === "owner" ? "Відповідь " : "Питання "} || i, NULL, NULL, 0, 0
+        ${sender === "owner" ? "Відповідь " : "Питання "} || i, NULL, NULL, 0, ${forwarded}
       FROM n
     `;
+    // 520 answers stored before forwards were marked, which must not use up the night.
+    yield* insert(40_000, 520, "owner", "2026-10-30T00:00:00", "60", null);
     // 2,100 parent messages just before the first answer, then a question 10 s before each answer.
     yield* insert(20_000, 2_100, "them", "2026-10-31T23:40:00", "0.5");
     yield* insert(10_000, 530, "them", "2026-10-31T23:59:50", "60");
     yield* insert(0, 530, "owner", "2026-11-01T00:00:00", "60");
+    // Answers 520 and 521 share a second, across the night's limit.
+    yield* sql`
+      UPDATE tg_messages SET at = (SELECT at FROM tg_messages WHERE message_id = 520)
+      WHERE message_id = 521
+    `;
     const batches = yield* Ref.make<
       ReadonlyArray<{ readonly ids: ReadonlyArray<number>; readonly answered: number }>
     >([]);
