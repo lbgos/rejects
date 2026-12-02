@@ -78,6 +78,8 @@ const makeWorld = () => {
     next: MOM,
     password: null as string | null,
     code: "12345",
+    /** Telegram takes the next sign-in, but its answer never arrives. */
+    loseSignIn: false,
     sentCodes: 0,
     loggedOut: [] as Array<number>,
     logOutFaults: [] as Array<TgFault>,
@@ -131,7 +133,9 @@ const makeWorld = () => {
     signIn: TgClient["signIn"] = async ({ code }) => {
       if (code !== world.code) throw tgFault("code_invalid", "That code did not work.");
       if (world.password !== null) throw tgFault("password_needed", "This account has a password.");
-      return this.signedIn(world.next);
+      const user = this.signedIn(world.next);
+      if (world.loseSignIn) throw tgFault("failed", "The connection dropped.");
+      return user;
     };
     checkPassword: TgClient["checkPassword"] = async (password) => {
       if (password !== world.password)
@@ -344,6 +348,29 @@ it.layer(layer)("TelegramAccounts login", (it) => {
       yield* start("+380501111111");
       yield* start("+380502222222");
       assert.match(yield* failure(start("+380503333333")), /Telegram codes are limited/);
+    }),
+  );
+
+  it.effect("a sign-in Telegram took but whose answer was lost is still logged out", () =>
+    Effect.gen(function* () {
+      const { tg, world, store, fs } = yield* setup;
+      world.loseSignIn = true;
+      const { loginId } = yield* tg.loginStart({
+        role: "desk",
+        botThreadId: BOT,
+        method: "phone",
+        phone: "+380501234512",
+      });
+      const until = follow(tg, loginId);
+      yield* until("code");
+      yield* tg.loginCode(loginId, "12345");
+      assert.deepStrictEqual(yield* until("failed"), {
+        step: "failed",
+        message: "The connection dropped.",
+        deviceLeft: false,
+      });
+      assert.deepStrictEqual(world.loggedOut, [MOM.id]);
+      assert.deepStrictEqual(yield* fs.readDirectory(store.telegramDir), []);
     }),
   );
 

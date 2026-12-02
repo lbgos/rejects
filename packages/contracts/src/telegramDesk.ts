@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
 import { ThreadId } from "./baseSchemas.ts";
@@ -68,6 +69,12 @@ export const TgDialog = Schema.Struct({
 });
 export type TgDialog = typeof TgDialog.Type;
 
+/**
+ * True when Telegram did not take a logout, so the session may stay in the owner's Devices list.
+ * Absent means false: the server and the vault deploy separately.
+ */
+const DeviceLeft = Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false)));
+
 export const TgLoginStep = Schema.Union([
   Schema.Struct({ step: Schema.Literal("starting") }),
   /** `url` is a tg://login link to show as a QR code; Telegram replaces it before `expiresAt`. */
@@ -88,12 +95,12 @@ export const TgLoginStep = Schema.Union([
   Schema.Struct({
     step: Schema.Literal("done"),
     accountKey: Schema.String,
-    deviceLeft: Schema.Boolean,
+    deviceLeft: DeviceLeft,
   }),
   Schema.Struct({
     step: Schema.Literal("failed"),
     message: Schema.String,
-    deviceLeft: Schema.Boolean,
+    deviceLeft: DeviceLeft,
   }),
 ]);
 export type TgLoginStep = typeof TgLoginStep.Type;
@@ -110,11 +117,7 @@ export const TgDeskState = Schema.Struct({
 });
 export type TgDeskState = typeof TgDeskState.Type;
 
-/**
- * How a session ended. `deviceLeft` is true when Telegram did not take the logout, so the session
- * may stay in the owner's Devices list until they remove it there.
- */
-export const TgSessionEnd = Schema.Struct({ deviceLeft: Schema.Boolean });
+export const TgSessionEnd = Schema.Struct({ deviceLeft: DeviceLeft });
 export type TgSessionEnd = typeof TgSessionEnd.Type;
 
 const Ok = Schema.Struct({});
