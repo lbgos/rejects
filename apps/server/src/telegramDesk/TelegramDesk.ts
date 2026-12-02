@@ -9,6 +9,7 @@ import {
   type TgDialog,
   TgLoginWait,
   type TgLoginMethod,
+  TgSessionEnd,
   type TgMode,
   type TgRole,
   type ThreadId,
@@ -88,7 +89,7 @@ export class TelegramDesk extends Context.Service<
       readonly password: string;
     }) => Effect.Effect<void, TelegramDeskError>;
     readonly loginConfirm: (loginId: string) => Effect.Effect<void, TelegramDeskError>;
-    readonly loginCancel: (loginId: string) => Effect.Effect<void, TelegramDeskError>;
+    readonly loginCancel: (loginId: string) => Effect.Effect<TgSessionEnd, TelegramDeskError>;
     readonly dialogs: (input: {
       readonly accountKey: string;
       readonly people: boolean;
@@ -108,7 +109,7 @@ export class TelegramDesk extends Context.Service<
       readonly accountKey: string;
       readonly paused: boolean;
     }) => Effect.Effect<void, TelegramDeskError>;
-    readonly disconnect: (accountKey: string) => Effect.Effect<void, TelegramDeskError>;
+    readonly disconnect: (accountKey: string) => Effect.Effect<TgSessionEnd, TelegramDeskError>;
     /** One `/tg/wait` round: the only caller of it. */
     readonly pumpOnce: Effect.Effect<void, TelegramDeskError>;
     /** One page per account: a gap first, else backfill; plus the sweep and the daily prune. */
@@ -314,7 +315,7 @@ export const make = Effect.gen(function* () {
       passThrough("/tg/login/confirm", { loginId }),
     ),
     loginCancel: Effect.fn("TelegramDesk.loginCancel")((loginId) =>
-      passThrough("/tg/login/cancel", { loginId }),
+      call("/tg/login/cancel", { loginId }, TgSessionEnd),
     ),
     dialogs: Effect.fn("TelegramDesk.dialogs")(function* (input) {
       const rows = yield* call("/tg/dialogs", input, Schema.Array(TgVaultDialog));
@@ -331,7 +332,7 @@ export const make = Effect.gen(function* () {
     move: Effect.fn("TelegramDesk.move")((input) => thenSync("/tg/move", input)),
     pause: Effect.fn("TelegramDesk.pause")((input) => passThrough("/tg/pause", input)),
     disconnect: Effect.fn("TelegramDesk.disconnect")((accountKey) =>
-      thenSync("/tg/disconnect", { accountKey }),
+      call("/tg/disconnect", { accountKey }, TgSessionEnd).pipe(Effect.tap(() => sync)),
     ),
     pumpOnce,
     tick,

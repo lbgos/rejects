@@ -16,7 +16,10 @@ import { plural, t, uiLanguage } from "../i18n";
 import { cn } from "../lib/utils";
 import { ACTION_ROW, FIELD_ROW, failed, Row, Section } from "./rows";
 import { TG_ROLE_LABEL, tgAccountStatus } from "./TelegramAccounts";
-import { useTelegramLogin } from "./TelegramLoginSheet";
+import { useTelegramLogin, warnDeviceLeft } from "./TelegramLoginSheet";
+
+const reason = (cause: unknown) =>
+  cause instanceof Error ? cause.message : t("That did not work.");
 
 /** "Read" as a choice, which the shared "Read" (a message was read) cannot say in uk and ru. */
 const PICK = {
@@ -90,7 +93,10 @@ export function TelegramAccountPage({
             variant="destructive-outline"
             onClick={() =>
               void botRequest(environmentId, TG.disconnect, { accountKey: account.key }).then(
-                onGone,
+                ({ deviceLeft }) => {
+                  if (deviceLeft) warnDeviceLeft();
+                  onGone();
+                },
                 failed,
               )
             }
@@ -144,12 +150,18 @@ function TelegramChatPicker({
         setError(null);
       },
       (cause: unknown) => {
-        if (!controller.signal.aborted)
-          setError(cause instanceof Error ? cause.message : t("That did not work."));
+        if (!controller.signal.aborted) setError(reason(cause));
       },
     );
     return () => controller.abort();
   }, [environmentId, account.key, people]);
+  const retry = () => {
+    setError(null);
+    botRequest(environmentId, TG.dialogs, { accountKey: account.key, people }).then(
+      setRows,
+      (cause: unknown) => setError(reason(cause)),
+    );
+  };
 
   const mine = new Map(
     state.chats
@@ -266,8 +278,11 @@ function TelegramChatPicker({
           />
         </li>
         {error ? (
-          <li className="px-4 py-2.5 text-destructive-foreground max-md:px-5 max-md:text-bot-body">
-            {error}
+          <li className={FIELD_ROW}>
+            <span className="min-w-0 text-destructive-foreground">{error}</span>
+            <Button size="sm" variant="outline" className="shrink-0" onClick={retry}>
+              {t("Try again")}
+            </Button>
           </li>
         ) : rows === null ? (
           <li className="px-4 py-2.5 text-muted-foreground max-md:px-5 max-md:text-bot-body">

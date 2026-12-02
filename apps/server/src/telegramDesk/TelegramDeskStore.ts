@@ -97,10 +97,9 @@ const make = Effect.gen(function* () {
       ${message.from}, ${message.senderId}, ${message.senderName}, ${message.text},
       ${message.media}, ${message.replyTo}, ${message.mentioned ? 1 : 0}
     )
-    ON CONFLICT (account_key, chat_id, message_id) DO UPDATE SET
+    ON CONFLICT (account_key, chat_id, message_id, bot_thread_id) DO UPDATE SET
       text = excluded.text, media = excluded.media, sender_name = excluded.sender_name,
       mentioned = excluded.mentioned
-    WHERE tg_messages.bot_thread_id = excluded.bot_thread_id
   `;
 
   const advance = (chat: ChatRow, messageId: number, now: string) => sql`
@@ -119,7 +118,15 @@ const make = Effect.gen(function* () {
 
   // Untraced: one call per delivered event, inside the pump's traced transaction.
   const applyEvent = Effect.fnUntraced(function* (event: TgEvent, now: string) {
-    if (event.type === "account") return undefined;
+    if (event.type === "account") {
+      // Back from a pause or a new login: nothing was buffered meanwhile, so read the gap.
+      if (event.status === "connected")
+        yield* sql`
+          UPDATE tg_chats SET reconcile = 1
+          WHERE account_key = ${event.accountKey} AND mode != 'off'
+        `;
+      return undefined;
+    }
     if (event.type === "deleted") {
       if (event.messageIds.length === 0) return undefined;
       yield* event.chatId === null

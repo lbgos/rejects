@@ -75,6 +75,7 @@ type Store = Pick<
 
 const REVOKED = "Telegram ended this session. Log in again.";
 const WAIT_MAX_MS = 30_000;
+const LOGOUT_MS = 15_000;
 
 interface Login {
   readonly id: string;
@@ -89,7 +90,9 @@ interface Login {
   changed: Deferred.Deferred<void>;
   answer: Deferred.Deferred<string> | undefined;
   client: TgClient | undefined;
-  signedIn: boolean;
+  /** Telegram took a first factor, so the session may already be in the owner's Devices list. */
+  authorized: boolean;
+  deviceLeft: boolean;
   finished: boolean;
   fiber: Fiber.Fiber<void> | undefined;
 }
@@ -326,6 +329,52 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
   });
   const startClient = (key: string) => openClient(key).pipe(Effect.forkIn(scope), Effect.asVoid);
 
+  /**
+   * False when Telegram did not take the logout in time. A timed-out call stays pending until the
+   * caller closes the client.
+   */
+  const logOutClient = Effect.fn("TelegramAccounts.logOutClient")((client: TgClient) =>
+    call(() => client.logOut()).pipe(
+      Effect.catchIf(
+        (fault) => fault.kind === "revoked",
+        () => Effect.void,
+      ),
+      Effect.timeoutOption(Duration.millis(LOGOUT_MS)),
+      Effect.map(Option.isSome),
+      Effect.catch((fault) =>
+        Effect.logWarning("telegram logout failed", { error: fault.message }).pipe(
+          Effect.as(false),
+        ),
+      ),
+    ),
+  );
+
+  /**
+   * Logs a session out of Telegram before its file goes, so no device stays in the owner's list.
+   * With no running client it opens the file. False when Telegram may still list the session.
+   */
+  const endSession = Effect.fn("TelegramAccounts.endSession")(function* (
+    file: string,
+    running: TgClient | undefined,
+  ) {
+    if (running !== undefined) return yield* logOutClient(running);
+    if (!(yield* fs.exists(file).pipe(Effect.orElseSucceed(() => false)))) return true;
+    const opened = yield* newClient(file).pipe(
+      Effect.tapError((fault) =>
+        Effect.logWarning("telegram logout could not open the session", { error: fault.message }),
+      ),
+      Effect.option,
+    );
+    if (Option.isNone(opened)) return false;
+    const ended = yield* logOutClient(opened.value);
+    yield* call(() => opened.value.close()).pipe(Effect.ignore);
+    return ended;
+  });
+
+  /** An account back from a pause or a new login: the server reads what it missed from history. */
+  const pushConnected = (key: string) =>
+    push((seq) => ({ type: "account", seq, accountKey: key, status: "connected", error: null }));
+
   /** Refusals and flood waits for one account's reads. */
   const readable = Effect.fn("TelegramAccounts.readable")(function* (key: string) {
     const account = store.telegram().accounts[key];
@@ -404,6 +453,14 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
     return yield* Deferred.await(answer);
   });
 
+  const askPassword = Effect.fn("TelegramAccounts.askPassword")(function* (
+    current: Login,
+    wrong: boolean,
+  ) {
+    current.authorized = true;
+    return yield* ask(current, { step: "password", wrong });
+  });
+
   const qrFlow = (current: Login, client: TgClient) => {
     let wrong = 0;
     return call((signal) =>
@@ -413,7 +470,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         password: () =>
           wrong >= PASSWORD_TRIES
             ? Promise.reject(tgFault("failed", "Too many wrong passwords."))
-            : runPromise(ask(current, { step: "password", wrong: wrong > 0 })),
+            : runPromise(askPassword(current, wrong > 0)),
         onWrongPassword: () => {
           wrong += 1;
         },
@@ -428,7 +485,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
   ) {
     for (let tries = 0; ; tries += 1) {
       if (tries >= PASSWORD_TRIES) return yield* tgFault("failed", "Too many wrong passwords.");
-      const password = yield* ask(current, { step: "password", wrong: tries > 0 });
+      const password = yield* askPassword(current, tries > 0);
       const result = yield* call((signal) => client.checkPassword(password, signal)).pipe(
         Effect.result,
       );
@@ -470,11 +527,11 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
     if (current.answer !== undefined) yield* Deferred.interrupt(current.answer);
     const client = current.client;
     if (client !== undefined) {
-      if (current.signedIn) yield* call(() => client.logOut()).pipe(Effect.ignore);
+      if (current.authorized) current.deviceLeft = !(yield* endSession(current.file, client));
       yield* call(() => client.close()).pipe(Effect.ignore);
     }
     yield* removeSession(current.file);
-    yield* setStep(current, { step: "failed", message });
+    yield* setStep(current, { step: "failed", message, deviceLeft: current.deviceLeft });
   });
 
   /** Confirmed: the session file becomes the account's, keeping a known account's role and chats. */
@@ -485,8 +542,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
     key: string,
   ) {
     yield* call(() => client.close()).pipe(Effect.ignore);
-    const old = clients.get(key);
-    if (old !== undefined) yield* call(() => old.logOut()).pipe(Effect.ignore);
+    current.deviceLeft = !(yield* endSession(sessionFile(key), clients.get(key)));
     yield* closeClient(key);
     yield* removeSession(sessionFile(key));
     yield* moveSession(current.file, sessionFile(key));
@@ -521,9 +577,9 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         },
       };
     }).pipe(Effect.mapError((error) => tgFault("failed", error.message)));
-    current.signedIn = false;
     current.finished = true;
-    yield* setStep(current, { step: "done", accountKey: key });
+    yield* setStep(current, { step: "done", accountKey: key, deviceLeft: current.deviceLeft });
+    yield* pushConnected(key);
     yield* startClient(key);
   }, Effect.uninterruptible);
 
@@ -535,7 +591,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         current.method === "qr" || current.phone === undefined
           ? yield* qrFlow(current, client)
           : yield* phoneFlow(current, client, current.phone);
-      current.signedIn = true;
+      current.authorized = true;
       const known = Object.entries(store.telegram().accounts).find(
         ([, account]) => account.userId === user.id,
       );
@@ -608,12 +664,27 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
     } satisfies TgVaultState;
   });
 
-  // A crash during a login leaves its session file; nothing can resume it.
-  yield* fs.readDirectory(store.telegramDir).pipe(
-    Effect.flatMap((names) =>
+  /** A crash during a login leaves its session, which nothing can resume: it ends like Cancel. */
+  const dropLeftLogins = fs.readDirectory(store.telegramDir).pipe(
+    Effect.map((names) => [
+      ...new Set(
+        names
+          .filter((name) => name.startsWith("login-"))
+          .map((name) => path.join(store.telegramDir, name.replace(/-(wal|shm|journal)$/, ""))),
+      ),
+    ]),
+    Effect.flatMap((files) =>
       Effect.forEach(
-        names.filter((name) => name.startsWith("login-")),
-        (name) => fs.remove(path.join(store.telegramDir, name), { force: true }),
+        files,
+        (file) =>
+          endSession(file, undefined).pipe(
+            Effect.tap((ended) =>
+              ended
+                ? Effect.void
+                : Effect.logWarning("a login left by a crash may stay in Telegram's Devices list"),
+            ),
+            Effect.andThen(removeSession(file)),
+          ),
         { discard: true },
       ),
     ),
@@ -627,8 +698,14 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
   );
 
   return {
-    /** Connects every account that was connected before the restart. */
-    start: Effect.forEach(Object.keys(store.telegram().accounts), startClient, { discard: true }),
+    /** Ends logins a crash left, then connects every account that was connected before. */
+    start: dropLeftLogins.pipe(
+      Effect.andThen(
+        Effect.suspend(() =>
+          Effect.forEach(Object.keys(store.telegram().accounts), startClient, { discard: true }),
+        ),
+      ),
+    ),
     state,
     setApi: Effect.fn("TelegramAccounts.setApi")(function* (apiId: number, apiHash: string) {
       if (!Number.isInteger(apiId) || apiId < 1) return yield* fail("The API ID is a number.");
@@ -673,7 +750,8 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         changed: Deferred.makeUnsafe<void>(),
         answer: undefined,
         client: undefined,
-        signedIn: false,
+        authorized: false,
+        deviceLeft: false,
         finished: false,
         fiber: undefined,
       };
@@ -704,6 +782,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
       const current = yield* loginNamed(loginId);
       if (current.fiber !== undefined) yield* Fiber.interrupt(current.fiber);
       yield* endLogin(current, "Cancelled.");
+      return { deviceLeft: current.deviceLeft };
     }),
     dialogs: Effect.fn("TelegramAccounts.dialogs")(function* (accountKey: string, people: boolean) {
       const rows = yield* dialogsOf(accountKey, false);
@@ -896,12 +975,13 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
     }),
     pause: Effect.fn("TelegramAccounts.pause")(function* (accountKey: string, paused: boolean) {
       yield* editAccount(accountKey, (account) => ({ ...account, paused }));
-      if (paused) yield* closeClient(accountKey);
-      else yield* startClient(accountKey);
+      if (paused) return yield* closeClient(accountKey);
+      if (store.telegram().accounts[accountKey]?.status !== "connected") return;
+      yield* pushConnected(accountKey);
+      yield* startClient(accountKey);
     }),
     disconnect: Effect.fn("TelegramAccounts.disconnect")(function* (accountKey: string) {
-      const client = clients.get(accountKey);
-      if (client !== undefined) yield* call(() => client.logOut()).pipe(Effect.ignore);
+      const ended = yield* endSession(sessionFile(accountKey), clients.get(accountKey));
       yield* closeClient(accountKey);
       yield* removeSession(sessionFile(accountKey));
       dialogCache.delete(accountKey);
@@ -909,6 +989,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         const { [accountKey]: _gone, ...accounts } = file.accounts;
         return { ...file, accounts };
       });
+      return { deviceLeft: !ended };
     }),
   };
 });

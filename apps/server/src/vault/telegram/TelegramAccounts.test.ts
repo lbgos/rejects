@@ -80,7 +80,10 @@ const makeWorld = () => {
     code: "12345",
     sentCodes: 0,
     loggedOut: [] as Array<number>,
+    logOutFaults: [] as Array<TgFault>,
     closed: 0,
+    dialogCalls: 0,
+    dialogFaults: [] as Array<TgFault>,
     historyCalls: 0,
     historyFaults: [] as Array<TgFault>,
     history: (_chatId: number, _query: TgHistoryQuery): ReadonlyArray<TgMessage> => [],
@@ -135,10 +138,20 @@ const makeWorld = () => {
         throw tgFault("password_invalid", "That password did not work.");
       return this.signedIn(world.next);
     };
+    /** A client opened only to log out has not read its file yet. */
     logOut: TgClient["logOut"] = async () => {
-      if (this.user) world.loggedOut.push(this.user.id);
+      const fault = world.logOutFaults.shift();
+      if (fault) throw fault;
+      const text = NodeFS.existsSync(this.file) ? NodeFS.readFileSync(this.file, "utf8") : "";
+      const user = this.user ?? (text.length > 0 ? (JSON.parse(text) as TgUser) : null);
+      if (user) world.loggedOut.push(user.id);
     };
-    dialogs: TgClient["dialogs"] = async () => DIALOGS;
+    dialogs: TgClient["dialogs"] = async () => {
+      world.dialogCalls += 1;
+      const fault = world.dialogFaults.shift();
+      if (fault) throw fault;
+      return DIALOGS;
+    };
     history: TgClient["history"] = async (chatId, query) => {
       world.historyCalls += 1;
       const fault = world.historyFaults.shift();
@@ -179,7 +192,7 @@ const setup = Effect.gen(function* () {
     appVersion: "test",
   });
   yield* tg.setApi(12345, "0123456789abcdef0123456789abcdef");
-  return { tg, world, store, fs };
+  return { tg, world, store, fs, path };
 });
 type Setup = Effect.Success<typeof setup>;
 
@@ -277,10 +290,11 @@ it.layer(layer)("TelegramAccounts login", (it) => {
       yield* until("confirm");
       const files = yield* fs.readDirectory(store.telegramDir);
       assert.strictEqual(files.filter((name) => name.startsWith("login-")).length, 1);
-      yield* tg.loginCancel(loginId);
+      assert.deepStrictEqual(yield* tg.loginCancel(loginId), { deviceLeft: false });
       assert.deepStrictEqual((yield* tg.loginWait(loginId, 0, 0)).step, {
         step: "failed",
         message: "Cancelled.",
+        deviceLeft: false,
       });
       assert.deepStrictEqual(world.loggedOut, [MOM.id]);
       assert.deepStrictEqual(yield* fs.readDirectory(store.telegramDir), []);
@@ -296,7 +310,10 @@ it.layer(layer)("TelegramAccounts login", (it) => {
         const { tg } = env;
         const key = yield* connect(env, MOM, "observe");
         yield* tg.setChat({ accountKey: key, chatId: PARENTS, mode: "read", botThreadId: BOT });
+        // Paused, no client runs: the old session is opened only to log it out.
+        yield* tg.pause(key, true);
         assert.strictEqual(yield* connect(env, MOM, "observe"), key);
+        assert.deepStrictEqual(env.world.loggedOut, [MOM.id]);
         assert.deepStrictEqual(
           (yield* tg.state).chats.map((chat) => chat.chatId),
           [PARENTS],
@@ -309,6 +326,7 @@ it.layer(layer)("TelegramAccounts login", (it) => {
         assert.deepStrictEqual(yield* until("failed"), {
           step: "failed",
           message: "This Telegram account is already connected as read only.",
+          deviceLeft: false,
         });
       }),
   );
@@ -326,6 +344,67 @@ it.layer(layer)("TelegramAccounts login", (it) => {
       yield* start("+380501111111");
       yield* start("+380502222222");
       assert.match(yield* failure(start("+380503333333")), /Telegram codes are limited/);
+    }),
+  );
+
+  it.effect("a login past five minutes logs its session out and deletes it", () =>
+    Effect.gen(function* () {
+      const { tg, world, store, fs } = yield* setup;
+      const { loginId } = yield* tg.loginStart({ role: "desk", botThreadId: BOT, method: "qr" });
+      const until = follow(tg, loginId);
+      yield* until("qr");
+      world.scan();
+      yield* until("confirm");
+      yield* TestClock.adjust("5 minutes");
+      assert.deepStrictEqual(yield* until("failed"), {
+        step: "failed",
+        message: "The login took over five minutes.",
+        deviceLeft: false,
+      });
+      assert.deepStrictEqual(world.loggedOut, [MOM.id]);
+      assert.deepStrictEqual(yield* fs.readDirectory(store.telegramDir), []);
+    }),
+  );
+
+  it.effect("start logs out and deletes a login a crash left behind", () =>
+    Effect.gen(function* () {
+      const { tg, world, store, fs, path } = yield* setup;
+      const left = path.join(store.telegramDir, "login-crashed.db");
+      yield* fs.writeFileString(left, JSON.stringify(MOM));
+      yield* fs.writeFileString(`${left}-wal`, "");
+      yield* tg.start;
+      assert.deepStrictEqual(world.loggedOut, [MOM.id]);
+      assert.deepStrictEqual(yield* fs.readDirectory(store.telegramDir), []);
+    }),
+  );
+});
+
+it.layer(layer)("TelegramAccounts pause and disconnect", (it) => {
+  it.effect("Resume reports the account back; Disconnect logs out a paused account too", () =>
+    Effect.gen(function* () {
+      const env = yield* setup;
+      const { tg, world, store, fs } = env;
+      const mom = yield* connect(env, MOM, "observe");
+      const desk = yield* connect(env, DESK, "desk");
+      yield* tg.setChat({ accountKey: mom, chatId: PARENTS, mode: "read", botThreadId: BOT });
+      const { stream, next } = yield* tg.wait(null, 0, 0);
+      yield* tg.pause(mom, true);
+      assert.strictEqual(
+        yield* failure(tg.history({ accountKey: mom, chatId: PARENTS, limit: 100 })),
+        "This account is paused.",
+      );
+      yield* tg.pause(mom, false);
+      // Nothing was buffered while paused, so the server reads the gap from history.
+      assert.deepStrictEqual((yield* tg.wait(stream, next, 0)).events, [
+        { type: "account", seq: next + 1, accountKey: mom, status: "connected", error: null },
+      ]);
+      yield* tg.pause(mom, true);
+      assert.deepStrictEqual(yield* tg.disconnect(mom), { deviceLeft: false });
+      assert.deepStrictEqual(world.loggedOut, [MOM.id]);
+      world.logOutFaults.push(tgFault("failed", "Telegram did not answer."));
+      assert.deepStrictEqual(yield* tg.disconnect(desk), { deviceLeft: true });
+      assert.deepStrictEqual(yield* fs.readDirectory(store.telegramDir), []);
+      assert.deepStrictEqual((yield* tg.state).accounts, []);
     }),
   );
 });
@@ -420,6 +499,28 @@ it.layer(layer)("TelegramAccounts chats", (it) => {
         ]);
         assert.strictEqual(accounts[desk]?.chats[String(PARENTS)]?.mode, "read");
       }),
+  );
+
+  it.effect("the chat list is cached for a minute and read at most every 30 s", () =>
+    Effect.gen(function* () {
+      const env = yield* setup;
+      const { tg, world } = env;
+      const key = yield* connect(env, MOM, "desk");
+      world.dialogFaults.push(tgFault("failed", "Telegram did not answer."));
+      assert.strictEqual(yield* failure(tg.dialogs(key, false)), "Telegram did not answer.");
+      assert.strictEqual(
+        yield* failure(tg.dialogs(key, false)),
+        "Telegram's chat list was just read. Try again in half a minute.",
+      );
+      yield* TestClock.adjust("30 seconds");
+      yield* tg.dialogs(key, false);
+      yield* TestClock.adjust("59 seconds");
+      yield* tg.dialogs(key, true);
+      assert.strictEqual(world.dialogCalls, 2);
+      yield* TestClock.adjust("1 second");
+      yield* tg.dialogs(key, false);
+      assert.strictEqual(world.dialogCalls, 3);
+    }),
   );
 
   it.effect("a move refuses a chat bound to another bot and changes nothing", () =>

@@ -17,12 +17,12 @@ export const layer = Layer.unwrap(
       route(ENDPOINTS.loginCode, (input) => desk.loginCode(input).pipe(ok)),
       route(ENDPOINTS.loginPassword, (input) => desk.loginPassword(input).pipe(ok)),
       route(ENDPOINTS.loginConfirm, ({ loginId }) => desk.loginConfirm(loginId).pipe(ok)),
-      route(ENDPOINTS.loginCancel, ({ loginId }) => desk.loginCancel(loginId).pipe(ok)),
+      route(ENDPOINTS.loginCancel, ({ loginId }) => desk.loginCancel(loginId)),
       route(ENDPOINTS.dialogs, (input) => desk.dialogs(input)),
       route(ENDPOINTS.chat, (input) => desk.setChat(input).pipe(ok)),
       route(ENDPOINTS.move, (input) => desk.move(input).pipe(ok)),
       route(ENDPOINTS.pause, (input) => desk.pause(input).pipe(ok)),
-      route(ENDPOINTS.disconnect, ({ accountKey }) => desk.disconnect(accountKey).pipe(ok)),
+      route(ENDPOINTS.disconnect, ({ accountKey }) => desk.disconnect(accountKey)),
     );
   }),
 );
