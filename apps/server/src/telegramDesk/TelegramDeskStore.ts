@@ -116,7 +116,7 @@ const make = Effect.gen(function* () {
     )
     ON CONFLICT (account_key, chat_id, message_id, bot_thread_id) DO UPDATE SET
       text = excluded.text, media = excluded.media, sender_name = excluded.sender_name,
-      mentioned = excluded.mentioned
+      mentioned = excluded.mentioned, forwarded = excluded.forwarded
   `;
 
   const advance = (chat: ChatRow, messageId: number, now: string) => sql`

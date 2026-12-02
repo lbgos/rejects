@@ -20,7 +20,7 @@ const withDesk = Effect.fn("TelegramDeskTools.call")(function* <A>(
 });
 
 export const layer = Access.toLayer(TelegramDeskToolkit, {
-  tg_chats: Access.readsAsCaller(() => withDesk((desk, scope) => desk.chats(scope))),
+  tg_chats: Access.readsAsCaller(() => withDesk((desk, scope) => desk.chats(scope), true)),
   tg_read: Access.readsAsCaller((input) =>
     withDesk((desk, scope) => desk.read(scope, input), true),
   ),

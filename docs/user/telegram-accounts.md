@@ -50,6 +50,8 @@ its chats and proposes notes: how you write, standing answers to questions paren
 about the place. They wait on the bot's **Memory** screen under **From Telegram**. **Accept** keeps
 one as your own note, **Edit** changes it first, **Reject** drops it for good. Nothing is kept
 before you decide, and a proposal never holds a number or name that only someone else wrote.
+Messages stored before learning arrived are skipped, because the bot cannot tell which of them you
+forwarded.
 
 ## Attendance and the morning line
 

@@ -21,7 +21,7 @@ const sealing =
 // Tools without parameters omit them: an empty Schema.Struct encodes to a root anyOf, which MCP rejects.
 export const TelegramDeskToolkit = Toolkit.make(
   Tool.make("tg_chats", {
-    description: "The Telegram chats bound to you: chatId, title, kind, mode and messages stored.",
+    description: `The Telegram chats bound to you: chatId, title, kind, mode and messages stored. ${sealing}`,
     ...result,
   }).annotate(Tool.Readonly, true),
   Tool.make("tg_read", {

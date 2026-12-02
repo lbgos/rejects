@@ -83,12 +83,11 @@ interface ProposalRow {
   readonly status: string;
 }
 
-/** SQLite hands booleans back as 0 or 1. */
-type StoredLearnRow = Omit<LearnRow, "forwarded"> & { readonly forwarded: number };
-const learnRow = (row: StoredLearnRow): LearnRow => ({ ...row, forwarded: row.forwarded === 1 });
+/** SQLite hands booleans back as 0 or 1; NULL marks a row stored before forwards were marked. */
+type StoredLearnRow = Omit<LearnRow, "forwarded"> & { readonly forwarded: number | null };
+const learnRow = (row: StoredLearnRow): LearnRow => ({ ...row, forwarded: row.forwarded !== 0 });
 
 const REPLY_WINDOW_MS = 30 * 60_000;
-const CONTEXT_ROWS = 2_000;
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -148,31 +147,30 @@ const make = Effect.gen(function* () {
     LIMIT ${LEARN_BATCH * LEARN_CALLS}
   `;
 
+  /** The message each answer replies to: its reply link, else the last one from someone else within 30 minutes. */
   const contextRows = (
     botThreadId: ThreadId,
     batch: ReadonlyArray<LearnRow>,
-  ): Effect.Effect<ReadonlyArray<LearnRow>, SqlError.SqlError> => {
-    const chats = [...new Set(batch.map((row) => row.chatId))];
-    const replies = batch.flatMap((row) => (row.replyTo === null ? [] : [row.replyTo]));
-    const from = DateTime.formatIso(
-      DateTime.makeUnsafe(Date.parse(batch[0]!.at) - REPLY_WINDOW_MS),
-    );
-    const to = batch.at(-1)!.at;
-    return sql<StoredLearnRow>`
-      SELECT m.chat_id AS "chatId", c.title AS "chatTitle", c.kind AS "chatKind",
-        m.message_id AS "messageId", m.at, m.sender, m.sender_name AS "senderName", m.text,
-        m.reply_to AS "replyTo", m.forwarded
-      FROM tg_messages m
-      JOIN tg_chats c ON c.bot_thread_id = m.bot_thread_id AND c.chat_id = m.chat_id
-      WHERE m.bot_thread_id = ${botThreadId} AND m.sender = 'them' AND m.deleted = 0
-        AND m.chat_id IN ${sql.in(chats)}
-        AND ((m.at >= ${from} AND m.at <= ${to})
-          ${replies.length > 0 ? sql`OR m.message_id IN ${sql.in(replies)}` : sql``})
-      GROUP BY m.chat_id, m.message_id
-      ORDER BY m.at, m.message_id
-      LIMIT ${CONTEXT_ROWS}
-    `.pipe(Effect.map((rows) => rows.map(learnRow)));
-  };
+  ): Effect.Effect<ReadonlyArray<LearnRow>, SqlError.SqlError> =>
+    Effect.forEach(batch, (row) => {
+      const from = DateTime.formatIso(DateTime.makeUnsafe(Date.parse(row.at) - REPLY_WINDOW_MS));
+      return sql<StoredLearnRow>`
+        SELECT m.chat_id AS "chatId", c.title AS "chatTitle", c.kind AS "chatKind",
+          m.message_id AS "messageId", m.at, m.sender, m.sender_name AS "senderName", m.text,
+          m.reply_to AS "replyTo", m.forwarded
+        FROM tg_messages m
+        JOIN tg_chats c ON c.bot_thread_id = m.bot_thread_id AND c.chat_id = m.chat_id
+        WHERE m.bot_thread_id = ${botThreadId} AND m.chat_id = ${row.chatId}
+          AND m.sender = 'them' AND m.deleted = 0 AND m.text != ''
+          AND ${
+            row.replyTo === null
+              ? sql`m.at < ${row.at} AND m.at >= ${from}`
+              : sql`m.message_id = ${row.replyTo}`
+          }
+        ORDER BY m.at DESC, m.message_id DESC
+        LIMIT 1
+      `;
+    }).pipe(Effect.map((found) => found.flat().map(learnRow)));
 
   const learn = Effect.fn("NoteProposals.learn")(function* (input: {
     readonly bot: { readonly threadId: ThreadId; readonly name: string };
@@ -204,7 +202,8 @@ const make = Effect.gen(function* () {
       `;
       const waiting = known.filter((row) => row.status === "pending").length;
       if (notes.length + waiting >= BOT_MEMORY_NOTES_MAX - LEARN_NOTES_MARGIN) break;
-      const messages = learnMessages(batch, yield* contextRows(botThreadId, batch));
+      const context = yield* contextRows(botThreadId, batch);
+      const messages = learnMessages(batch, context);
       const advance = sql`
         INSERT INTO tg_learn (bot_thread_id, learned_at) VALUES (${botThreadId}, ${batch.at(-1)!.at})
         ON CONFLICT (bot_thread_id) DO UPDATE SET learned_at = excluded.learned_at
@@ -238,6 +237,7 @@ const make = Effect.gen(function* () {
         known: new Set(known.map((row) => row.hash)),
         noteTexts: notes.map((note) => note.text),
         style,
+        names: [...new Set([...batch, ...context].map((row) => row.senderName))],
       });
       refused += checked.refused.length;
       if (checked.refused.length > 0)
