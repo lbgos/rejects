@@ -3623,6 +3623,13 @@ describe("OrchestratorMcpService provider resolution", () => {
             })
             .pipe(Effect.flip);
           assert.include(sealedSchedule.message, "read Telegram");
+          const sealedUpdate = yield* mcp
+            .updateScheduledTask(scope, {
+              scheduledTaskId: ScheduledTaskId.make("scheduled-task:pickup"),
+              prompt: "Remind about pickup at 18:00",
+            })
+            .pipe(Effect.flip);
+          assert.include(sealedUpdate.message, "read Telegram");
         }),
     );
 

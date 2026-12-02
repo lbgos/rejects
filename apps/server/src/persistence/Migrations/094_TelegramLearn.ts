@@ -4,8 +4,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  // A forwarded message is someone else's text, even when the owner sent it.
-  yield* sql`ALTER TABLE tg_messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0`;
+  // A forwarded message is someone else's text, even when the owner sent it. Rows stored before
+  // this stay NULL: unknown, so the learning pass never takes them as the owner's words.
+  yield* sql`ALTER TABLE tg_messages ADD COLUMN forwarded INTEGER`;
 
   // Nothing here is a memory note: a row becomes one only on the owner's Accept. A rejected row
   // keeps its hash so the nightly pass never offers it again.

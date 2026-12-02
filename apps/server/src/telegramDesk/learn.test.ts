@@ -37,7 +37,13 @@ const messages = [
   }),
   message("-100:4", "Марічка Коваль сьогодні з бабусею, Олена"),
   message("-100:5", "Детали тут https://example.org/pay — оплата до 10 числа"),
+  message("-100:6", "Добре, передам вихователю", {
+    name: "Оксана",
+    text: "Сьогодні Данилу забере тато",
+  }),
 ];
+/** Sender names in the batch, the owner's among them. */
+const names = ["Олена", "Оксана Петренко", "Ірина", "Марта"];
 
 const note = (fields: Partial<LearnNote>): LearnNote => ({
   kind: "sop",
@@ -149,6 +155,36 @@ describe("checkProposal", () => {
       refused: /style names 8:00/,
     },
     {
+      name: "a parent's name opening the note",
+      note: note({
+        kind: "context",
+        messageId: "-100:3",
+        text: "Марта просить писати до 8:00",
+        quote: "пишіть мені до 8:00",
+      }),
+      refused: /names Марта/,
+    },
+    {
+      name: "a child's name the parent wrote, opening the note",
+      note: note({
+        kind: "context",
+        messageId: "-100:6",
+        text: "Данилу забирає тато, вихователю передають",
+        quote: "передам вихователю",
+      }),
+      refused: /names Данилу/,
+    },
+    {
+      name: "the owner's name opening a style note",
+      note: note({
+        kind: "style",
+        messageId: "-100:3",
+        text: "Олена пише коротко і тепло",
+        quote: "Добрий день!",
+      }),
+      refused: /names Олена/,
+    },
+    {
       name: "a note with a link",
       note: note({
         messageId: "-100:5",
@@ -158,7 +194,7 @@ describe("checkProposal", () => {
       refused: /link/,
     },
   ])("$name", ({ note: input, refused }) => {
-    const result = checkProposal(input, messages);
+    const result = checkProposal(input, messages, names);
     if (refused === undefined) expect(result).toMatchObject({ kind: input.kind });
     else expect(result).toMatch(refused);
   });
@@ -183,6 +219,7 @@ describe("checkProposals", () => {
       known: new Set(),
       noteTexts: [],
       style: true,
+      names,
     });
     expect(first.kept.map((p) => p.kind)).toEqual(["sop", "style"]);
     expect(first.refused).toEqual([
@@ -195,6 +232,7 @@ describe("checkProposals", () => {
       known: new Set([first.kept[0]!.hash]),
       noteTexts: [],
       style: false,
+      names,
     });
     expect(later.kept).toEqual([]);
     const noted = checkProposals({
@@ -203,6 +241,7 @@ describe("checkProposals", () => {
       known: new Set(),
       noteTexts: ["садок працює з 7:30 до 18:00"],
       style: false,
+      names,
     });
     expect(noted.kept).toEqual([]);
   });
