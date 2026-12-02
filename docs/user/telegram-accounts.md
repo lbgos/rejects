@@ -49,7 +49,8 @@ Each night, while the nightly memory check is on, the bot reads the answers you 
 its chats and proposes notes: how you write, standing answers to questions parents ask, and facts
 about the place. They wait on the bot's **Memory** screen under **From Telegram**. **Accept** keeps
 one as your own note, **Edit** changes it first, **Reject** drops it for good. Nothing is kept
-before you decide, and a proposal never holds a number or name that only someone else wrote.
+before you decide. A proposal never holds a number that only someone else wrote, or the name of
+someone in the chat unless you wrote it too; check it for children's names before you accept.
 Messages stored before learning arrived are skipped, because the bot cannot tell which of them you
 forwarded.
 

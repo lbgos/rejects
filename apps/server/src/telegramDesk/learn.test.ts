@@ -49,9 +49,21 @@ const messages = [
     name: "Оксана",
     text: "Оксана тут) Можна завтра принести торт?",
   }),
+  message("-100:9", "Вітаю! Вірно, до 8:00. Люди з молодшої групи — до 8:30", {
+    name: "Віта",
+    text: "Вітаю! Приходити до 8:00, вірно? Люди кажуть по-різному",
+  }),
+  message("-100:10", "Так, до 8:00", {
+    name: "Віра",
+    text: "Вітаю! Вірно, що до 8:00? Люди кажуть по-різному",
+  }),
+  message("-100:11", "Добре, одужуйте", {
+    name: "Іра",
+    text: "Сьогодні не прийдемо, температура",
+  }),
 ];
 /** Sender names in the batch, the owner's among them. */
-const names = ["Олена", "Оксана Петренко", "Ірина", "Марта", "Віталій"];
+const names = ["Олена", "Оксана Петренко", "Ірина", "Марта", "Віталій", "Люда", "Оля", "Ян"];
 
 const note = (fields: Partial<LearnNote>): LearnNote => ({
   kind: "sop",
@@ -173,16 +185,6 @@ describe("checkProposal", () => {
       refused: /names Марта/,
     },
     {
-      name: "a child's name the parent wrote, opening the note",
-      note: note({
-        kind: "context",
-        messageId: "-100:6",
-        text: "Данилу забирає тато, вихователю передають",
-        quote: "передам вихователю",
-      }),
-      refused: /names Данилу/,
-    },
-    {
       name: "the owner's name opening a style note",
       note: note({
         kind: "style",
@@ -213,14 +215,79 @@ describe("checkProposal", () => {
       refused: undefined,
     },
     {
-      name: "a style note opening with a greeting close to a sender's name",
+      name: "openers the owner wrote herself, close to senders' names",
+      note: note({
+        kind: "context",
+        messageId: "-100:9",
+        text: "Вітаю! Вірно: Люди з молодшої групи приходять до 8:30",
+        quote: "Люди з молодшої групи — до 8:30",
+      }),
+      refused: undefined,
+    },
+    {
+      name: "a style note opening with the owner's own Вітаю, with a sender named Віта",
+      note: note({
+        kind: "style",
+        messageId: "-100:9",
+        text: "Вітаю — так починає відповідь, пише коротко",
+        quote: "Вітаю!",
+      }),
+      refused: undefined,
+    },
+    {
+      name: "Вітаю the owner did not write, with a sender named Віта",
       note: note({
         kind: "style",
         messageId: "-100:3",
         text: "Вітаю «Добрий день!» і коротко",
         quote: "Добрий день!",
       }),
-      refused: undefined,
+      refused: /names Вітаю/,
+    },
+    {
+      name: "Вірно when only a parent wrote it and a sender is Віра",
+      note: note({ messageId: "-100:10", text: "Вірно, до 8:00", quote: "до 8:00" }),
+      refused: /names Вірно/,
+    },
+    {
+      name: "Люди when only a parent wrote it and a sender is Люда",
+      note: note({
+        kind: "context",
+        messageId: "-100:10",
+        text: "Люди приходять до 8:00",
+        quote: "до 8:00",
+      }),
+      refused: /names Люди/,
+    },
+    {
+      name: "Олю for a sender named Оля",
+      note: note({
+        kind: "context",
+        messageId: "-100:11",
+        text: "Олю не приводять, коли хворіє",
+        quote: "одужуйте",
+      }),
+      refused: /names Олю/,
+    },
+    {
+      name: "Іру for a sender named Іра",
+      note: note({
+        kind: "context",
+        messageId: "-100:11",
+        text: "Іру просять писати, коли дитина хворіє",
+        quote: "одужуйте",
+      }),
+      refused: /names Іру/,
+    },
+    {
+      name: "Яну in the question for a sender named Ян",
+      note: note({
+        messageId: "-100:11",
+        text: "Одужуйте",
+        quote: "одужуйте",
+        question: "Яну сьогодні не буде?",
+      }),
+      refused: /question names Яну/,
     },
     {
       name: "a question opening with the word a parent wrote after a bracket",
@@ -251,17 +318,6 @@ describe("checkProposal", () => {
         question: "Оксана принести торт?",
       }),
       refused: /question names Оксана/,
-    },
-    {
-      name: "a child's name inside the question",
-      note: note({
-        kind: "context",
-        messageId: "-100:6",
-        text: "Передам вихователю",
-        quote: "передам вихователю",
-        question: "Сьогодні Данилу забере тато?",
-      }),
-      refused: /question names Данилу/,
     },
     {
       name: "a note with a link",
