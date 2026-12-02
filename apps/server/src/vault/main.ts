@@ -13,6 +13,9 @@ import {
   OAuthService,
   SheetInput,
   ThreadId,
+  TgLoginMethod,
+  TgMode,
+  TgRole,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -20,6 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import packageJson from "../../package.json" with { type: "json" };
 import { makeBrowsers } from "./browser.ts";
 import { makeSshLease } from "./lease.ts";
 import { EGRESS_PORTS } from "./egress.ts";
@@ -27,6 +31,7 @@ import { makeGmail } from "./gmail.ts";
 import { makeFlows } from "./oauth.ts";
 import { makeOAuthClient } from "./services.ts";
 import { makeSlack } from "./slack.ts";
+import * as TelegramAccounts from "./telegram/TelegramAccounts.ts";
 import { makeVault, type Vault } from "./Vault.ts";
 import * as VaultStore from "./VaultStore.ts";
 
@@ -130,11 +135,55 @@ const VaultRequests = {
   }),
   "/login/remove": Schema.Struct({ id: Schema.String }),
   "/login/failed": Schema.Struct({ id: Schema.String }),
+  "/tg/state": Schema.Struct({}),
+  "/tg/api": Schema.Struct({ apiId: Schema.Int, apiHash: Schema.String }),
+  "/tg/login/start": Schema.Struct({
+    role: TgRole,
+    botThreadId: ThreadId,
+    method: TgLoginMethod,
+    phone: Optional(Schema.String),
+  }),
+  "/tg/login/wait": Schema.Struct({
+    loginId: Schema.String,
+    after: Schema.Int,
+    waitMs: Schema.Int,
+  }),
+  "/tg/login/code": Schema.Struct({ loginId: Schema.String, code: Schema.String }),
+  "/tg/login/password": Schema.Struct({ loginId: Schema.String, password: Schema.String }),
+  "/tg/login/confirm": Schema.Struct({ loginId: Schema.String }),
+  "/tg/login/cancel": Schema.Struct({ loginId: Schema.String }),
+  "/tg/dialogs": Schema.Struct({ accountKey: Schema.String, people: Schema.Boolean }),
+  "/tg/chat": Schema.Struct({
+    accountKey: Schema.String,
+    chatId: Schema.Int,
+    mode: TgMode,
+    botThreadId: ThreadId,
+  }),
+  "/tg/move": Schema.Struct({
+    from: Schema.String,
+    to: Schema.String,
+    chatIds: Schema.Array(Schema.Int).check(Schema.isMaxLength(500)),
+  }),
+  "/tg/history": Schema.Struct({
+    accountKey: Schema.String,
+    chatId: Schema.Int,
+    limit: Schema.Int,
+    before: Optional(Schema.Int),
+    minId: Optional(Schema.Int),
+  }),
+  "/tg/wait": Schema.Struct({
+    stream: Schema.NullOr(Schema.String),
+    after: Schema.Int,
+    waitMs: Schema.Int,
+  }),
+  "/tg/pause": Schema.Struct({ accountKey: Schema.String, paused: Schema.Boolean }),
+  "/tg/disconnect": Schema.Struct({ accountKey: Schema.String }),
 } as const;
 type Requests = typeof VaultRequests;
 
 const handlers = (
   vault: Vault,
+  telegram: TelegramAccounts.TelegramAccounts,
 ): {
   [K in keyof Requests]: (
     input: Requests[K]["Type"],
@@ -164,10 +213,25 @@ const handlers = (
   "/login/set": (input) => vault.loginSet(input),
   "/login/remove": ({ id }) => vault.loginRemove(id),
   "/login/failed": ({ id }) => vault.loginFailed(id),
+  "/tg/state": () => telegram.state,
+  "/tg/api": ({ apiId, apiHash }) => telegram.setApi(apiId, apiHash),
+  "/tg/login/start": (input) => telegram.loginStart(input),
+  "/tg/login/wait": ({ loginId, after, waitMs }) => telegram.loginWait(loginId, after, waitMs),
+  "/tg/login/code": ({ loginId, code }) => telegram.loginCode(loginId, code),
+  "/tg/login/password": ({ loginId, password }) => telegram.loginPassword(loginId, password),
+  "/tg/login/confirm": ({ loginId }) => telegram.loginConfirm(loginId),
+  "/tg/login/cancel": ({ loginId }) => telegram.loginCancel(loginId),
+  "/tg/dialogs": ({ accountKey, people }) => telegram.dialogs(accountKey, people),
+  "/tg/chat": (input) => telegram.setChat(input),
+  "/tg/move": ({ from, to, chatIds }) => telegram.move(from, to, chatIds),
+  "/tg/history": (input) => telegram.history(input),
+  "/tg/wait": ({ stream, after, waitMs }) => telegram.wait(stream, after, waitMs),
+  "/tg/pause": ({ accountKey, paused }) => telegram.pause(accountKey, paused),
+  "/tg/disconnect": ({ accountKey }) => telegram.disconnect(accountKey),
 });
 
-const routes = (vault: Vault) => {
-  const table = handlers(vault);
+const routes = (vault: Vault, telegram: TelegramAccounts.TelegramAccounts) => {
+  const table = handlers(vault, telegram);
   return (Object.keys(VaultRequests) as Array<keyof Requests>)
     .map((path) => {
       const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(VaultRequests[path]));
@@ -249,14 +313,23 @@ export function runVault(argv: ReadonlyArray<string>) {
         ...(sessionStore ? { lease: makeSshLease(sshTarget, sessionStore) } : {}),
       }),
     });
+    // Telegram clients close in this scope's finalizer, which flushes their update state.
+    const telegram = yield* TelegramAccounts.make({
+      store,
+      loadFactory: () => import("./telegram/client.ts").then((module) => module.makeClient),
+      appVersion: packageJson.version,
+    });
+    yield* telegram.start;
     yield* Effect.logInfo("vault listening", { socket });
     return yield* Layer.launch(
-      HttpRouter.serve(routes(vault), { disableListenLog: true, disableLogger: true }).pipe(
-        Layer.provide(NodeHttpServer.layer(NodeHttp.createServer, { path: socket })),
-      ),
+      HttpRouter.serve(routes(vault, telegram), {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(Layer.provide(NodeHttpServer.layer(NodeHttp.createServer, { path: socket }))),
     );
   });
   program.pipe(
+    Effect.scoped,
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
     NodeRuntime.runMain,
   );

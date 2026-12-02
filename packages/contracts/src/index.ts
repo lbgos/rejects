@@ -85,5 +85,6 @@ export * from "./connections.ts";
 export * from "./automation.ts";
 export * from "./lab.ts";
 export * from "./telegram.ts";
+export * from "./telegramDesk.ts";
 export * from "./voice.ts";
 export * from "./botComputer.ts";
