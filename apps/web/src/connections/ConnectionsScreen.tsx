@@ -16,8 +16,10 @@ import {
   siteName,
   siteOf,
   slackManifest,
+  TELEGRAM_DESK_ENDPOINTS,
   TELEGRAM_ENDPOINTS,
   type TelegramState,
+  type TgDeskState,
 } from "@t3tools/contracts";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ChevronLeftIcon } from "lucide-react";
@@ -50,7 +52,7 @@ import {
 import { usePreparedConnection } from "../state/session";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../state/server";
 import { secretUse } from "./BotSecretCards";
-import { clock, FIELD_ROW, failed, Row, Section, VaultDownNotice } from "./rows";
+import { ACTION_ROW, clock, FIELD_ROW, failed, Row, Section, VaultDownNotice } from "./rows";
 import { SignInSheet } from "./SignInSheet";
 import {
   accountStatus,
@@ -59,6 +61,8 @@ import {
   gmailBrowserAccount,
 } from "./AccountsSection";
 import { SiteIcon } from "./SiteIcon";
+import { TelegramAccounts } from "./TelegramAccounts";
+import { TelegramAccountPage } from "./TelegramChatPicker";
 import { TelegramDetail, telegramStatus } from "./TelegramDetail";
 import { rememberBackPage } from "../bots/backPage";
 import { EdgeSwipeBack } from "../bots/EdgeSwipeBack";
@@ -80,6 +84,7 @@ function fieldLabel(name: string) {
 /** Last loaded state per environment, so a remount (each desktop visit to You) draws it at once. */
 const lastStates = new Map<EnvironmentId, ConnectionsState>();
 const lastTelegrams = new Map<EnvironmentId, TelegramState>();
+const lastTgDesks = new Map<EnvironmentId, TgDeskState>();
 
 const readState = (environmentId: EnvironmentId) =>
   botRequest(environmentId, CONNECTIONS_ENDPOINTS.state, {}).then((next) => {
@@ -93,13 +98,20 @@ const readTelegram = (environmentId: EnvironmentId) =>
     return next;
   });
 
+const readTgDesk = (environmentId: EnvironmentId) =>
+  botRequest(environmentId, TELEGRAM_DESK_ENDPOINTS.state, {}).then((next) => {
+    lastTgDesks.set(environmentId, next);
+    return next;
+  });
+
 const STATUS_ROW = "px-4 py-2.5 text-muted-foreground max-md:px-5 max-md:text-bot-body";
-const ACTION_ROW = "flex flex-wrap gap-2 px-4 py-2.5 max-md:px-5";
 
 type Page =
   | { readonly type: "account"; readonly site: string }
   | { readonly type: "connector"; readonly kind: ConnectionView["kind"] }
-  | { readonly type: "telegram" };
+  | { readonly type: "telegram" }
+  | { readonly type: "tg" }
+  | { readonly type: "tgAccount"; readonly key: string };
 
 /** `visible` false keeps it mounted but stops its polling (a hidden tab in BotTabHost). */
 export function ConnectionsScreen({
@@ -122,7 +134,11 @@ export function ConnectionsScreen({
       ? { type: "connector", kind: search.connector }
       : search.telegram
         ? { type: "telegram" }
-        : null;
+        : search.tg === true
+          ? { type: "tg" }
+          : typeof search.tg === "string"
+            ? { type: "tgAccount", key: search.tg }
+            : null;
   // A detail page pushes in and back pops it, except after an edge swipe, which already moved it.
   const setPage = (next: Page | null, animate = true) => {
     if (next !== null) rememberBackPage();
@@ -148,7 +164,11 @@ export function ConnectionsScreen({
             ? { site: next.site }
             : next.type === "connector"
               ? { connector: next.kind }
-              : { telegram: true },
+              : next.type === "tg"
+                ? { tg: true as const }
+                : next.type === "tgAccount"
+                  ? { tg: next.key }
+                  : { telegram: true as const },
     });
   };
   const [sheet, setSheet] = useState<string | null>(null);
@@ -156,8 +176,12 @@ export function ConnectionsScreen({
   const [telegram, setTelegram] = useState<TelegramState | null>(
     () => lastTelegrams.get(environmentId) ?? null,
   );
+  const [tgDesk, setTgDesk] = useState<TgDeskState | null>(
+    () => lastTgDesks.get(environmentId) ?? null,
+  );
   const [titleScrolled, setTitleScrolled] = useState(false);
   const refresh = () => void readState(environmentId).then(setState, () => undefined);
+  const refreshTg = () => void readTgDesk(environmentId).then(setTgDesk, () => undefined);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the vault's state on mount and polls it while visible; focus catches the return from Google in Safari
   useEffect(() => {
@@ -165,6 +189,7 @@ export function ConnectionsScreen({
     const load = () => {
       void readState(environmentId).then(setState, () => undefined);
       void readTelegram(environmentId).then(setTelegram, () => undefined);
+      void readTgDesk(environmentId).then(setTgDesk, () => undefined);
     };
     load();
     if (!visible) return;
@@ -188,9 +213,19 @@ export function ConnectionsScreen({
     page?.type === "account" ? state?.accounts.find((a) => a.site === page.site) : undefined;
   const connector =
     page?.type === "connector" ? state?.connections.find((c) => c.kind === page.kind) : undefined;
+  const tgPage = page?.type === "tg" || page?.type === "tgAccount";
+  // A gone account's page shows the list it was on.
+  const tgAccount =
+    page?.type === "tgAccount"
+      ? tgDesk?.accounts.find((entry) => entry.key === page.key)
+      : undefined;
   // The home list: You itself, and any detail page whose subject is not there to show.
   const home =
-    !account && !connector && !(page?.type === "telegram" && telegram) && page?.type !== "account";
+    !account &&
+    !connector &&
+    !(page?.type === "telegram" && telegram) &&
+    !(tgPage && tgDesk) &&
+    page?.type !== "account";
   // A detail page is named after what it is about, whether or not it is connected yet.
   const title =
     page?.type === "account"
@@ -199,7 +234,12 @@ export function ConnectionsScreen({
         ? CONNECTION_LABEL[page.kind]
         : page?.type === "telegram"
           ? "Telegram"
-          : t("You");
+          : tgAccount
+            ? tgAccount.name
+            : tgPage
+              ? t("Telegram accounts")
+              : t("You");
+  const back = () => setPage(page?.type === "tgAccount" ? { type: "tg" } : null);
 
   return (
     <div
@@ -211,7 +251,11 @@ export function ConnectionsScreen({
       )}
     >
       {/* You is a tab on a phone: only its detail pages swipe back. */}
-      {page === null ? null : <EdgeSwipeBack onBack={() => setPage(null, false)} />}
+      {page === null ? null : (
+        <EdgeSwipeBack
+          onBack={() => setPage(page.type === "tgAccount" ? { type: "tg" } : null, false)}
+        />
+      )}
       {/* On a phone the shell's floating arrow is a detail page's back button; the header leaves
           room for it. The bar floats over the page from the top edge (bots.css). */}
       <div
@@ -230,11 +274,11 @@ export function ConnectionsScreen({
           </span>
         ) : null}
         <WorkspacePageHeader>
-          {(account || connector || page?.type === "telegram") && !isMobile ? (
+          {(account || connector || page?.type === "telegram" || tgPage) && !isMobile ? (
             <button
               type="button"
               className="-ms-1 flex min-w-0 items-center gap-0.5 text-sm font-medium"
-              onClick={() => setPage(null)}
+              onClick={back}
             >
               <ChevronLeftIcon className="size-4 shrink-0" />
               <span className="truncate">{title}</span>
@@ -270,6 +314,8 @@ export function ConnectionsScreen({
               onOpenConnector={(kind) => setPage({ type: "connector", kind })}
               onSignIn={(site) => void openSheet(site)}
               onRetry={refresh}
+              tgDesk={tgDesk}
+              onOpenTg={() => setPage({ type: "tg" })}
             />
           ) : null}
           {page === null ? <YouNotes environmentId={environmentId} /> : null}
@@ -291,6 +337,24 @@ export function ConnectionsScreen({
             />
           ) : page?.type === "telegram" && telegram ? (
             <TelegramDetail environmentId={environmentId} state={telegram} onState={setTelegram} />
+          ) : tgAccount && tgDesk ? (
+            <TelegramAccountPage
+              environmentId={environmentId}
+              state={tgDesk}
+              account={tgAccount}
+              onChanged={refreshTg}
+              onGone={() => {
+                setPage({ type: "tg" });
+                refreshTg();
+              }}
+            />
+          ) : tgPage && tgDesk ? (
+            <TelegramAccounts
+              environmentId={environmentId}
+              state={tgDesk}
+              onChanged={refreshTg}
+              onOpen={(key) => setPage({ type: "tgAccount", key })}
+            />
           ) : connector ? (
             <ConnectorDetail
               environmentId={environmentId}

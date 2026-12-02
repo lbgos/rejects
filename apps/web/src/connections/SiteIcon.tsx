@@ -8,6 +8,7 @@ import {
   type LucideIcon,
   MailIcon,
   ReceiptTextIcon,
+  SendIcon,
 } from "lucide-react";
 import { cn } from "../lib/utils";
 
@@ -22,10 +23,17 @@ const ICONS: Record<CommonSite["id"], { readonly Icon: LucideIcon; readonly colo
 };
 
 const SLACK = { Icon: HashIcon, color: "text-foreground" };
+const TELEGRAM = { Icon: SendIcon, color: "text-info" };
 const OTHER = { Icon: GlobeIcon, color: "text-muted-foreground" };
 
 export function SiteIcon({ site, className }: { site: string; className?: string }) {
   const known = COMMON_SITES.find((entry) => entry.site === site);
-  const { Icon, color } = known ? ICONS[known.id] : site === "slack.com" ? SLACK : OTHER;
+  const { Icon, color } = known
+    ? ICONS[known.id]
+    : site === "slack.com"
+      ? SLACK
+      : site === "telegram.org"
+        ? TELEGRAM
+        : OTHER;
   return <Icon aria-hidden className={cn("size-4 shrink-0 max-md:size-5", color, className)} />;
 }

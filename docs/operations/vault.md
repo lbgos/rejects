@@ -95,6 +95,37 @@ A bot granted Gmail also connects its own accounts, several per bot, with `gmail
 - Disconnect revokes the grant at Google unless another bot holds the same address (one client and Google user share one grant), then deletes the token.
 - The link and callback path need the same route as `/api/connections/callback`: reachable from the owner's browser, behind the same proxy login.
 
+## Telegram accounts
+
+The vault logs in to Telegram user accounts over MTProto with mtcute (`apps/server/src/vault/telegram/`) and reads the chats the owner turns on. Only that directory imports `@mtcute/*` or `@fuman/*`, and `client.ts` imports exactly `signInQr`, `sendCode`, `signIn`, `checkPassword`, `logOut`, `getMe`, `iterDialogs` and `getHistory` from `@mtcute/core/methods.js`; `client.test.ts` fails on any other name. There is no send, contacts, join, status or read-receipt call.
+
+| Thing                           | Where                                             | Notes                                                                                                                                                            |
+| ------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| App pair (`api_id`, `api_hash`) | `secrets/telegram.api.bin`                        | from my.telegram.org, API development tools. One pair logs in any number of accounts. The server sees only when it was set                                       |
+| Sessions                        | `telegram/<accountKey>.db` (dir 0700, files 0600) | a login writes `telegram/login-<id>.db` and renames it on Confirm; boot deletes leftover `login-*` files                                                         |
+| Accounts and chosen chats       | `telegram.json`                                   | role, status, bot, chats with their mode and bot, the day's read count, `floodUntil`, and `owners`: every Telegram user id ever confirmed, kept after Disconnect |
+| Events for the server           | memory                                            | 5,000 events or 15 minutes, under a `stream` id made at boot                                                                                                     |
+
+A session file is the whole account: it holds the auth key. It also holds mtcute's peer cache, with the names and phone numbers of every chat the account has seen, but no message text.
+
+| Invariant                        | How                                                                                                                                                                       |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Only bound chats leave the vault | an update from a chat set to Off is dropped before the buffer; `/tg/history` refuses an unbound chat                                                                      |
+| Login codes stay private         | chat 777000, bots and Saved Messages are missing from `/tg/dialogs` and refused by `/tg/chat`                                                                             |
+| Mode caps                        | a read-only account allows Off and Read; so does a broadcast channel, gigagroup or forum on any account                                                                   |
+| One account delivers a chat      | `/tg/chat` refuses a chat another account reads; `/tg/move` moves chats between two accounts of the same bot in one write                                                 |
+| Nothing reads before Confirm     | the account exists from Confirm on; the login's client listens to nothing, and Cancel or a failure logs it out and deletes its file                                       |
+| One login at a time              | a second start is refused; a login ends after 5 minutes                                                                                                                   |
+| Codes are spent slowly           | one `sendCode` per phone per 10 minutes and three a day, three passwords per login, no `resendCode`                                                                       |
+| Reads are slow                   | 20 history pages a minute and 2,000 a day per account, one dialogs fetch per 30 s                                                                                         |
+| Flood waits are obeyed           | `FLOOD_WAIT` sets `floodUntil`, the call returns `retryAfter`, and the account reads nothing until then                                                                   |
+| A revoked session stops          | `AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`, `AUTH_KEY_DUPLICATED` and `USER_DEACTIVATED*` set the account to error and close its client; nothing logs in again on its own |
+| Only the owner changes bindings  | the routes under `/api/connections/tg/` need the operate scope, and no MCP tool reaches them                                                                              |
+
+The server pulls events from `/tg/wait` and commits them to `tg_messages` before it advances its cursor, so a replay changes nothing. A changed `stream` or a gap in `seq` means the buffer was lost; the server then reads each bound chat's history from its last message id. Telegram's history is the durable copy.
+
+The server's deploy does not restart the vault. Restart `rejects-vault.service` after a deploy that changes `apps/server/src/vault/`. The unit's `MemoryMax=512M` holds mtcute, which adds about 62 MiB once the first account loads; read the vault's RSS before the restart.
+
 ## Host setup
 
 ```sh

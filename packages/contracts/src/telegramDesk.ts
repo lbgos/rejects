@@ -1,0 +1,206 @@
+import * as Schema from "effect/Schema";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
+import { ThreadId } from "./baseSchemas.ts";
+
+/**
+ * Telegram accounts the vault holds through MTProto. `observe` only reads, whatever a chat's mode
+ * says; `desk` may later draft and send. The role is fixed when the account logs in.
+ */
+export const TgRole = Schema.Literals(["observe", "desk"]);
+export type TgRole = typeof TgRole.Type;
+export const TgMode = Schema.Literals(["off", "read", "draft", "auto"]);
+export type TgMode = typeof TgMode.Type;
+export const TgChatKind = Schema.Literals(["dm", "group", "channel"]);
+export type TgChatKind = typeof TgChatKind.Type;
+/** An account exists from Confirm on; before that the login holds its session and reads nothing. */
+export const TgAccountStatus = Schema.Literals(["connected", "error"]);
+export type TgAccountStatus = typeof TgAccountStatus.Type;
+export const TgLoginMethod = Schema.Literals(["qr", "phone"]);
+export type TgLoginMethod = typeof TgLoginMethod.Type;
+
+/** A marked Telegram chat id: users positive, basic groups negative, channels below -10^12. */
+export const TgChatId = Schema.Int;
+export const TgPhone = Schema.String.check(Schema.isPattern(/^\+?\d{5,15}$/));
+export const TgCode = Schema.String.check(Schema.isPattern(/^\d{4,8}$/));
+export const TgPassword = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256));
+export const TgApiHash = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/));
+
+export const TgAccount = Schema.Struct({
+  key: Schema.String,
+  role: TgRole,
+  userId: Schema.Int,
+  name: Schema.String,
+  username: Schema.NullOr(Schema.String),
+  phoneTail: Schema.NullOr(Schema.String),
+  status: TgAccountStatus,
+  error: Schema.NullOr(Schema.String),
+  paused: Schema.Boolean,
+  connectedAt: Schema.NullOr(Schema.String),
+  botThreadId: ThreadId,
+});
+export type TgAccount = typeof TgAccount.Type;
+
+/** A chat bound to a bot, with what the server has stored from it. */
+export const TgChat = Schema.Struct({
+  accountKey: Schema.String,
+  chatId: TgChatId,
+  kind: TgChatKind,
+  title: Schema.String,
+  mode: TgMode,
+  botThreadId: ThreadId,
+  stored: Schema.Int,
+  oldestAt: Schema.NullOr(Schema.String),
+  syncedAt: Schema.NullOr(Schema.String),
+  backfill: Schema.Literals(["running", "done"]),
+});
+export type TgChat = typeof TgChat.Type;
+
+/** A picker row. `known` is true when the account's bot already holds this chat id. */
+export const TgDialog = Schema.Struct({
+  chatId: TgChatId,
+  kind: TgChatKind,
+  title: Schema.String,
+  members: Schema.NullOr(Schema.Int),
+  lastAt: Schema.NullOr(Schema.String),
+  mode: TgMode,
+  botThreadId: Schema.NullOr(ThreadId),
+  known: Schema.Boolean,
+});
+export type TgDialog = typeof TgDialog.Type;
+
+export const TgLoginStep = Schema.Union([
+  Schema.Struct({ step: Schema.Literal("starting") }),
+  /** `url` is a tg://login link to show as a QR code; Telegram replaces it before `expiresAt`. */
+  Schema.Struct({ step: Schema.Literal("qr"), url: Schema.String, expiresAt: Schema.String }),
+  Schema.Struct({
+    step: Schema.Literal("code"),
+    via: Schema.Literals(["app", "sms", "other"]),
+    length: Schema.Int,
+    wrong: Schema.Boolean,
+  }),
+  Schema.Struct({ step: Schema.Literal("password"), wrong: Schema.Boolean }),
+  Schema.Struct({
+    step: Schema.Literal("confirm"),
+    name: Schema.String,
+    username: Schema.NullOr(Schema.String),
+    phoneTail: Schema.NullOr(Schema.String),
+  }),
+  Schema.Struct({ step: Schema.Literal("done"), accountKey: Schema.String }),
+  Schema.Struct({ step: Schema.Literal("failed"), message: Schema.String }),
+]);
+export type TgLoginStep = typeof TgLoginStep.Type;
+
+/** `seq` grows with every step, so a wait with `after` set to it returns only a newer one. */
+export const TgLoginWait = Schema.Struct({ seq: Schema.Int, step: TgLoginStep });
+export type TgLoginWait = typeof TgLoginWait.Type;
+
+export const TgDeskState = Schema.Struct({
+  available: Schema.Boolean,
+  apiSetAt: Schema.NullOr(Schema.String),
+  accounts: Schema.Array(TgAccount),
+  chats: Schema.Array(TgChat),
+});
+export type TgDeskState = typeof TgDeskState.Type;
+
+const Ok = Schema.Struct({});
+const LoginId = Schema.Struct({ loginId: Schema.String });
+
+export const TELEGRAM_DESK_ENDPOINTS = {
+  state: {
+    path: "/api/connections/tg/state",
+    payload: Schema.Struct({}),
+    success: TgDeskState,
+    scope: AuthOrchestrationReadScope,
+  },
+  /** The my.telegram.org app pair. Both values go to the vault and never come back. */
+  api: {
+    path: "/api/connections/tg/api",
+    payload: Schema.Struct({
+      apiId: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2_147_483_647 })),
+      apiHash: TgApiHash,
+    }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  loginStart: {
+    path: "/api/connections/tg/login/start",
+    payload: Schema.Struct({
+      role: TgRole,
+      botThreadId: ThreadId,
+      method: TgLoginMethod,
+      phone: Schema.optional(TgPhone),
+    }),
+    success: LoginId,
+    scope: AuthOrchestrationOperateScope,
+  },
+  loginWait: {
+    path: "/api/connections/tg/login/wait",
+    payload: Schema.Struct({ loginId: Schema.String, after: Schema.Int }),
+    success: TgLoginWait,
+    scope: AuthOrchestrationOperateScope,
+  },
+  loginCode: {
+    path: "/api/connections/tg/login/code",
+    payload: Schema.Struct({ loginId: Schema.String, code: TgCode }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  loginPassword: {
+    path: "/api/connections/tg/login/password",
+    payload: Schema.Struct({ loginId: Schema.String, password: TgPassword }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  loginConfirm: {
+    path: "/api/connections/tg/login/confirm",
+    payload: LoginId,
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  loginCancel: {
+    path: "/api/connections/tg/login/cancel",
+    payload: LoginId,
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  /** People stay out unless asked for, so opening a personal account lists no private chats. */
+  dialogs: {
+    path: "/api/connections/tg/dialogs",
+    payload: Schema.Struct({ accountKey: Schema.String, people: Schema.Boolean }),
+    success: Schema.Array(TgDialog),
+    scope: AuthOrchestrationOperateScope,
+  },
+  chat: {
+    path: "/api/connections/tg/chat",
+    payload: Schema.Struct({
+      accountKey: Schema.String,
+      chatId: TgChatId,
+      mode: TgMode,
+      botThreadId: ThreadId,
+    }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  move: {
+    path: "/api/connections/tg/move",
+    payload: Schema.Struct({
+      from: Schema.String,
+      to: Schema.String,
+      chatIds: Schema.Array(TgChatId).check(Schema.isMinLength(1), Schema.isMaxLength(500)),
+    }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  pause: {
+    path: "/api/connections/tg/pause",
+    payload: Schema.Struct({ accountKey: Schema.String, paused: Schema.Boolean }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  disconnect: {
+    path: "/api/connections/tg/disconnect",
+    payload: Schema.Struct({ accountKey: Schema.String }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+} as const;
