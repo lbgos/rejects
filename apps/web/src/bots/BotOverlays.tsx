@@ -53,6 +53,7 @@ import {
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { Input } from "../components/ui/input";
 import { NOTES_PAGE, useNotes } from "./notes";
+import { decideProposal, useProposals } from "./proposals";
 import { useBot } from "./state";
 import {
   botPanelOn,
@@ -275,6 +276,7 @@ function MemoryPanel({ target }: { target: ScopedThreadRef }) {
         empty={t("Every bot gets these notes about you, such as your language or units.")}
         query={query}
       />
+      {query.trim() ? null : <TelegramProposals environmentId={target.environmentId} bot={bot} />}
       <NoteList
         environmentId={target.environmentId}
         bot={bot}
@@ -285,6 +287,87 @@ function MemoryPanel({ target }: { target: ScopedThreadRef }) {
         query={query}
       />
     </>
+  );
+}
+
+/**
+ * Notes the nightly pass proposes from how the owner answers in Telegram. Each one is accepted,
+ * edited first or rejected on its own; nothing is kept before that.
+ */
+function TelegramProposals({
+  environmentId,
+  bot,
+}: {
+  environmentId: EnvironmentId;
+  bot: BotSummary;
+}) {
+  const proposals = useProposals(environmentId, bot.threadId);
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  if (proposals.length === 0) return null;
+  const commit = () => {
+    if (!editing) return;
+    setEditing(null);
+    if (editing.text.trim())
+      void decideProposal(environmentId, editing.id, { accept: true, text: editing.text });
+  };
+  return (
+    <section>
+      <h3 className={SECTION_HEADER}>{t("From Telegram")}</h3>
+      <ul className={SHEET_LIST}>
+        {proposals.map((proposal) =>
+          editing?.id === proposal.id ? (
+            <li key={proposal.id}>
+              <MemoryField
+                text={editing.text}
+                label={t("Edit note")}
+                onChange={(text) => setEditing({ id: proposal.id, text })}
+                onCommit={commit}
+                onCancel={() => setEditing(null)}
+              />
+            </li>
+          ) : (
+            <li key={proposal.id} className="px-4 py-2.5 max-md:px-5 max-md:py-2.75">
+              <div className={cn("break-words", ROW_TEXT)}>{proposal.text}</div>
+              <div className={cn("line-clamp-2 break-words", ROW_META)}>
+                {[
+                  proposal.kind === "style"
+                    ? t("Writing style")
+                    : proposal.question
+                      ? t("Asked: {question}", { question: proposal.question })
+                      : "",
+                  proposal.chatTitle,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </div>
+              <div className="-ms-2 mt-1 flex gap-1">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => void decideProposal(environmentId, proposal.id, { accept: true })}
+                >
+                  {t("Accept")}
+                </Button>
+                <Button
+                  variant="ghost-muted"
+                  size="xs"
+                  onClick={() => setEditing({ id: proposal.id, text: proposal.text })}
+                >
+                  {t("Edit")}
+                </Button>
+                <Button
+                  variant="ghost-muted"
+                  size="xs"
+                  onClick={() => void decideProposal(environmentId, proposal.id, { accept: false })}
+                >
+                  {t("Reject")}
+                </Button>
+              </div>
+            </li>
+          ),
+        )}
+      </ul>
+    </section>
   );
 }
 

@@ -3609,6 +3609,20 @@ describe("OrchestratorMcpService provider resolution", () => {
             ),
             [["Music", "Prefers vinyl rips in FLAC."]],
           );
+
+          // A turn that read Telegram chats or records saves no memory and schedules nothing.
+          yield* mcp.sealRun(scope);
+          const sealedMemory = yield* mcp
+            .updateMemory(scope, { add: ["Pickup is at 17:00."] })
+            .pipe(Effect.flip);
+          assert.include(sealedMemory.message, "read Telegram");
+          const sealedSchedule = yield* mcp
+            .scheduleTask(scope, {
+              prompt: "Remind about pickup",
+              schedule: { type: "once", runAt: "2026-11-08T17:00:00+02:00" },
+            })
+            .pipe(Effect.flip);
+          assert.include(sealedSchedule.message, "read Telegram");
         }),
     );
 

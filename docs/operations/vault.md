@@ -83,6 +83,8 @@ A System One decision model can judge the mail and Slack items the watcher's rul
 - `shadow`: the gate judges each item and appends one line per item to `<stateDir>/system-one-shadow.jsonl` (time, kind, id, the gate's numbers and the classifier's verdict, never a subject or text). Alerts still come from the classifier alone.
 - `on`: an item the gate calls confident bulk (`DROP_BELOW` in `apps/server/src/connections/gate.ts`) skips the classifier and is not alerted. Every other item, and every item the gate did not answer, goes to the classifier.
 
+The Telegram desk asks the same gate about group bursts its rules leave open (`apps/server/src/telegramDesk/wake.ts`). It runs in shadow only: every burst still reaches the model, and a line with kind `telegram` records the chat id, message id, the gate's numbers and what the model found, never message text. Its thresholds are placeholders until the wake benchmark and two weeks of shadow lines set them.
+
 An item stays unseen until something judges it, so a classifier failure retries it on the next poll. A URL whose host is a literal loopback or private address stays local. Any other URL counts as an outside service (`system-one`), which zero data retention refuses. The server secret `system-one-key`, when set, goes out as `Authorization: Bearer`. Rerun the gate benchmark before switching providers, because thresholds do not carry over between models.
 
 ## Bots' own OAuth accounts

@@ -24,6 +24,7 @@ import type { BotFilesToolkit } from "./toolkits/botFiles/tools.ts";
 import type { ConnectionsToolkit } from "./toolkits/connections/tools.ts";
 import type { MailToolkit } from "./toolkits/mail/tools.ts";
 import type { SecretsToolkit } from "./toolkits/secrets/tools.ts";
+import type { TelegramDeskToolkit } from "./toolkits/telegramDesk/tools.ts";
 import type {
   BotBridgeAccess,
   BotRecord,
@@ -43,6 +44,7 @@ export type BotToolName = keyof (typeof OrchestratorToolkit.tools &
   typeof ConnectionsToolkit.tools &
   typeof MailToolkit.tools &
   typeof SecretsToolkit.tools &
+  typeof TelegramDeskToolkit.tools &
   typeof CortexToolkit.tools &
   typeof WebToolkit.tools &
   typeof MusicToolkit.tools &
@@ -212,6 +214,17 @@ const CONNECTION_TOOL_NAMES = [
   "inbox_alerts",
 ] as const satisfies readonly BotToolName[];
 
+/**
+ * A bot bound to Telegram chats reads them and keeps records. It holds them only with the account
+ * reader's set, since `ConnectionStore.held` seals every such bot.
+ */
+const DESK_TOOL_NAMES = [
+  "tg_chats",
+  "tg_read",
+  "record_add",
+  "record_list",
+] as const satisfies readonly BotToolName[];
+
 /** A bot's own mail accounts; listed while the user grants it Gmail, whatever its tool list says. */
 const MAIL_TOOL_NAMES = [
   "connect_account",
@@ -286,6 +299,8 @@ interface BotToolOptions {
   readonly telegramLinked?: boolean | undefined;
   /** The user granted the bot Gmail: it connects and manages its own accounts. */
   readonly mail?: boolean | undefined;
+  /** A Telegram chat is bound to the bot: it holds the desk tools. */
+  readonly desk?: boolean | undefined;
   /** `lab.json` names this bot: it holds `lab_shell`. */
   readonly lab?: boolean | undefined;
   /** `camofox.json`'s `bots` names this bot, or has no list. */
@@ -322,6 +337,7 @@ const listedToolNames = (options: BotToolOptions): ReadonlySet<string> => {
     // A lab shell carries data out, so bridged and account-reading bots never get one.
     ...(options.lab && base === BOT_TOOLS ? (["lab_shell"] satisfies BotToolName[]) : []),
     ...(options.mail && readsAccounts ? MAIL_TOOL_NAMES : []),
+    ...(options.desk && readsAccounts ? DESK_TOOL_NAMES : []),
     ...(main ? MAIN_TOOL_NAMES : []),
     ...(main && !options.sealed ? MAIN_THREAD_TOOL_NAMES : []),
     ...(options.sealed === false && holdsWebTool(tools) ? PEER_TOOL_NAMES : []),
@@ -359,7 +375,7 @@ export const botScope = Effect.fn("BotTools.botScope")(function* (
     readonly wake: (id: ThreadId) => Effect.Effect<unknown>;
   },
   bridge: Option.Option<Pick<BotBridge["Service"], "access">>,
-  connections: Option.Option<Pick<ConnectionStore["Service"], "held" | "grantsOf">>,
+  connections: Option.Option<Pick<ConnectionStore["Service"], "held" | "grantsOf" | "desk">>,
   telegramLinked: Effect.Effect<boolean> = Effect.succeed(true),
   labBot: Effect.Effect<string | undefined> = Effect.undefined,
   /** `camofox.json`'s `bots`: when set, only these bots get the Camoufox tools. */
@@ -372,6 +388,7 @@ export const botScope = Effect.fn("BotTools.botScope")(function* (
   const mail =
     Option.isSome(connections) &&
     (yield* connections.value.grantsOf(bot.threadId)).includes("gmail");
+  const desk = Option.isSome(connections) && (yield* connections.value.desk(bot.threadId));
   const main = (yield* bots.mainBot) === bot.threadId;
   const sealed = (yield* sealedBy(bot, bots, connections)) !== undefined;
   const linked = yield* telegramLinked;
@@ -390,6 +407,7 @@ export const botScope = Effect.fn("BotTools.botScope")(function* (
     ownSkills: bot.ownSkills,
     telegramLinked: linked,
     mail,
+    desk,
     lab: (yield* labBot) === bot.threadId,
     web: webAllowed(yield* webBots, bot.threadId),
   });
@@ -424,6 +442,7 @@ const BOT_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   ...BRIDGE_OPERATE_TOOL_NAMES,
   ...CONNECTION_TOOL_NAMES,
   ...MAIL_TOOL_NAMES,
+  ...DESK_TOOL_NAMES,
   "give_files",
   "send_feedback",
   "propose_bots",

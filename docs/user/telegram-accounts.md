@@ -42,3 +42,18 @@ stays with the bot.
 **Disconnect** logs the session out and removes the account and its chat choices; what the bot
 already received stays. If Telegram does not answer the logout, a warning says so: end the session
 in Telegram under **Settings → Devices**.
+
+## What the bot learns
+
+Each night, while the nightly memory check is on, the bot reads the answers you wrote yourself in
+its chats and proposes notes: how you write, standing answers to questions parents ask, and facts
+about the place. They wait on the bot's **Memory** screen under **From Telegram**. **Accept** keeps
+one as your own note, **Edit** changes it first, **Reject** drops it for good. Nothing is kept
+before you decide, and a proposal never holds a number or name that only someone else wrote.
+
+## Attendance and the morning line
+
+In chats set to **Read**, the bot writes down when a parent says a child is absent, late or coming
+after all. Between 7:00 and noon it posts one line in its chat with who is absent or late today.
+Ask the bot for the list, or tell it a record yourself. A conversation in which the bot read a chat
+or the records cannot save memory or set schedules; say what to remember in your own message.

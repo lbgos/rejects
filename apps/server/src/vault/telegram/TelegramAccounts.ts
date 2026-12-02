@@ -112,6 +112,7 @@ const messageRow = (message: TgMessage, owners: ReadonlyArray<number>): TgMessag
   replyTo: message.replyTo,
   mentioned: message.mentioned,
   edited: message.edited,
+  forwarded: message.forwarded,
 });
 
 const accountView = (key: string, account: TelegramFile["accounts"][string]): TgAccount => ({

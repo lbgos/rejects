@@ -119,7 +119,7 @@ export function botSwipeActions(actions: ReadonlyArray<BotAction>) {
   };
 }
 
-function failure(title: string, error: unknown) {
+export function failure(title: string, error: unknown) {
   toastManager.add(
     stackedThreadToast({
       type: "error",

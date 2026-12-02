@@ -23,6 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+import { ConnectionStore } from "../connections/ConnectionStore.ts";
 import * as Vault from "../connections/VaultClient.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -32,6 +33,7 @@ import {
   TgVaultState,
   TgWaitResult,
 } from "../vault/telegram/wire.ts";
+import { Inbound } from "./Inbound.ts";
 import {
   type ChatRow,
   chatKey,
@@ -121,6 +123,9 @@ export class TelegramDesk extends Context.Service<
 export const make = Effect.gen(function* () {
   const vault = yield* Vault.VaultClient;
   const store = yield* TelegramDeskStore;
+  const connections = yield* ConnectionStore;
+  // Absent in tests of the pump alone; the server always provides it.
+  const inbound = yield* Effect.serviceOption(Inbound);
   const fail = (error: { readonly message: string }) =>
     new TelegramDeskError({ message: error.message });
   const saved = Effect.mapError(() => fail({ message: "Could not save Telegram messages." }));
@@ -136,10 +141,28 @@ export const make = Effect.gen(function* () {
   const spoke = new Set<string>();
   let lastSweep: number | undefined;
   let lastPrune: number | undefined;
+  /** Each bot's call names: the first names of the accounts bound to it. */
+  let callNames = new Map<string, ReadonlyArray<string>>();
 
   const sync = Effect.gen(function* () {
     const remote = yield* call("/tg/state", {}, TgVaultState);
     yield* store.syncChats(remote.chats, isoOf(yield* now)).pipe(saved);
+    callNames = new Map();
+    for (const account of remote.accounts) {
+      const first = account.name.trim().split(/\s+/u)[0];
+      if (first)
+        callNames.set(account.botThreadId, [...(callNames.get(account.botThreadId) ?? []), first]);
+    }
+    // A bot bound to a chat runs sealed: `ConnectionStore.held` reads this list.
+    const desk = [
+      ...new Set(
+        remote.chats.filter((chat) => chat.mode !== "off").map((chat) => chat.botThreadId),
+      ),
+    ].toSorted();
+    if ((yield* connections.read).desk.join() !== desk.join())
+      yield* connections
+        .mutate((file) => ({ ...file, desk }))
+        .pipe(Effect.mapError(() => fail({ message: "Could not save which bots read Telegram." })));
     return remote;
   });
 
@@ -234,6 +257,7 @@ export const make = Effect.gen(function* () {
   });
 
   const tick = Effect.gen(function* () {
+    if (Option.isSome(inbound)) yield* inbound.value.tick;
     const at = yield* now;
     lastSweep ??= at;
     lastPrune ??= at;
@@ -306,6 +330,20 @@ export const make = Effect.gen(function* () {
     const at = yield* now;
     const chats = yield* store.applyWait(result, previous, isoOf(at)).pipe(saved);
     for (const chat of chats) spoke.add(chatKey(chat.botThreadId, chat.chatId));
+    if (Option.isSome(inbound) && chats.length > 0) {
+      const rows = yield* store.chats.pipe(saved);
+      for (const event of result.events) {
+        if (event.type !== "message") continue;
+        const chat = rows.find(
+          (row) =>
+            row.accountKey === event.accountKey &&
+            row.chatId === event.chatId &&
+            row.mode !== "off",
+        );
+        if (chat !== undefined)
+          yield* inbound.value.heard(chat, event, callNames.get(chat.botThreadId) ?? []);
+      }
+    }
   });
 
   const passThrough = (path: string, body: object) => call(path, body, Ok).pipe(Effect.asVoid);

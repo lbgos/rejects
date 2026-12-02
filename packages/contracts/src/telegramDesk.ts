@@ -120,6 +120,31 @@ export type TgDeskState = typeof TgDeskState.Type;
 export const TgSessionEnd = Schema.Struct({ deviceLeft: DeviceLeft });
 export type TgSessionEnd = typeof TgSessionEnd.Type;
 
+/**
+ * What the nightly pass learned from how the owner answers in bound chats. A proposal becomes a
+ * memory note only when the owner accepts it; the style note is pinned.
+ */
+export const NoteProposalKind = Schema.Literals(["style", "sop", "context"]);
+export type NoteProposalKind = typeof NoteProposalKind.Type;
+const NOTE_PROPOSAL_MAX_LENGTH = 500;
+export const NoteProposal = Schema.Struct({
+  id: Schema.String,
+  kind: NoteProposalKind,
+  text: Schema.String,
+  /** What the parent asked, in the model's words; "" for style. */
+  question: Schema.String,
+  chatId: TgChatId,
+  chatTitle: Schema.String,
+  messageId: Schema.Int,
+  /** The owner's own words the proposal rests on. */
+  quote: Schema.String,
+  at: Schema.String,
+});
+export type NoteProposal = typeof NoteProposal.Type;
+
+export const RecordKind = Schema.Literals(["absent", "late", "present"]);
+export type RecordKind = typeof RecordKind.Type;
+
 const Ok = Schema.Struct({});
 const LoginId = Schema.Struct({ loginId: Schema.String });
 
@@ -219,6 +244,30 @@ export const TELEGRAM_DESK_ENDPOINTS = {
     path: "/api/connections/tg/disconnect",
     payload: Schema.Struct({ accountKey: Schema.String }),
     success: TgSessionEnd,
+    scope: AuthOrchestrationOperateScope,
+  },
+  proposals: {
+    path: "/api/connections/tg/proposals",
+    payload: Schema.Struct({ threadId: ThreadId }),
+    success: Schema.Array(NoteProposal),
+    scope: AuthOrchestrationReadScope,
+  },
+  /** `text` replaces the proposal's text when the owner edited it first. */
+  acceptProposal: {
+    path: "/api/connections/tg/proposals/accept",
+    payload: Schema.Struct({
+      id: Schema.String,
+      text: Schema.optional(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(NOTE_PROPOSAL_MAX_LENGTH)),
+      ),
+    }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  rejectProposal: {
+    path: "/api/connections/tg/proposals/reject",
+    payload: Schema.Struct({ id: Schema.String }),
+    success: Ok,
     scope: AuthOrchestrationOperateScope,
   },
 } as const;
