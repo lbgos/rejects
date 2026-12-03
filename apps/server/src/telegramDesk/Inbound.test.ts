@@ -337,7 +337,11 @@ it.effect(
                   mode: Effect.succeed("shadow"),
                   decide: (input) => {
                     const veto = vetoes.shift();
-                    if (input.operation !== "telegram.veto" || veto === undefined || veto === "none")
+                    if (
+                      input.operation !== "telegram.veto" ||
+                      veto === undefined ||
+                      veto === "none"
+                    )
                       return Effect.succeedNone;
                     return Effect.succeedSome(
                       veto === "clear" ? clear : { ...clear, health: 0.8 },
@@ -436,11 +440,15 @@ it.effect(
       // A send the vault later refuses becomes a card with the same holding-reply time.
       assert.strictEqual(
         made[0]![1].fallbackAt,
-        DateTime.formatIso(DateTime.makeUnsafe(Date.parse("2026-11-12T15:01:01.000Z") + 3 * 3_600_000)),
+        DateTime.formatIso(
+          DateTime.makeUnsafe(Date.parse("2026-11-12T15:01:01.000Z") + 3 * 3_600_000),
+        ),
       );
       assert.strictEqual(
         made[1]![1].fallbackAt,
-        DateTime.formatIso(DateTime.makeUnsafe(Date.parse("2026-11-12T15:02:02.000Z") + 3 * 3_600_000)),
+        DateTime.formatIso(
+          DateTime.makeUnsafe(Date.parse("2026-11-12T15:02:02.000Z") + 3 * 3_600_000),
+        ),
       );
     }).pipe(
       Effect.provide(

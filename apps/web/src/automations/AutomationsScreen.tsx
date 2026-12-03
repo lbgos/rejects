@@ -319,7 +319,9 @@ function AutomationDetail({
           <span className="line-clamp-6 break-words whitespace-pre-wrap">
             {automation.prompt ??
               (automation.kind === "desk"
-                ? t("Answers routine parent messages from your notes. Everything else waits for you.")
+                ? t(
+                    "Answers routine parent messages from your notes. Everything else waits for you.",
+                  )
                 : t("Tells you about important new messages."))}
           </span>
         </li>

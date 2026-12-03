@@ -172,7 +172,10 @@ const make = Effect.gen(function* () {
     readonly now: number;
   }) {
     const { burst, output } = input;
-    const facts = yield* Option.getOrThrow(replies).chatFacts(burst.chat.botThreadId, burst.chat.chatId);
+    const facts = yield* Option.getOrThrow(replies).chatFacts(
+      burst.chat.botThreadId,
+      burst.chat.chatId,
+    );
     const decision = autopilotPolicy({
       topic: output.topic,
       draft: input.draft,
@@ -279,11 +282,13 @@ const make = Effect.gen(function* () {
       const pilot =
         burst.chat.mode === "auto" ? yield* desk.autopilot(burst.chat.accountKey) : Option.none();
       if (Option.isNone(pilot) || !pilot.value.on) {
-        yield* desk.create(reply).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("telegram reply card failed", { error: error.message }),
-          ),
-        );
+        yield* desk
+          .create(reply)
+          .pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("telegram reply card failed", { error: error.message }),
+            ),
+          );
         return "card";
       }
       const held = yield* autopilotHeld({

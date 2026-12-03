@@ -678,7 +678,8 @@ export const UK = {
   "Autopilot had no reply it could send.": "Автопілот не мав відповіді, яку можна надіслати.",
   "Autopilot never answers this topic.": "Автопілот не відповідає на цю тему.",
   "None of your notes covers this.": "Жодна ваша нотатка цього не покриває.",
-  "The reply has a link, a phone number or an amount.": "У відповіді є посилання, телефон або сума.",
+  "The reply has a link, a phone number or an amount.":
+    "У відповіді є посилання, телефон або сума.",
   "The first message in this chat.": "Перше повідомлення в цьому чаті.",
   "You wrote in this chat less than 2 hours ago.": "Ви писали в цьому чаті менш ніж 2 години тому.",
   "Autopilot already answered 5 times here today.": "Автопілот уже відповів тут 5 разів за день.",
@@ -691,8 +692,9 @@ export const UK = {
   "Ended {time}": "Завершився {time}",
   "Paused until {time}": "На паузі до {time}",
   "On until {time}": "Увімкнено до {time}",
-  "Autopilot": "Автопілот",
-  "Auto chats answer routine messages from your notes until then; everything else waits for you. A parent kept waiting gets your holding reply once a day. Leave it empty to send nothing.": "До цього часу чати в режимі «Авто» відповідають на звичайні повідомлення за вашими нотатками; решта чекає на вас. Батьки, які чекають, раз на день отримують вашу відповідь на час очікування. Залиште її порожньою, щоб нічого не надсилати.",
+  Autopilot: "Автопілот",
+  "Auto chats answer routine messages from your notes until then; everything else waits for you. A parent kept waiting gets your holding reply once a day. Leave it empty to send nothing.":
+    "До цього часу чати в режимі «Авто» відповідають на звичайні повідомлення за вашими нотатками; решта чекає на вас. Батьки, які чекають, раз на день отримують вашу відповідь на час очікування. Залиште її порожньою, щоб нічого не надсилати.",
   "Holding reply": "Відповідь на час очікування",
   "Thank you! We will answer a little later.": "Дякуємо! Відповімо трохи згодом.",
   "Send it after": "Надіслати через",
@@ -701,5 +703,6 @@ export const UK = {
   "Autopilot: {name}": "Автопілот: {name}",
   "{sent} sent · {held} left to you": "надіслано {sent} · залишено вам {held}",
   "Answers parents in Auto chats": "Відповідає батькам у чатах «Авто»",
-  "Answers routine parent messages from your notes. Everything else waits for you.": "Відповідає на звичайні повідомлення батьків за вашими нотатками. Решта чекає на вас.",
+  "Answers routine parent messages from your notes. Everything else waits for you.":
+    "Відповідає на звичайні повідомлення батьків за вашими нотатками. Решта чекає на вас.",
 } as const satisfies Record<string, string>;

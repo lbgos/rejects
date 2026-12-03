@@ -13,12 +13,7 @@ import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import Migration095 from "../persistence/Migrations/095_TelegramReplies.ts";
 import Migration096 from "../persistence/Migrations/096_TelegramAutopilot.ts";
 import type { CardButton } from "../telegram/Telegram.ts";
-import {
-  autopilotDigest,
-  type NewReply,
-  Replies,
-  layer as RepliesLayer,
-} from "./Replies.ts";
+import { autopilotDigest, type NewReply, Replies, layer as RepliesLayer } from "./Replies.ts";
 import * as Store from "./TelegramDeskStore.ts";
 
 const NOW = 1_800_000_000_000;
@@ -411,7 +406,10 @@ describe("Replies", () => {
       vault.autopilot.paused = true;
       yield* replies.tick;
       vault.autopilot.paused = false;
-      vault.answers.push({ messageId: null, retryAfter: 5, peerFlood: false, gap: true }, "unavailable");
+      vault.answers.push(
+        { messageId: null, retryAfter: 5, peerFlood: false, gap: true },
+        "unavailable",
+      );
       yield* replies.tick;
       yield* replies.tick;
       yield* TestClock.adjust("5 seconds");

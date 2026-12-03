@@ -112,22 +112,22 @@ The vault logs in to Telegram user accounts over MTProto with mtcute (`apps/serv
 
 A session file is the whole account: it holds the auth key. It also holds mtcute's peer cache, with the names and phone numbers of every chat the account has seen, but no message text.
 
-| Invariant                        | How                                                                                                                                                                       |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Only bound chats leave the vault | an update from a chat set to Off is dropped before the buffer; `/tg/history` refuses an unbound chat                                                                      |
-| Login codes stay private         | chat 777000, bots and Saved Messages are missing from `/tg/dialogs` and refused by `/tg/chat`                                                                             |
-| Mode caps                        | a read-only account allows Off and Read; so does a broadcast channel, gigagroup or forum on any account                                                                   |
-| One account delivers a chat      | `/tg/chat` refuses a chat another account reads; `/tg/move` moves chats between two accounts of the same bot in one write                                                 |
-| Nothing reads before Confirm     | the account exists from Confirm on; the login's client listens to nothing, and Cancel or a failure logs it out and deletes its file                                       |
-| One login at a time              | a second start is refused; a login ends after 5 minutes                                                                                                                   |
-| No session is deleted live       | Disconnect, a second login, Cancel and leftover logins send `auth.logOut` first, opening the file if needed; a logout not taken in 15 s warns the owner                   |
-| Codes are spent slowly           | one `sendCode` per phone per 10 minutes and three a day, three passwords per login, no `resendCode`                                                                       |
-| Reads are slow                   | 20 history pages a minute and 2,000 a day per account, one dialogs fetch per 30 s                                                                                         |
-| Autopilot ends on time          | `/tg/send` as `auto` or `hold` needs an Auto chat on an account whose `autopilot.until` is ahead and not paused; reading the state after `until` turns its Auto chats back to Draft |
-| The holding reply is the owner's | `hold` sends only `autopilot.holding` exactly, once a day per chat, and counts as autopilot in the daily ceilings                                    |
-| Flood waits are obeyed           | `FLOOD_WAIT` sets `floodUntil`, the call returns `retryAfter`, and the account reads nothing until then                                                                   |
-| A revoked session stops          | `AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`, `AUTH_KEY_DUPLICATED` and `USER_DEACTIVATED*` set the account to error and close its client; nothing logs in again on its own |
-| Only the owner changes bindings  | the routes under `/api/connections/tg/` need the operate scope, and no MCP tool reaches them                                                                              |
+| Invariant                        | How                                                                                                                                                                                 |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Only bound chats leave the vault | an update from a chat set to Off is dropped before the buffer; `/tg/history` refuses an unbound chat                                                                                |
+| Login codes stay private         | chat 777000, bots and Saved Messages are missing from `/tg/dialogs` and refused by `/tg/chat`                                                                                       |
+| Mode caps                        | a read-only account allows Off and Read; so does a broadcast channel, gigagroup or forum on any account                                                                             |
+| One account delivers a chat      | `/tg/chat` refuses a chat another account reads; `/tg/move` moves chats between two accounts of the same bot in one write                                                           |
+| Nothing reads before Confirm     | the account exists from Confirm on; the login's client listens to nothing, and Cancel or a failure logs it out and deletes its file                                                 |
+| One login at a time              | a second start is refused; a login ends after 5 minutes                                                                                                                             |
+| No session is deleted live       | Disconnect, a second login, Cancel and leftover logins send `auth.logOut` first, opening the file if needed; a logout not taken in 15 s warns the owner                             |
+| Codes are spent slowly           | one `sendCode` per phone per 10 minutes and three a day, three passwords per login, no `resendCode`                                                                                 |
+| Reads are slow                   | 20 history pages a minute and 2,000 a day per account, one dialogs fetch per 30 s                                                                                                   |
+| Autopilot ends on time           | `/tg/send` as `auto` or `hold` needs an Auto chat on an account whose `autopilot.until` is ahead and not paused; reading the state after `until` turns its Auto chats back to Draft |
+| The holding reply is the owner's | `hold` sends only `autopilot.holding` exactly, once a day per chat, and counts as autopilot in the daily ceilings                                                                   |
+| Flood waits are obeyed           | `FLOOD_WAIT` sets `floodUntil`, the call returns `retryAfter`, and the account reads nothing until then                                                                             |
+| A revoked session stops          | `AUTH_KEY_UNREGISTERED`, `SESSION_REVOKED`, `AUTH_KEY_DUPLICATED` and `USER_DEACTIVATED*` set the account to error and close its client; nothing logs in again on its own           |
+| Only the owner changes bindings  | the routes under `/api/connections/tg/` need the operate scope, and no MCP tool reaches them                                                                                        |
 
 The server pulls events from `/tg/wait` and commits them to `tg_messages` before it advances its cursor, so a replay changes nothing. A changed `stream` or a gap in `seq` means the buffer was lost, and an `account` event with status `connected` (Resume, a new login) means the vault buffered nothing for that account meanwhile; either way the server reads each affected chat's history from its last message id. Telegram's history is the durable copy. Each bot keeps its own copy of a chat's messages, so a chat rebound to another bot backfills in full.
 
