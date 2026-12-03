@@ -51,6 +51,7 @@ it.effect("every tool that returns other people's text seals the run first, even
             new OrchestratorMcpFailure({ code: "invalid_request", message: "Not bound." }),
           ),
         addRecord: () => Effect.succeed("saved"),
+        draft: () => Effect.succeed("card"),
         listRecords: () => Effect.succeed("[]"),
       }),
     );
@@ -71,6 +72,7 @@ it.effect("every tool that returns other people's text seals the run first, even
       expect(yield* sealedAfter("tg_chats", {})).toBe(true);
       expect(yield* sealedAfter("tg_read", { chatId: -100 })).toBe(true);
       expect(yield* sealedAfter("record_list", {})).toBe(true);
+      expect(yield* sealedAfter("tg_draft", { chatId: -100, text: "Так" })).toBe(false);
       expect(
         yield* sealedAfter("record_add", { day: "2026-11-12", subject: "Марічка", kind: "absent" }),
       ).toBe(false);

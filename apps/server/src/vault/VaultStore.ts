@@ -99,6 +99,26 @@ const TelegramAccount = Schema.Struct({
   chats: Schema.Record(Schema.String, TelegramChat),
   day: Schema.Struct({ date: Schema.String, historyPages: Schema.Int }),
   floodUntil: Schema.NullOr(Schema.Number),
+  // Send state from PR 4, defaulted so a file from before it still loads.
+  sendDay: Schema.Struct({
+    date: Schema.String,
+    total: Schema.Int,
+    auto: Schema.Int,
+    chats: Schema.Record(Schema.String, Schema.Int),
+  }).pipe(Schema.withDecodingDefault(Effect.succeed({ date: "", total: 0, auto: 0, chats: {} }))),
+  /** Set by `PEER_FLOOD`: no send until then. */
+  sendBlockedUntil: Schema.NullOr(Schema.Number).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** Per chat, the last messages the vault sent and the send key of each. */
+  sent: Schema.Record(
+    Schema.String,
+    Schema.Array(Schema.Struct({ id: Schema.Int, key: Schema.String })),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Per chat, when the owner last wrote there. */
+  ownerAt: Schema.Record(Schema.String, Schema.Number).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
 });
 export type TelegramAccount = typeof TelegramAccount.Type;
 /** `owners` keeps every user id ever confirmed, so the owner's messages stay theirs after a disconnect. */

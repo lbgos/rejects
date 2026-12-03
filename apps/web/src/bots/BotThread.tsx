@@ -19,6 +19,7 @@ import { BotSecretCards } from "../connections/BotSecretCards";
 import { LoginRequestCards } from "../connections/LoginRequests";
 import { HolidayWreath } from "../holiday/HolidayWreath";
 import { MailSendCards } from "../connections/MailCards";
+import { ReplyCards } from "../connections/ReplyCards";
 import { LabChangeCards } from "../connections/LabCards";
 import { useThreadShell } from "../state/entities";
 import { serverEnvironment } from "../state/server";
@@ -125,6 +126,7 @@ export function BotThread({ target, children }: { target: ScopedThreadRef; child
             botThreadId={threadId}
             refreshKey={noticeKey}
           />
+          <ReplyCards environmentId={environmentId} botThreadId={threadId} refreshKey={noticeKey} />
           <LabChangeCards
             environmentId={environmentId}
             botThreadId={threadId}

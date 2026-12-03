@@ -11,6 +11,7 @@ import { ConnectionStore, parseConnectionsFile } from "../connections/Connection
 import * as Vault from "../connections/VaultClient.ts";
 import Migration093 from "../persistence/Migrations/093_TelegramDesk.ts";
 import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
+import Migration095 from "../persistence/Migrations/095_TelegramReplies.ts";
 import type {
   TgEvent,
   TgHistoryPage,
@@ -18,6 +19,7 @@ import type {
   TgVaultChat,
   TgWaitResult,
 } from "../vault/telegram/wire.ts";
+import * as Replies from "./Replies.ts";
 import * as Desk from "./TelegramDesk.ts";
 import * as Store from "./TelegramDeskStore.ts";
 
@@ -148,13 +150,14 @@ const makeVault = () => {
 
 /** A desk over the test's database; a second one on the same database is a server restart. */
 const makeDesk = (vaultLayer: Layer.Layer<Vault.VaultClient | ConnectionStore>) =>
-  Desk.make.pipe(Effect.provide(vaultLayer));
+  Desk.make.pipe(Effect.provide(Replies.layer.pipe(Layer.provideMerge(vaultLayer))));
 
 const setup = (vaultLayer: Layer.Layer<Vault.VaultClient | ConnectionStore>) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
     yield* Migration093;
     yield* Migration094;
+    yield* Migration095;
     return yield* makeDesk(vaultLayer);
   });
 
@@ -401,16 +404,34 @@ describe("TelegramDesk bindings", () => {
     Effect.gen(function* () {
       const { vault, layer: vaultLayer } = makeVault();
       vault.chats = [bound(OKSANA), bound(PARENTS)];
-      vault.waits.push({
-        stream: "s1",
-        next: 2,
-        events: [live(1, OKSANA, 40), live(2, PARENTS, 50)],
-      });
+      vault.waits.push(
+        { stream: "s1", next: 2, events: [live(1, OKSANA, 40), live(2, PARENTS, 50)] },
+        {
+          stream: "s1",
+          next: 3,
+          events: [{ type: "message", seq: 3, accountKey: "a", ...row(OKSANA, 41), from: "owner" }],
+        },
+      );
       const desk = yield* setup(vaultLayer);
       yield* desk.pumpOnce;
+      // Open cards close when the owner answers herself, and when their chats move.
+      const sql = yield* SqlClient.SqlClient;
+      for (const chatId of [OKSANA, PARENTS])
+        yield* sql`
+          INSERT INTO bot_replies (id, bot_thread_id, account_key, chat_id, chat_title, chat_kind,
+            reply_to, excerpt, draft, topic, why, status, nonce, created_at, window_ends_at)
+          VALUES (${`r${chatId}`}, ${BOT}, 'a', ${chatId}, 't', 'group', 40, '', 'Так', '', '',
+            'pending', 'n', ${iso(NOW)}, ${iso(NOW + DAY)})
+        `;
+      const cards = sql<{ readonly status: string }>`
+        SELECT status FROM bot_replies ORDER BY chat_id
+      `.pipe(Effect.map((rows) => rows.map((card) => card.status)));
+      yield* desk.pumpOnce;
+      assert.deepStrictEqual(yield* cards, ["pending", "superseded"]);
       // A bot bound to a chat is sealed through connections.json from the first sync on.
       assert.deepStrictEqual(vault.connections.desk, [BOT]);
       yield* desk.move({ from: "a", to: "b", chatIds: [OKSANA, PARENTS] });
+      assert.deepStrictEqual(yield* cards, ["superseded", "superseded"]);
       const dm = yield* chatRow(BOT, OKSANA);
       const group = yield* chatRow(BOT, PARENTS);
       assert.deepStrictEqual([dm?.accountKey, dm?.lastMessageId, dm?.backfillDone], ["b", 0, 0]);
@@ -431,6 +452,7 @@ describe("TelegramDesk bindings", () => {
           [PARENTS, 50, "a"],
           [OKSANA, 3, "b"],
           [OKSANA, 40, "a"],
+          [OKSANA, 41, "a"],
         ],
       );
       assert.strictEqual((yield* chatRow(BOT, OKSANA))?.backfillDone, 1);

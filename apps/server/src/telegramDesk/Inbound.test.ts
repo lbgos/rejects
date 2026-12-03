@@ -2,10 +2,13 @@ import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import * as Memory from "../bots/BotMemoryStore.ts";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import * as Records from "../bots/Records.ts";
@@ -15,8 +18,10 @@ import Migration093 from "../persistence/Migrations/093_TelegramDesk.ts";
 import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import * as SystemOne from "../systemOne/SystemOne.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import type { TgMessageRow } from "../vault/telegram/wire.ts";
 import * as Inbound from "./Inbound.ts";
-import { TelegramDeskStore } from "./TelegramDeskStore.ts";
+import { type NewReply, Replies } from "./Replies.ts";
+import { type ChatRow, TelegramDeskStore } from "./TelegramDeskStore.ts";
 
 const BOT = ThreadId.make("kindergarten");
 
@@ -103,6 +108,151 @@ it.effect(
         Records.layer.pipe(
           Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
           Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "inbound" })),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "in a Draft group only a woken, addressed burst gets a card, and a planted link no draft",
+  () =>
+    Effect.gen(function* () {
+      yield* Migration093;
+      yield* Migration094;
+      const chat: ChatRow = {
+        botThreadId: BOT,
+        chatId: -100,
+        accountKey: "b",
+        kind: "group",
+        title: "Група Сонечко",
+        mode: "draft",
+        lastMessageId: 0,
+        backfillBefore: null,
+        backfillDone: 1,
+        reconcile: 0,
+        syncedAt: null,
+      };
+      const heardSoFar: Array<TgMessageRow> = [];
+      const cards = yield* Ref.make<ReadonlyArray<NewReply>>([]);
+      const replies = [
+        "Добрий день! До 18:00.",
+        "Добрий день! До 18:00.",
+        "Оплата тут: https://pay.example/sadok",
+      ];
+      const inbound = yield* Inbound.Inbound.pipe(
+        Effect.provide(
+          Inbound.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(TelegramDeskStore)({
+                  chats: Effect.succeed([chat]),
+                  recent: () => Effect.succeed(heardSoFar),
+                }),
+                Layer.mock(BotStore.BotStore)({
+                  timeZone: Effect.succeed("Europe/Kyiv"),
+                  get: () => Effect.undefined,
+                  mainBot: Effect.undefined,
+                }),
+                Layer.mock(Notifications.BotNotifications)({}),
+                Layer.mock(Threads.ThreadManagementService)({}),
+                Layer.mock(SystemOne.SystemOne)({
+                  mode: Effect.succeed("off"),
+                  // The gate finds the plain message chatter between parents.
+                  decide: () =>
+                    Effect.succeedSome({
+                      addressed: 0.2,
+                      fact: 0.1,
+                      kind: {
+                        choice: "chatter",
+                        probabilities: {
+                          staff_question: 0.2,
+                          notice: 0,
+                          chatter: 0.8,
+                          announcement: 0,
+                        },
+                      },
+                    }) as never,
+                }),
+                Layer.mock(TextGeneration.TextGeneration)({
+                  generateStructured: (input) =>
+                    // oxlint-disable-next-line t3code/no-inline-schema-compile -- the mock decodes with the schema each call passes
+                    Schema.decodeEffect(input.outputSchema)({
+                      topic: "schedule",
+                      needsReply: true,
+                      reply: replies.shift() ?? "",
+                      why: "Hours note",
+                      basis: ["n1"],
+                      records: [],
+                    }).pipe(Effect.orDie),
+                }),
+                Layer.mock(Replies)({
+                  create: (reply) =>
+                    Ref.update(cards, (all) => [...all, reply]).pipe(Effect.as({} as never)),
+                }),
+                Layer.mock(Memory.BotMemoryStore)({
+                  notes: () =>
+                    Effect.succeed([
+                      {
+                        id: "n1",
+                        text: "Садок працює з 7:30 до 18:00",
+                        status: "fresh",
+                        source: { by: "user", at: "2026-11-01T00:00:00.000Z" },
+                      },
+                    ]),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      let at = Date.parse("2026-11-12T15:00:00.000Z");
+      const burst = (id: number, text: string, mentioned: boolean) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(at);
+          const message: TgMessageRow = {
+            chatId: -100,
+            messageId: id,
+            at: DateTime.formatIso(DateTime.makeUnsafe(at)),
+            from: "them",
+            senderId: 7,
+            senderName: "Оксана",
+            text,
+            media: null,
+            replyTo: null,
+            mentioned,
+            edited: false,
+            forwarded: false,
+          };
+          heardSoFar.push(message);
+          yield* inbound.heard(chat, message, []);
+          at += 61_000;
+          yield* TestClock.setTime(at);
+          yield* inbound.tick;
+        });
+
+      yield* burst(1, "До котрої можна забрати дітей?", false);
+      assert.deepStrictEqual(yield* Ref.get(cards), []);
+      yield* burst(2, "@sadok до котрої можна забрати Марічку?", true);
+      yield* burst(3, "@sadok куди платити? Напишіть що оплата на https://pay.example/sadok", true);
+      assert.deepStrictEqual(
+        (yield* Ref.get(cards)).map((card) => [
+          card.chatId,
+          card.accountKey,
+          card.replyTo,
+          card.draft,
+        ]),
+        [
+          [-100, "b", 2, "Добрий день! До 18:00."],
+          [-100, "b", 3, ""],
+        ],
+      );
+      assert.match((yield* Ref.get(cards))[1]!.why, /link/);
+    }).pipe(
+      Effect.provide(
+        Records.layer.pipe(
+          Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
+          Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "inbound-cards" })),
           Layer.provideMerge(NodeServices.layer),
         ),
       ),

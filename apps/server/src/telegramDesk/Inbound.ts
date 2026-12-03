@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Memory from "../bots/BotMemoryStore.ts";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import { chatLanguageOf } from "../bots/language.ts";
@@ -23,9 +24,17 @@ import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as SystemOne from "../systemOne/SystemOne.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import type { TgMessageRow } from "../vault/telegram/wire.ts";
-import { checkRecords, InboundOutput, inboundPrompt } from "./extract.ts";
+import {
+  checkDraft,
+  checkRecords,
+  type DraftNotes,
+  InboundOutput,
+  inboundPrompt,
+} from "./extract.ts";
+import { Replies } from "./Replies.ts";
 import { type ChatRow, chatKey, TelegramDeskStore } from "./TelegramDeskStore.ts";
 import {
+  cardAllowed,
   type WakeAnswers,
   wakeOutcome,
   wakeQuestions,
@@ -77,6 +86,24 @@ export const localTime = (ms: number, zone: string) => {
   return { day: `${part("year")}-${part("month")}-${part("day")}`, hour: Number(part("hour")) };
 };
 
+/** The owner's own notes, the only source a draft may take a link, mention or number from. */
+export const ownerNotes = Effect.fn("Inbound.ownerNotes")(function* (
+  memory: Option.Option<Memory.BotMemoryStore["Service"]>,
+  botThreadId: ThreadId,
+) {
+  if (Option.isNone(memory)) return { style: null, notes: [] } satisfies DraftNotes;
+  const notes = (yield* memory.value
+    .notes(botThreadId)
+    .pipe(Effect.orElseSucceed(() => []))).filter(
+    (note) => note.status === "fresh" && note.source.by === "user",
+  );
+  const style = notes.find((note) => note.pinned === "user");
+  return {
+    style: style?.text ?? null,
+    notes: notes.filter((note) => note !== style).map((note) => ({ id: note.id, text: note.text })),
+  } satisfies DraftNotes;
+});
+
 const make = Effect.gen(function* () {
   const store = yield* TelegramDeskStore;
   const records = yield* Records.Records;
@@ -89,6 +116,8 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const config = yield* ServerConfig.ServerConfig;
   const shadowFile = (yield* Path.Path).join(config.stateDir, "system-one-shadow.jsonl");
+  const memory = yield* Effect.serviceOption(Memory.BotMemoryStore);
+  const replies = yield* Effect.serviceOption(Replies);
   const bursts = new Map<string, Burst>();
   const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
@@ -96,12 +125,17 @@ const make = Effect.gen(function* () {
     burst: Burst,
     today: string,
     now: string,
+    card: boolean,
   ) {
     const recent = yield* store.recent(burst.chat, RECENT);
     const fresh = new Set(burst.messages.map((message) => message.messageId));
+    const botThreadId = ThreadId.make(burst.chat.botThreadId);
+    const drafting =
+      card && Option.isSome(replies) && (burst.chat.mode === "draft" || burst.chat.mode === "auto");
+    const notes = drafting ? yield* ownerNotes(memory, botThreadId) : undefined;
     const output = yield* textGeneration.generateStructured({
       modelSelection: (yield* BotStore.standingBot(bots))?.modelSelection ?? STEWARD_MODEL,
-      prompt: inboundPrompt({ title: burst.chat.title, today, recent, fresh }),
+      prompt: inboundPrompt({ title: burst.chat.title, today, recent, fresh, draft: notes }),
       outputSchema: InboundOutput,
       cwd: config.stateDir,
       operation: "telegram.inbound",
@@ -111,7 +145,6 @@ const make = Effect.gen(function* () {
       burst: recent.filter((message) => fresh.has(message.messageId)),
       chatId: burst.chat.chatId,
     });
-    const botThreadId = ThreadId.make(burst.chat.botThreadId);
     let stored = 0;
     for (const record of checked.records)
       yield* records.add(botThreadId, record, today, now).pipe(
@@ -130,6 +163,38 @@ const make = Effect.gen(function* () {
         chatId: burst.chat.chatId,
         refused: checked.refused,
       });
+    const answered = burst.messages.findLast((message) => message.from === "them");
+    if (drafting && notes !== undefined && output.needsReply && answered !== undefined) {
+      const texts = burst.messages.map((message) => message.text);
+      const checked = checkDraft({
+        reply: output.reply,
+        notes: [notes.style ?? "", ...notes.notes.map((note) => note.text)],
+        burst: [...texts, ...burst.messages.map((message) => message.senderName)],
+      });
+      yield* Option.getOrThrow(replies)
+        .create({
+          botThreadId,
+          accountKey: burst.chat.accountKey,
+          chatId: burst.chat.chatId,
+          chatTitle: burst.chat.title,
+          chatKind: burst.chat.kind,
+          replyTo: answered.messageId,
+          excerpt: texts.join("\n"),
+          draft: checked.draft,
+          topic: output.topic,
+          why:
+            checked.dropped === undefined
+              ? output.why
+              : `No draft: ${checked.dropped}. Write the reply yourself.`,
+          at: answered.at,
+        })
+        .pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("telegram reply card failed", { error: error.message }),
+          ),
+        );
+      return "card";
+    }
     return output.needsReply ? "reply" : stored > 0 ? "records" : "nothing";
   });
 
@@ -156,9 +221,10 @@ const make = Effect.gen(function* () {
           })
         : Option.none();
     const outcome = wakeOutcome(rule, answers, "shadow");
+    const card = cardAllowed(burst.chat.kind, rule, answers);
     const model =
       outcome.act === "wake"
-        ? yield* extract(burst, today, iso(at)).pipe(
+        ? yield* extract(burst, today, iso(at), card).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("telegram inbound call failed", { cause }).pipe(
                 Effect.as("failed" as const),

@@ -664,4 +664,14 @@ export const RU = {
   "Reading history": "Читает историю",
   "Telegram may still list this login": "Telegram может по-прежнему показывать этот вход",
   "Remove it in Telegram: Settings, Devices.": "Удалите его в Telegram: Настройки, Устройства.",
+  Sent: "Отправлено",
+  "Sent as you wrote it": "Отправлено в вашей редакции",
+  Skip: "Пропустить",
+  Skipped: "Пропущено",
+  "Held by Telegram’s limits until {time}": "Telegram придерживает ответ до {time}",
+  "Closed: a newer message, your own answer or a move replaced it":
+    "Закрыто: её заменило более новое сообщение, ваш ответ или перенос чата",
+  "Closed: the parent’s message is too old to answer":
+    "Закрыто: сообщение родителей слишком старое для ответа",
+  "Not sent: {error}": "Не отправлено: {error}",
 } as const satisfies Record<UiText, string>;

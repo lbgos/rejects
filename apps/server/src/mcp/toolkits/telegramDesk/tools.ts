@@ -4,6 +4,7 @@ import { Tool, Toolkit } from "effect/ai";
 import { RECORD_NOTE_CHARS, RECORD_SUBJECT_CHARS } from "../../../bots/Records.ts";
 import * as Threads from "../../../orchestration-v2/ThreadManagementService.ts";
 import { DeskTools, TG_READ_MAX } from "../../../telegramDesk/DeskTools.ts";
+import { TG_DRAFT_CHARS } from "../../../telegramDesk/extract.ts";
 import * as Invocation from "../../McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 
@@ -34,6 +35,16 @@ export const TelegramDeskToolkit = Toolkit.make(
     }),
     ...result,
   }).annotate(Tool.Readonly, true),
+  Tool.make("tg_draft", {
+    description:
+      "Draft a reply to the newest parent message in a bound chat in Draft mode. The user sees a card and sends, edits or skips it; nothing goes to Telegram before that. A new draft replaces the chat's open one. Use only links, @mentions and numbers from the user's own notes.",
+    parameters: Schema.Struct({
+      chatId: TgChatId,
+      text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(TG_DRAFT_CHARS)),
+      why: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
+    }),
+    ...result,
+  }).annotate(Tool.Destructive, false),
   Tool.make("record_add", {
     description:
       "Write an attendance record the user gave you: a child absent, late or present on a day. A later record for the same child and day replaces it.",

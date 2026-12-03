@@ -253,6 +253,23 @@ const lines = {
   },
 };
 
+export interface CardButton {
+  readonly text: string;
+  readonly data: string;
+}
+
+/**
+ * Cards another service keeps in the owner's chat. A tap on a button whose data starts with
+ * `prefix`, or a reply to a card, reaches the handler only from the owner in her own chat.
+ */
+export interface CardHandler {
+  readonly prefix: string;
+  /** The answer Telegram shows on the tap, if any. */
+  readonly tap: (data: string) => Effect.Effect<string | undefined>;
+  /** True when `messageId` is one of the handler's cards and it took the text. */
+  readonly replied: (messageId: number, text: string) => Effect.Effect<boolean>;
+}
+
 export class Telegram extends Context.Service<
   Telegram,
   {
@@ -273,6 +290,17 @@ export class Telegram extends Context.Service<
     readonly sendToOwner: (
       botThreadId: ThreadId,
       message: TelegramOutgoing,
+    ) => Effect.Effect<void, TelegramError>;
+    readonly onCards: (handler: CardHandler) => Effect.Effect<void>;
+    /** A card in the owner's chat; its message id, so it can be edited. */
+    readonly sendCard: (
+      text: string,
+      buttons: ReadonlyArray<CardButton>,
+    ) => Effect.Effect<number, TelegramError>;
+    readonly editCard: (
+      messageId: number,
+      text: string,
+      buttons?: ReadonlyArray<CardButton>,
     ) => Effect.Effect<void, TelegramError>;
     readonly poll: (timeoutSeconds: number) => Effect.Effect<void, TelegramError>;
     readonly deliver: Effect.Effect<void>;
@@ -555,6 +583,10 @@ const make = Effect.gen(function* () {
       yield* say(chatId, lines.connected((yield* mainBot)?.name));
       return;
     }
+    const repliedTo = message.reply_to_message?.message_id;
+    const typed = (message.text ?? "").trim();
+    if (repliedTo !== undefined && typed !== "")
+      for (const handler of cardHandlers) if (yield* handler.replied(repliedTo, typed)) return;
     const main = yield* mainBot;
     if (!main) {
       yield* say(chatId, lines.noMainBot, message.message_id);
@@ -621,12 +653,20 @@ const make = Effect.gen(function* () {
     yield* toMain(main, message, text, attachments);
   });
 
+  const cardHandlers: Array<CardHandler> = [];
+
   const tapped = Effect.fn("Telegram.tapped")(function* (query: TelegramCallbackQuery) {
     if (!api || stored.owner === null || query.from.id !== stored.owner.chatId) return;
     const answer = (text?: string) =>
       api
         ? api.answerCallbackQuery(query.id, text).pipe(Effect.ignore({ log: true }))
         : Effect.void;
+    const card = cardHandlers.find((handler) => query.data?.startsWith(handler.prefix));
+    if (card !== undefined)
+      // A card forwarded to another chat is not the owner tapping it.
+      return yield* answer(
+        query.message?.chat.id === stored.owner.chatId ? yield* card.tap(query.data!) : undefined,
+      );
     const nonce = query.data?.startsWith(APPROVE) ? query.data.slice(APPROVE.length) : "";
     const main = yield* mainBot;
     // A button forwarded to another chat is not the owner tapping it.
@@ -1076,9 +1116,31 @@ const make = Effect.gen(function* () {
       .pipe(Effect.mapError(refused));
   });
 
+  const ownerApi = Effect.suspend(() =>
+    api && stored.owner
+      ? Effect.succeed({ client: api, chatId: stored.owner.chatId })
+      : Effect.fail(new TelegramError({ detail: TELEGRAM_NOT_LINKED })),
+  );
+
   return Telegram.of({
     state,
     sendToOwner,
+    onCards: Effect.fn("Telegram.onCards")((handler) =>
+      Effect.sync(() => void cardHandlers.push(handler)),
+    ),
+    sendCard: Effect.fn("Telegram.sendCard")(function* (text, buttons) {
+      const { client, chatId } = yield* ownerApi;
+      const sent = yield* client
+        .sendMessage({ chatId, text, buttons })
+        .pipe(Effect.mapError((cause) => new TelegramError({ detail: refusal(cause), cause })));
+      return sent.message_id;
+    }),
+    editCard: Effect.fn("Telegram.editCard")(function* (messageId, text, buttons) {
+      const { client, chatId } = yield* ownerApi;
+      yield* client
+        .editMessageText(chatId, messageId, text, buttons)
+        .pipe(Effect.mapError((cause) => new TelegramError({ detail: refusal(cause), cause })));
+    }),
     connect,
     newCode: Effect.suspend(() =>
       api ? claim() : Effect.fail(new TelegramError({ detail: "Connect a bot token first." })),

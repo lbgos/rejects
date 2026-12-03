@@ -215,12 +215,13 @@ const CONNECTION_TOOL_NAMES = [
 ] as const satisfies readonly BotToolName[];
 
 /**
- * A bot bound to Telegram chats reads them and keeps records. It holds them only with the account
+ * A bot bound to Telegram chats reads them, drafts reply cards and keeps records. It holds them only with the account
  * reader's set, since `ConnectionStore.held` seals every such bot.
  */
 const DESK_TOOL_NAMES = [
   "tg_chats",
   "tg_read",
+  "tg_draft",
   "record_add",
   "record_list",
 ] as const satisfies readonly BotToolName[];
