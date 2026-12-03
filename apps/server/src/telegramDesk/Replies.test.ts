@@ -11,6 +11,7 @@ import * as Vault from "../connections/VaultClient.ts";
 import Migration093 from "../persistence/Migrations/093_TelegramDesk.ts";
 import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import Migration095 from "../persistence/Migrations/095_TelegramReplies.ts";
+import Migration096 from "../persistence/Migrations/096_TelegramAutopilot.ts";
 import type { CardButton } from "../telegram/Telegram.ts";
 import { type NewReply, Replies, layer as RepliesLayer } from "./Replies.ts";
 import * as Store from "./TelegramDeskStore.ts";
@@ -29,16 +30,26 @@ type SendAnswer =
       readonly outcome?: "answered" | "unconfirmed" | "delivered" | null;
       readonly delivered?: string | null;
     }
-  | "unavailable";
+  | "unavailable"
+  | { readonly refused: string };
+
+const HOLDING = "Дякуємо! Відповімо трохи згодом.";
 
 /** The vault's `/tg/send`: every request, answered from a queue, else with a new message id. */
 const makeVault = () => {
   const sends: Array<Record<string, unknown>> = [];
   const answers: Array<SendAnswer> = [];
+  const autopilot = { until: iso(NOW + 86_400_000), paused: false, holding: HOLDING };
   const call = <S extends Schema.Top>(path: string, body: object, _success: S) =>
     Effect.gen(function* () {
       // Lets a second decide run while this one waits on the vault.
       yield* Effect.yieldNow;
+      if (path === "/tg/state")
+        return {
+          apiSetAt: null,
+          chats: [],
+          accounts: [{ key: "b", autopilot: { ...autopilot, fallbackMinutes: 180 } }],
+        } as S["Type"];
       sends.push({ path, ...body });
       const answer = answers.shift() ?? {
         messageId: 900 + sends.length,
@@ -47,11 +58,14 @@ const makeVault = () => {
       };
       if (answer === "unavailable")
         return yield* new Vault.VaultCallError({ message: "vault down", unavailable: true });
+      if ("refused" in answer)
+        return yield* new Vault.VaultCallError({ message: answer.refused, unavailable: false });
       return { outcome: null, ...answer } as S["Type"];
     });
   return {
     sends,
     answers,
+    autopilot,
     layer: Layer.succeed(Vault.VaultClient, Vault.VaultClient.of({ call })),
   };
 };
@@ -77,6 +91,7 @@ const setup = Effect.gen(function* () {
   yield* Migration093;
   yield* Migration094;
   yield* Migration095;
+  yield* Migration096;
   for (const [chatId, kind] of [
     [PARENTS, "group"],
     [OKSANA, "dm"],
@@ -322,6 +337,65 @@ describe("Replies", () => {
       assert.match(sent.error ?? "", /earlier version was already delivered/);
       const stored = yield* sql<{ readonly text: string }>`SELECT text FROM tg_messages`;
       assert.deepStrictEqual(stored, [{ text: "Добрий день! До 18:00." }]);
+    }));
+
+  test("autopilot sends once as auto; what the vault refuses it is a card for her", () =>
+    Effect.gen(function* () {
+      const { vault, replies } = yield* setup;
+      const sent = yield* replies.auto(card(OKSANA));
+      assert.deepStrictEqual([sent.status, sent.auto, sent.held], ["sent", true, null]);
+      assert.deepStrictEqual(
+        vault.sends.map((send) => [send.actor, send.key === sent.id, send.text]),
+        [["auto", true, "Добрий день! До 18:00."]],
+      );
+      vault.answers.push({ refused: "The owner wrote in this chat less than 2 hours ago." });
+      const held = yield* replies.auto(card(PARENTS, { replyTo: 41 }));
+      assert.deepStrictEqual(
+        [held.status, held.auto, held.held, held.error],
+        ["pending", false, "limit", "The owner wrote in this chat less than 2 hours ago."],
+      );
+      // Her tap on the held card sends as her.
+      yield* replies.decide({ id: held.id, action: "send" });
+      assert.deepStrictEqual(
+        vault.sends.map((send) => send.actor),
+        ["auto", "auto", "user"],
+      );
+      assert.deepStrictEqual(yield* replies.autopilotDay("b", iso(NOW - 60_000)), {
+        sent: 1,
+        held: 1,
+        offline: 0,
+        heldCards: [{ chatTitle: "Група Сонечко", held: "limit" }],
+      });
+    }));
+
+  test("a card nobody decided gets her holding reply once, never the draft", () =>
+    Effect.gen(function* () {
+      const { vault, replies } = yield* setup;
+      const fallbackAt = iso(NOW + 3 * 3_600_000);
+      const waiting = yield* replies.create(card(OKSANA, { held: "offline", fallbackAt }));
+      yield* replies.tick;
+      yield* TestClock.adjust("3 hours");
+      // A paused autopilot sends nothing, and the card is not tried again.
+      vault.autopilot.paused = true;
+      yield* replies.create(card(PARENTS, { held: "veto", fallbackAt }));
+      yield* replies.tick;
+      vault.autopilot.paused = false;
+      yield* replies.tick;
+      assert.deepStrictEqual(vault.sends, []);
+      const later = yield* replies.create(
+        card(OKSANA, { replyTo: 42, held: "veto", fallbackAt: iso(NOW + 4 * 3_600_000) }),
+      );
+      yield* TestClock.adjust("1 hour");
+      yield* replies.tick;
+      yield* replies.tick;
+      assert.deepStrictEqual(
+        vault.sends.map((send) => [send.actor, send.text, send.key, send.replyTo]),
+        [["hold", HOLDING, `hold:${later.id}`, 42]],
+      );
+      const listed = yield* replies.list(BOT);
+      const shown = listed.find((reply) => reply.id === later.id);
+      assert.deepStrictEqual([shown?.status, shown?.holdingAt], ["pending", iso(NOW + 4 * 3_600_000)]);
+      assert.strictEqual(listed.find((reply) => reply.id === waiting.id)?.status, "superseded");
     }));
 
   test("a card's why holds no link, mention or long number, whoever wrote it", () =>
