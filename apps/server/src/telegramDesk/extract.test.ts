@@ -68,12 +68,24 @@ describe("checkDraft", () => {
       reply: "Реквізити тут: https://sadok.ua/pay",
       dropped: undefined,
     },
-    { name: "a planted link", reply: "Оплатіть тут: https://sadok-pay.top/x", dropped: /link/ },
-    { name: "a planted mention", reply: "Пишіть @buhgalteriya_sadok", dropped: /mention/ },
+    {
+      name: "a planted link",
+      reply: "Оплатіть тут: https://sadok-pay.top/x",
+      dropped: /^the draft added a link$/,
+    },
+    {
+      name: "a planted mention",
+      reply: "Пишіть @buhgalteriya_sadok",
+      dropped: /^the draft added a mention$/,
+    },
     { name: "a card number", reply: "Переказ на 5375 4141 0000 1234", dropped: /long number/ },
-    { name: "a time the notes lack", reply: "Можна до 19:00", dropped: /19:00/ },
+    {
+      name: "a time the notes lack",
+      reply: "Можна до 19:00",
+      dropped: /^the draft added a name or number that is not in your notes$/,
+    },
     { name: "too long", reply: "т".repeat(801), dropped: /too long/ },
-  ])("$name", ({ reply, dropped }) => {
+  ])("$name; the reason never repeats what was planted", ({ reply, dropped }) => {
     const result = checkDraft({ reply, notes, burst });
     if (dropped === undefined) expect(result).toEqual({ draft: reply, dropped: undefined });
     else expect([result.draft, result.dropped]).toEqual(["", expect.stringMatching(dropped)]);

@@ -139,6 +139,8 @@ it.effect(
         "Добрий день! До 18:00.",
         "Добрий день! До 18:00.",
         "Оплата тут: https://pay.example/sadok",
+        ,
+        "Добрий день! До 18:00.",
       ];
       const inbound = yield* Inbound.Inbound.pipe(
         Effect.provide(
@@ -207,7 +209,7 @@ it.effect(
         ),
       );
       let at = Date.parse("2026-11-12T15:00:00.000Z");
-      const burst = (id: number, text: string, mentioned: boolean) =>
+      const burst = (id: number, text: string, mentioned: boolean, ownerAnswer?: string) =>
         Effect.gen(function* () {
           yield* TestClock.setTime(at);
           const message: TgMessageRow = {
@@ -226,6 +228,9 @@ it.effect(
           };
           heardSoFar.push(message);
           yield* inbound.heard(chat, message, []);
+          // The owner answers from her phone while the burst waits for quiet; heard skips her.
+          if (ownerAnswer !== undefined)
+            heardSoFar.push({ ...message, messageId: id + 1, from: "owner", text: ownerAnswer });
           at += 61_000;
           yield* TestClock.setTime(at);
           yield* inbound.tick;
@@ -248,6 +253,9 @@ it.effect(
         ],
       );
       assert.match((yield* Ref.get(cards))[1]!.why, /link/);
+      assert.notMatch((yield* Ref.get(cards))[1]!.why, /pay\.example/);
+      yield* burst(4, "@sadok а в п'ятницю до котрої?", true, "У п'ятницю до 17:00");
+      assert.strictEqual((yield* Ref.get(cards)).length, 2);
     }).pipe(
       Effect.provide(
         Records.layer.pipe(

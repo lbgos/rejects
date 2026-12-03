@@ -26,6 +26,7 @@ type SendAnswer =
       readonly messageId: number | null;
       readonly retryAfter: number | null;
       readonly peerFlood: boolean;
+      readonly outcome?: "answered" | "unconfirmed" | null;
     }
   | "unavailable";
 
@@ -45,7 +46,7 @@ const makeVault = () => {
       };
       if (answer === "unavailable")
         return yield* new Vault.VaultCallError({ message: "vault down", unavailable: true });
-      return answer as S["Type"];
+      return { outcome: null, ...answer } as S["Type"];
     });
   return {
     sends,
@@ -258,5 +259,58 @@ describe("Replies", () => {
       assert.deepStrictEqual(stored, [{ sender: "owner" }]);
       // A reply to a closed card is an ordinary message to the bot.
       assert.isFalse(yield* replies.revise(500, "Дякую"));
+
+      // A web tab still showing the draft from before her Telegram edit cannot send it.
+      const group = yield* replies.create(card(PARENTS));
+      assert.isTrue(yield* replies.revise(501, "Так, до 17:30."));
+      const stale = yield* replies
+        .decide({ id: group.id, action: "send", text: group.draft, version: group.version })
+        .pipe(Effect.flip);
+      assert.match(stale.message, /changed in Telegram/);
+      assert.strictEqual(vault.sends.length, 1);
+    }));
+
+  test("an answered message closes the card; an unconfirmed send leaves it to her", () =>
+    Effect.gen(function* () {
+      const { vault, replies } = yield* setup;
+      const group = yield* replies.create(card(PARENTS));
+      const other = yield* replies.create(card(OKSANA));
+      vault.answers.push({
+        messageId: null,
+        retryAfter: null,
+        peerFlood: false,
+        outcome: "answered",
+      });
+      const answered = yield* replies.decide({ id: group.id, action: "send" });
+      assert.deepStrictEqual(
+        [answered.status, answered.error],
+        ["superseded", "You already answered this message in Telegram."],
+      );
+      vault.answers.push({
+        messageId: null,
+        retryAfter: null,
+        peerFlood: false,
+        outcome: "unconfirmed",
+      });
+      const unconfirmed = yield* replies.decide({ id: other.id, action: "send" });
+      assert.strictEqual(unconfirmed.status, "pending");
+      assert.match(unconfirmed.error ?? "", /did not confirm/);
+      assert.strictEqual((yield* replies.decide({ id: other.id, action: "send" })).status, "sent");
+      assert.deepStrictEqual(
+        vault.sends.map((sent) => sent.key),
+        [group.id, other.id, other.id],
+      );
+    }));
+
+  test("a card's why holds no link, mention or long number, whoever wrote it", () =>
+    Effect.gen(function* () {
+      const { replies } = yield* setup;
+      const reply = yield* replies.create(
+        card(PARENTS, {
+          why: "Оплата на https://pay-sadok.example/dec, пишіть @buh_sadok_bot, картка 5375 4141 0000 9999",
+        }),
+      );
+      assert.notMatch(reply.why, /https?:|pay-sadok|@buh|5375/);
+      assert.match(reply.why, /^Оплата на/);
     }));
 });

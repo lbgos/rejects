@@ -154,15 +154,16 @@ export function checkDraft(input: {
     [...reply.matchAll(pattern)]
       .map((match) => match[0])
       .find((found) => !notes.includes(found.toLowerCase()));
-  const link = foreign(LINKS);
-  if (link !== undefined)
-    return { draft: "", dropped: `the draft added a link (${clip(link, 40)})` };
-  const mention = foreign(MENTIONS);
-  if (mention !== undefined)
-    return { draft: "", dropped: `the draft added a mention (${mention})` };
-  const number = foreign(LONG_NUMBERS);
-  if (number !== undefined) return { draft: "", dropped: "the draft added a long number" };
-  const added = newFacts(reply, [...input.notes, ...input.burst]);
-  if (added.length > 0) return { draft: "", dropped: `the draft added ${added.join(", ")}` };
+  // The reason names the kind only: what was planted must not reach the owner's card.
+  if (foreign(LINKS) !== undefined) return { draft: "", dropped: "the draft added a link" };
+  if (foreign(MENTIONS) !== undefined) return { draft: "", dropped: "the draft added a mention" };
+  if (foreign(LONG_NUMBERS) !== undefined)
+    return { draft: "", dropped: "the draft added a long number" };
+  if (newFacts(reply, [...input.notes, ...input.burst]).length > 0)
+    return { draft: "", dropped: "the draft added a name or number that is not in your notes" };
   return { draft: reply, dropped: undefined };
 }
+
+/** A card's note to the owner, with every link, @mention and long number cut out. */
+export const plainWhy = (why: string) =>
+  oneLine(why.replaceAll(LINKS, "…").replaceAll(MENTIONS, "…").replaceAll(LONG_NUMBERS, "…"));

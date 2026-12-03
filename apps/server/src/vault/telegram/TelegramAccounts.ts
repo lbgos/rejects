@@ -23,7 +23,7 @@ import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import type { TelegramFile, VaultStore } from "../VaultStore.ts";
+import type { TelegramAccount, TelegramFile, VaultStore } from "../VaultStore.ts";
 import type {
   TgClient,
   TgClientFactory,
@@ -318,12 +318,18 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
       const chat = account.chats[String(update.message.chatId)];
       if (chat === undefined || chat.mode === "off") return;
       const row = messageRow(update.message, file.owners, sentBy(key));
-      // A new owner message keeps autopilot quiet in that chat for a while.
-      if (row.from === "owner" && !row.edited)
+      // A new owner message answers what came before it and keeps autopilot quiet for a while.
+      if (row.from === "owner" && !row.edited) {
+        const id = String(row.chatId);
         yield* editAccount(key, (current) => ({
           ...current,
-          ownerAt: { ...current.ownerAt, [String(row.chatId)]: update.message.at },
+          ownerAt: { ...current.ownerAt, [id]: update.message.at },
+          answeredId: {
+            ...current.answeredId,
+            [id]: Math.max(current.answeredId[id] ?? 0, row.messageId),
+          },
         })).pipe(Effect.ignore({ log: true }));
+      }
       yield* push((seq) => ({ type: "message", seq, accountKey: key, ...row }));
       return;
     }
@@ -614,6 +620,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
                   sendBlockedUntil: null,
                   sent: {},
                   ownerAt: {},
+                  answeredId: {},
                 }
               : { ...known, ...fields },
         },
@@ -1022,7 +1029,20 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         messageId: null,
         retryAfter: Math.max(1, Math.ceil(ms / 1000)),
         peerFlood: false,
+        outcome: null,
       });
+      const stopped = (outcome: "answered" | "unconfirmed"): TgSendResult => ({
+        messageId: null,
+        retryAfter: null,
+        peerFlood: false,
+        outcome,
+      });
+      // Message ids only grow within a chat, so a newer owner or desk message answered `replyTo`.
+      const answered = (account: TelegramAccount) =>
+        Math.max(
+          account.answeredId[id] ?? 0,
+          ...(account.sent[id] ?? []).map((entry) => entry.id),
+        ) > input.replyTo;
       return yield* lock.withPermit(
         Effect.gen(function* () {
           const account = yield* readable(key);
@@ -1034,6 +1054,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
               messageId: done.id,
               retryAfter: null,
               peerFlood: false,
+              outcome: null,
             } satisfies TgSendResult;
           const chat = account.chats[id];
           if (chat === undefined || !allows(chat.mode))
@@ -1043,6 +1064,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
                 : "This chat is not in Draft mode on this account.",
             );
           if (chat.kind === "channel") return yield* fail("Nobody answers in a channel.");
+          if (answered(account)) return stopped("answered");
           const refusal = sendTextRefusal(input.text, input.actor);
           if (refusal !== undefined) return yield* fail(refusal);
           const now = yield* Clock.currentTimeMillis;
@@ -1087,8 +1109,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
             !allows(after.chats[id]?.mode)
           )
             return yield* fail("This chat moved or changed mode.");
-          if ((after.ownerAt[id] ?? null) !== ownerAt)
-            return yield* fail("The owner wrote in this chat meanwhile.");
+          if (answered(after)) return stopped("answered");
           const flight = `${key}:${id}`;
           inFlight.set(flight, input.text);
           return yield* Effect.gen(function* () {
@@ -1111,6 +1132,8 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
               }
               // A flood or slow-mode wait: the caller decides, nothing here retries.
               if (fault.kind === "flood") return later(fault.seconds * 1000);
+              // No retry here: if it landed, its own update marks the chat answered.
+              if (fault.kind === "failed") return stopped("unconfirmed");
               return yield* faultError(key, fault);
             }
             lastSendAt.set(key, sentAt);
@@ -1124,11 +1147,16 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
                   -SENT_IDS_KEPT,
                 ),
               },
+              answeredId: {
+                ...current.answeredId,
+                [id]: Math.max(current.answeredId[id] ?? 0, sent.success),
+              },
             }));
             return {
               messageId: sent.success,
               retryAfter: null,
               peerFlood: false,
+              outcome: null,
             } satisfies TgSendResult;
             // Until its id is saved, the message's own update is known by its text.
           }).pipe(Effect.ensuring(Effect.sync(() => inFlight.delete(flight))));

@@ -99,5 +99,12 @@ export const TgSendResult = Schema.Struct({
   messageId: Schema.NullOr(Schema.Int),
   retryAfter: Schema.NullOr(Schema.Int),
   peerFlood: Schema.Boolean,
+  /**
+   * `answered`: the owner or the desk already wrote in the chat after `replyTo`, so nothing went
+   * out. `unconfirmed`: Telegram failed the send, which may still have landed.
+   */
+  outcome: Schema.NullOr(Schema.Literals(["answered", "unconfirmed"])).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
 });
 export type TgSendResult = typeof TgSendResult.Type;

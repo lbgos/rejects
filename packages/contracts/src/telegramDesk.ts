@@ -170,6 +170,8 @@ export const TgReply = Schema.Struct({
   /** Why the bot drafted this, for the owner. */
   why: Schema.String,
   status: TgReplyStatus,
+  /** Changes when the owner rewrites the draft in Telegram; a send with an older one is refused. */
+  version: Schema.String,
   /** What went out, or is going out. */
   sentText: Schema.NullOr(Schema.String),
   edited: Schema.Boolean,
@@ -325,6 +327,8 @@ export const TELEGRAM_DESK_ENDPOINTS = {
       text: Schema.optional(
         Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(TG_REPLY_MAX_LENGTH)),
       ),
+      /** The card's `version` as shown; absent from a caller that checked it another way. */
+      version: Schema.optional(Schema.String),
     }),
     success: TgReply,
     scope: AuthOrchestrationOperateScope,

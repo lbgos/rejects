@@ -15,7 +15,7 @@ import * as Records from "../bots/Records.ts";
 import { ConnectionStore } from "../connections/ConnectionStore.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { checkDraft } from "./extract.ts";
-import { localTime, ownerNotes } from "./Inbound.ts";
+import { answeredSince, localTime, ownerNotes } from "./Inbound.ts";
 import { Replies } from "./Replies.ts";
 import { chatKey, TelegramDeskStore } from "./TelegramDeskStore.ts";
 
@@ -178,6 +178,8 @@ const make = Effect.gen(function* () {
       const answered = recent.findLast((message) => message.from === "them");
       if (answered === undefined)
         return yield* refuse("Nobody in that chat is waiting for a reply.");
+      if (answeredSince(recent, answered.messageId))
+        return yield* refuse("The user already answered that message in the chat.");
       const notes = yield* ownerNotes(memory, ThreadId.make(bot.threadId));
       const checked = checkDraft({
         reply: input.text,
