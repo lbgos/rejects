@@ -90,6 +90,11 @@ it.each([
     { type: "reason", text: "blocked" },
   ],
   ["done", row({ status: "done", nextRunAt: null, lastOutcome: "ok" }), null],
+  [
+    "autopilot shows the time to its end",
+    row({ kind: "desk", schedule: null, nextRunAt: null, expiresAt: at(3 * 86_400_000) }),
+    { type: "time", text: "3d" },
+  ],
 ] as const)("chip: %s", (_name, automation, chip) => {
   expect(automationChip(automation, NOW)).toEqual(chip);
 });

@@ -59,6 +59,11 @@ export function automationChip(automation: Automation, now = Date.now()): Automa
       ? null
       : { type: "reason", text: t(PAUSE_REASON[automation.pausedBy]) };
   if (automation.lastOutcome === "failed") return { type: "failed" };
+  // Autopilot shows how long it still runs.
+  if (automation.kind === "desk")
+    return automation.expiresAt === null
+      ? null
+      : { type: "time", text: compactIn(automation.expiresAt, now) };
   if (automation.kind === "watch" || automation.schedule?.type === "webhook")
     return isLive(automation, now) ? { type: "live" } : null;
   return automation.nextRunAt === null
@@ -89,12 +94,20 @@ export function activeCount(automations: ReadonlyArray<Automation>, language = u
 }
 
 export function automationTitle(automation: Automation): string {
+  if (automation.kind === "desk") return t("Autopilot: {name}", { name: automation.title });
   return automation.connection === null
     ? automation.title
     : t("{connection} watch", { connection: CONNECTION_LABEL[automation.connection] });
 }
 
+/** Autopilot's last day: replies it sent and replies it left to the owner. */
+export function deskCounts(automation: Automation): string | null {
+  if (automation.desk === undefined) return null;
+  return t("{sent} sent · {held} left to you", automation.desk);
+}
+
 export function whenLabel(automation: Automation): string {
+  if (automation.kind === "desk") return t("Answers parents in Auto chats");
   if (automation.schedule !== null) return botScheduleLabel(automation.schedule);
   return t("Every {minutes} min", { minutes: CONNECTION_WATCH_EVERY_MS / MINUTE_MS });
 }
@@ -127,7 +140,7 @@ export function automationSummary(
   botName: string | undefined,
   now = Date.now(),
 ): string {
-  return [whenLabel(automation), botName, lastRunSummary(automation, now)]
+  return [whenLabel(automation), botName, deskCounts(automation) ?? lastRunSummary(automation, now)]
     .filter((part) => part !== undefined && part !== null && part !== "")
     .join(" · ");
 }
