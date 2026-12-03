@@ -174,6 +174,25 @@ export const TgReplyStatus = Schema.Literals([
   "failed",
 ]);
 export type TgReplyStatus = typeof TgReplyStatus.Type;
+/**
+ * Why autopilot left a reply to the owner: no draft, a topic it never answers, no note behind it,
+ * a link, phone or amount, a first-time parent, her own recent answer, the chat's daily cap, an
+ * old message, the System One veto, the check not answering, or the vault's refusal.
+ */
+export const TgHeldReason = Schema.Literals([
+  "no_draft",
+  "topic",
+  "basis",
+  "contact",
+  "first",
+  "cooldown",
+  "chat_cap",
+  "old",
+  "veto",
+  "offline",
+  "limit",
+]);
+export type TgHeldReason = typeof TgHeldReason.Type;
 export const TG_REPLY_MAX_LENGTH = 4_096;
 export const TgReply = Schema.Struct({
   id: Schema.String,
@@ -195,6 +214,12 @@ export const TgReply = Schema.Struct({
   error: Schema.NullOr(Schema.String),
   /** A ceiling or Telegram's wait: Send works again after this time. */
   retryAt: Schema.NullOr(Schema.String),
+  /** In an Auto chat: why autopilot left it to the owner. */
+  held: Schema.NullOr(TgHeldReason),
+  /** Autopilot sent it. */
+  auto: Schema.Boolean,
+  /** When the owner's holding reply went to the parent for it. */
+  holdingAt: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
 });
 export type TgReply = typeof TgReply.Type;

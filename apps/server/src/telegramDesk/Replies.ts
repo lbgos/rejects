@@ -5,6 +5,7 @@
  */
 import {
   TG_REPLY_MAX_LENGTH,
+  type TgHeldReason,
   type TgReply,
   type TgReplyStatus,
   type ThreadId,
@@ -22,7 +23,8 @@ import { type ChatLanguage, chatLanguageOf } from "../bots/language.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { type CardButton, Telegram, type TelegramError } from "../telegram/Telegram.ts";
 import { VaultClient } from "../connections/VaultClient.ts";
-import { TgSendResult } from "../vault/telegram/wire.ts";
+import { autopilotOn } from "../vault/telegram/limits.ts";
+import { TgSendResult, TgVaultState } from "../vault/telegram/wire.ts";
 import { plainWhy } from "./extract.ts";
 import { TelegramDeskStore } from "./TelegramDeskStore.ts";
 
@@ -52,6 +54,25 @@ export interface NewReply {
   readonly topic: string;
   readonly why: string;
   readonly at: string;
+  /** In an Auto chat: why autopilot left it to the owner. */
+  readonly held?: TgHeldReason | undefined;
+  /** When the owner's holding reply goes to the parent if nobody decided by then. */
+  readonly fallbackAt?: string | undefined;
+}
+
+/** Autopilot on one desk account as the vault reports it. */
+export interface Autopilot {
+  readonly on: boolean;
+  readonly holding: string;
+  readonly fallbackMinutes: number;
+}
+
+/** What autopilot did on an account since a time: sent, held, and held with the check offline. */
+export interface AutopilotDay {
+  readonly sent: number;
+  readonly held: number;
+  readonly offline: number;
+  readonly heldCards: ReadonlyArray<{ readonly chatTitle: string; readonly held: TgHeldReason }>;
 }
 
 /** The owner's BotFather chat, as the Telegram service offers it; absent until it is linked. */
@@ -74,6 +95,25 @@ export class Replies extends Context.Service<
   {
     /** A new card; it closes the chat's pending one. */
     readonly create: (reply: NewReply) => Effect.Effect<TgReply, RepliesError>;
+    /**
+     * Autopilot sends the draft once, as `auto`; whatever the vault refuses stays a card for the
+     * owner. It closes the chat's pending card like `create`.
+     */
+    readonly auto: (reply: NewReply) => Effect.Effect<TgReply, RepliesError>;
+    /** Autopilot on an account, or none when the vault does not answer. */
+    readonly autopilot: (accountKey: string) => Effect.Effect<Option.Option<Autopilot>>;
+    /** What autopilot needs to know about a chat before it answers there. */
+    readonly chatFacts: (
+      botThreadId: string,
+      chatId: number,
+    ) => Effect.Effect<
+      { readonly answeredBefore: boolean; readonly ownerAt: number | null; readonly autoToday: number },
+      RepliesError
+    >;
+    readonly autopilotDay: (
+      accountKey: string,
+      since: string,
+    ) => Effect.Effect<AutopilotDay, RepliesError>;
     readonly list: (botThreadId: ThreadId) => Effect.Effect<ReadonlyArray<TgReply>, RepliesError>;
     readonly decide: (input: {
       readonly id: string;
@@ -120,6 +160,10 @@ interface ReplyRow {
   readonly createdAt: string;
   readonly decidedAt: string | null;
   readonly windowEndsAt: string;
+  readonly actor: "user" | "auto";
+  readonly held: TgHeldReason | null;
+  readonly fallbackAt: string | null;
+  readonly holdingAt: string | null;
 }
 
 const view = (row: ReplyRow): TgReply => ({
@@ -135,6 +179,9 @@ const view = (row: ReplyRow): TgReply => ({
   edited: row.edited === 1 || row.revised === 1,
   error: row.error,
   retryAt: row.retryAt,
+  held: row.held,
+  auto: row.actor === "auto",
+  holdingAt: row.holdingAt,
   createdAt: row.createdAt,
 });
 
@@ -176,11 +223,70 @@ const CARD = {
   failed: { en: "Not sent", uk: "Не надіслано", ru: "Не отправлено" },
 } as const;
 
+/** Why autopilot left a reply to the owner, on her Telegram card. */
+const HELD: Record<TgHeldReason, Record<ChatLanguage, string>> = {
+  no_draft: {
+    en: "Autopilot had no reply it could send.",
+    uk: "Автопілот не мав відповіді, яку можна надіслати.",
+    ru: "У автопилота не было ответа, который можно отправить.",
+  },
+  topic: {
+    en: "Autopilot never answers this topic.",
+    uk: "Автопілот не відповідає на цю тему.",
+    ru: "Автопилот не отвечает на эту тему.",
+  },
+  basis: {
+    en: "None of your notes covers this.",
+    uk: "Жодна ваша нотатка цього не покриває.",
+    ru: "Ни одна ваша заметка этого не покрывает.",
+  },
+  contact: {
+    en: "The reply has a link, a phone number or an amount.",
+    uk: "У відповіді є посилання, телефон або сума.",
+    ru: "В ответе есть ссылка, телефон или сумма.",
+  },
+  first: {
+    en: "The first message in this chat.",
+    uk: "Перше повідомлення в цьому чаті.",
+    ru: "Первое сообщение в этом чате.",
+  },
+  cooldown: {
+    en: "You wrote in this chat less than 2 hours ago.",
+    uk: "Ви писали в цьому чаті менш ніж 2 години тому.",
+    ru: "Вы писали в этом чате меньше 2 часов назад.",
+  },
+  chat_cap: {
+    en: "Autopilot already answered 5 times here today.",
+    uk: "Автопілот уже відповів тут 5 разів за день.",
+    ru: "Автопилот уже ответил здесь 5 раз за день.",
+  },
+  old: {
+    en: "The message is more than 2 hours old.",
+    uk: "Повідомленню понад 2 години.",
+    ru: "Сообщению больше 2 часов.",
+  },
+  veto: {
+    en: "The safety check stopped it.",
+    uk: "Перевірка безпеки зупинила її.",
+    ru: "Проверка безопасности остановила его.",
+  },
+  offline: {
+    en: "The safety check was offline.",
+    uk: "Перевірка безпеки була недоступна.",
+    ru: "Проверка безопасности была недоступна.",
+  },
+  limit: {
+    en: "Telegram's or the account's limits held it.",
+    uk: "Її затримали ліміти Telegram або акаунта.",
+    ru: "Его задержали лимиты Telegram или аккаунта.",
+  },
+};
+
 /** The card in the owner's BotFather chat: the chat, the parent's words, the draft, its state. */
 const cardText = (reply: TgReply, language: ChatLanguage): string => {
   const state =
     reply.status === "pending"
-      ? reply.error
+      ? (reply.error ?? (reply.held === null ? null : `🤖 ${HELD[reply.held][language]}`))
       : reply.status === "failed"
         ? `${CARD.failed[language]}: ${reply.error ?? ""}`
         : reply.status === "sent" && reply.error !== null
@@ -229,7 +335,8 @@ const make = Effect.gen(function* () {
     chat_title AS "chatTitle", chat_kind AS "chatKind", reply_to AS "replyTo", excerpt, draft, why,
     status, sent_text AS "sentText", edited, revised, nonce, card_message_id AS "cardMessageId",
     card_state AS "cardState", error, retry_at AS "retryAt",
-    created_at AS "createdAt", decided_at AS "decidedAt", window_ends_at AS "windowEndsAt"
+    created_at AS "createdAt", decided_at AS "decidedAt", window_ends_at AS "windowEndsAt",
+    actor, held, fallback_at AS "fallbackAt", holding_at AS "holdingAt"
   `;
   const byId = (id: string) =>
     sql<ReplyRow>`SELECT ${columns} FROM bot_replies WHERE id = ${id}`.pipe(
@@ -312,6 +419,28 @@ const make = Effect.gen(function* () {
         sender = excluded.sender, reply_to = excluded.reply_to
     `;
 
+  /** A send that did not go out opens the card again, unless a newer one took the chat. */
+  const reopen = Effect.fn("Replies.reopen")(function* (
+    row: ReplyRow,
+    error: string,
+    retryAt: string | null,
+    at: string,
+  ) {
+    const newer = yield* sql<{ readonly id: string }>`
+      SELECT id FROM bot_replies
+      WHERE bot_thread_id = ${row.botThreadId} AND chat_id = ${row.chatId} AND status = 'pending'
+    `;
+    const held = row.actor === "auto" ? (row.held ?? "limit") : row.held;
+    yield* sql`
+      UPDATE bot_replies SET status = ${newer.length > 0 ? "superseded" : "pending"},
+        error = ${error}, retry_at = ${retryAt}, sent_text = NULL, held = ${held},
+        actor = 'user', decided_at = ${row.actor === "auto" ? null : at}
+      WHERE id = ${row.id} AND status = 'sending'
+    `;
+    if (row.actor === "auto" && newer.length === 0)
+      yield* push(row.botThreadId, `Reply ready for ${row.chatTitle}`);
+  });
+
   /** One vault send for a row already marked `sending`; its id is the send key. */
   const deliver = Effect.fn("Replies.deliver")(function* (row: ReplyRow, text: string) {
     const edited = text !== row.draft || row.revised === 1;
@@ -323,7 +452,7 @@ const make = Effect.gen(function* () {
           chatId: row.chatId,
           replyTo: row.replyTo,
           text,
-          actor: "user",
+          actor: row.actor,
           delayMs: typingMs(text),
           key: row.id,
         },
@@ -336,6 +465,8 @@ const make = Effect.gen(function* () {
       // The vault may have sent before the answer was lost: the row stays `sending` and the
       // next tick asks again with the same key, which the vault answers without a second send.
       if (result.failure.unavailable) return;
+      // What the vault refuses autopilot is the owner's to decide.
+      if (row.actor === "auto") return yield* reopen(row, result.failure.message, null, at);
       yield* sql`
         UPDATE bot_replies SET status = 'failed', error = ${result.failure.message},
           decided_at = ${at}
@@ -397,15 +528,7 @@ const make = Effect.gen(function* () {
         : sent.peerFlood
           ? "Telegram limited this account's messages for a day."
           : "Telegram's limits hold this reply for now.";
-    const newer = yield* sql<{ readonly id: string }>`
-      SELECT id FROM bot_replies
-      WHERE bot_thread_id = ${row.botThreadId} AND chat_id = ${row.chatId} AND status = 'pending'
-    `;
-    yield* sql`
-      UPDATE bot_replies SET status = ${newer.length > 0 ? "superseded" : "pending"},
-        error = ${error}, retry_at = ${retryAt}, sent_text = NULL
-      WHERE id = ${row.id} AND status = 'sending'
-    `;
+    yield* reopen(row, error, retryAt, at);
     if (sent.peerFlood)
       yield* push(
         row.botThreadId,
@@ -472,45 +595,160 @@ const make = Effect.gen(function* () {
     const claimed = yield* sql<{ readonly id: string }>`
       UPDATE bot_replies SET status = 'sending', sent_text = ${text},
         edited = ${text === row.draft && row.revised === 0 ? 0 : 1}, error = NULL,
-        retry_at = NULL, decided_at = ${at}
+        retry_at = NULL, decided_at = ${at}, actor = 'user'
       WHERE id = ${row.id} AND status = 'pending'
       RETURNING id
     `.pipe(failed);
     if (claimed.length === 0) return yield* fail("This reply was already decided.");
-    yield* deliver(row, text).pipe(failed);
+    yield* deliver({ ...row, actor: "user" }, text).pipe(failed);
     return yield* reload(row.id);
+  });
+
+  /** Stores a reply and closes the chat's pending one: a card, or an autopilot send under way. */
+  const insert = Effect.fn("Replies.insert")(function* (reply: NewReply, actor: "user" | "auto") {
+    const at = iso(yield* now);
+    const ends = iso(Date.parse(reply.at) + WINDOW_MS);
+    const draft = clip(reply.draft, TG_REPLY_MAX_LENGTH);
+    const rows = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`
+            UPDATE bot_replies SET status = 'superseded', decided_at = ${at}
+            WHERE bot_thread_id = ${reply.botThreadId} AND chat_id = ${reply.chatId}
+              AND status = 'pending'
+          `;
+          return yield* sql<{ readonly id: string }>`
+            INSERT INTO bot_replies (id, bot_thread_id, account_key, chat_id, chat_title,
+              chat_kind, reply_to, excerpt, draft, topic, why, status, nonce, created_at,
+              window_ends_at, actor, held, fallback_at, sent_text, decided_at)
+            VALUES ('r' || lower(hex(randomblob(8))), ${reply.botThreadId}, ${reply.accountKey},
+              ${reply.chatId}, ${reply.chatTitle}, ${reply.chatKind}, ${reply.replyTo},
+              ${clip(reply.excerpt, EXCERPT_CHARS)}, ${draft}, ${reply.topic},
+              ${clip(plainWhy(reply.why), 200)}, ${actor === "auto" ? "sending" : "pending"},
+              lower(hex(randomblob(4))), ${at}, ${ends}, ${actor}, ${reply.held ?? null},
+              ${reply.fallbackAt ?? null}, ${actor === "auto" ? draft : null},
+              ${actor === "auto" ? at : null})
+            RETURNING id
+          `;
+        }),
+      )
+      .pipe(failed);
+    return rows[0]!.id;
+  });
+
+  const autopilot = Effect.fn("Replies.autopilot")(function* (accountKey: string) {
+    const state = yield* vault.call("/tg/state", {}, TgVaultState).pipe(Effect.option);
+    if (Option.isNone(state)) return Option.none<Autopilot>();
+    const pilot = state.value.accounts.find((account) => account.key === accountKey)?.autopilot;
+    if (pilot === undefined || pilot === null) return Option.none<Autopilot>();
+    const until = pilot.until === null ? null : Date.parse(pilot.until);
+    return Option.some({
+      on: autopilotOn({ until, paused: pilot.paused }, yield* now),
+      holding: pilot.holding,
+      fallbackMinutes: pilot.fallbackMinutes,
+    } satisfies Autopilot);
+  });
+
+  /**
+   * The holding reply for cards nobody decided in time: once per card, never the draft. The
+   * vault sends it only as the owner wrote it, in an Auto chat, once a day per chat.
+   */
+  const holdingReplies = Effect.fn("Replies.holdingReplies")(function* (at: number) {
+    const due = yield* sql<ReplyRow>`
+      SELECT ${columns} FROM bot_replies
+      WHERE status = 'pending' AND holding_at IS NULL AND fallback_at IS NOT NULL
+        AND fallback_at <= ${iso(at)}
+    `;
+    const pilots = new Map<string, Option.Option<Autopilot>>();
+    for (const row of due) {
+      yield* sql`UPDATE bot_replies SET holding_at = ${iso(at)} WHERE id = ${row.id}`;
+      if (!pilots.has(row.accountKey)) pilots.set(row.accountKey, yield* autopilot(row.accountKey));
+      const pilot = pilots.get(row.accountKey) ?? Option.none();
+      if (Option.isNone(pilot) || !pilot.value.on || pilot.value.holding === "") continue;
+      yield* vault
+        .call(
+          "/tg/send",
+          {
+            accountKey: row.accountKey,
+            chatId: row.chatId,
+            replyTo: row.replyTo,
+            text: pilot.value.holding,
+            actor: "hold",
+            delayMs: typingMs(pilot.value.holding),
+            key: `hold:${row.id}`,
+          },
+          TgSendResult,
+          { timeoutMs: SEND_TIMEOUT_MS },
+        )
+        .pipe(
+          Effect.catch((error) =>
+            Effect.logInfo("telegram holding reply not sent", { error: error.message }),
+          ),
+        );
+    }
   });
 
   return Replies.of({
     create: Effect.fn("Replies.create")(function* (reply) {
-      const at = yield* now;
-      const ends = iso(Date.parse(reply.at) + WINDOW_MS);
-      const rows = yield* sql
-        .withTransaction(
-          Effect.gen(function* () {
-            yield* sql`
-              UPDATE bot_replies SET status = 'superseded', decided_at = ${iso(at)}
-              WHERE bot_thread_id = ${reply.botThreadId} AND chat_id = ${reply.chatId}
-                AND status = 'pending'
-            `;
-            return yield* sql<{ readonly id: string }>`
-              INSERT INTO bot_replies (id, bot_thread_id, account_key, chat_id, chat_title,
-                chat_kind, reply_to, excerpt, draft, topic, why, status, nonce, created_at,
-                window_ends_at)
-              VALUES ('r' || lower(hex(randomblob(8))), ${reply.botThreadId}, ${reply.accountKey},
-                ${reply.chatId}, ${reply.chatTitle}, ${reply.chatKind}, ${reply.replyTo},
-                ${clip(reply.excerpt, EXCERPT_CHARS)}, ${clip(reply.draft, TG_REPLY_MAX_LENGTH)},
-                ${reply.topic}, ${clip(plainWhy(reply.why), 200)}, 'pending', lower(hex(randomblob(4))),
-                ${iso(at)}, ${ends})
-              RETURNING id
-            `;
-          }),
-        )
-        .pipe(failed);
-      const created = yield* reload(rows[0]!.id);
+      const created = yield* reload(yield* insert(reply, "user"));
       yield* push(reply.botThreadId, `Reply ready for ${reply.chatTitle}`);
       yield* syncCards;
       return created;
+    }),
+    auto: Effect.fn("Replies.auto")(function* (reply) {
+      const id = yield* insert(reply, "auto");
+      const row = yield* byId(id);
+      if (row !== undefined) yield* deliver(row, row.draft).pipe(failed);
+      yield* syncCards;
+      return yield* reload(id);
+    }),
+    autopilot,
+    chatFacts: Effect.fn("Replies.chatFacts")(function* (botThreadId, chatId) {
+      const since = iso((yield* now) - 24 * 3_600_000);
+      const rows = yield* sql<{
+        readonly answered: number;
+        readonly ownerAt: string | null;
+        readonly autoToday: number;
+      }>`
+        SELECT
+          EXISTS (SELECT 1 FROM tg_messages WHERE bot_thread_id = ${botThreadId}
+              AND chat_id = ${chatId} AND sender = 'owner')
+            OR EXISTS (SELECT 1 FROM bot_replies WHERE bot_thread_id = ${botThreadId}
+              AND chat_id = ${chatId} AND status = 'sent' AND actor = 'user') AS answered,
+          (SELECT MAX(at) FROM tg_messages WHERE bot_thread_id = ${botThreadId}
+            AND chat_id = ${chatId} AND sender = 'owner') AS "ownerAt",
+          (SELECT COUNT(*) FROM bot_replies WHERE bot_thread_id = ${botThreadId}
+            AND chat_id = ${chatId} AND actor = 'auto' AND status = 'sent'
+            AND decided_at >= ${since}) AS "autoToday"
+      `.pipe(failed);
+      const row = rows[0];
+      return {
+        answeredBefore: row?.answered === 1,
+        ownerAt: row?.ownerAt ? Date.parse(row.ownerAt) : null,
+        autoToday: row?.autoToday ?? 0,
+      };
+    }),
+    autopilotDay: Effect.fn("Replies.autopilotDay")(function* (accountKey, since) {
+      const rows = yield* sql<{
+        readonly chatTitle: string;
+        readonly actor: string;
+        readonly status: string;
+        readonly held: TgHeldReason | null;
+      }>`
+        SELECT chat_title AS "chatTitle", actor, status, held FROM bot_replies
+        WHERE account_key = ${accountKey} AND created_at >= ${since}
+          AND (held IS NOT NULL OR actor = 'auto')
+        ORDER BY created_at
+      `.pipe(failed);
+      const heldCards = rows.flatMap((row) =>
+        row.held === null ? [] : [{ chatTitle: row.chatTitle, held: row.held }],
+      );
+      return {
+        sent: rows.filter((row) => row.actor === "auto" && row.status === "sent").length,
+        held: heldCards.length,
+        offline: heldCards.filter((card) => card.held === "offline").length,
+        heldCards,
+      } satisfies AutopilotDay;
     }),
     list: Effect.fn("Replies.list")(function* (botThreadId) {
       const since = iso((yield* now) - 24 * 3_600_000);
@@ -548,6 +786,7 @@ const make = Effect.gen(function* () {
         yield* sql`UPDATE bot_replies SET decided_at = ${iso(at)} WHERE id = ${row.id}`;
         yield* deliver(row, row.sentText ?? row.draft);
       }
+      yield* holdingReplies(at);
       yield* syncCards;
     }).pipe(
       Effect.catchCause((cause) => Effect.logWarning("telegram replies tick failed", { cause })),
