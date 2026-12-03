@@ -904,12 +904,28 @@ it.layer(layer)("TelegramAccounts send", (it) => {
         );
       yield* TestClock.adjust("25 seconds");
       assert.strictEqual((yield* sendThrough(tg, unconfirmed)).messageId, 9003);
+      // She edits the card after an unconfirmed send that had landed: no second message, and the
+      // vault says which words went out.
+      yield* TestClock.adjust("25 seconds");
+      world.messages.set(`${PARENTS}:21`, message(PARENTS, 21));
+      world.loseAnswer = true;
+      const card = { ...parents, replyTo: 21, key: "k6" };
+      assert.strictEqual((yield* sendThrough(tg, card)).outcome, "unconfirmed");
+      yield* TestClock.adjust("25 seconds");
+      assert.deepStrictEqual(yield* sendThrough(tg, { ...card, text: "Так, до 17:00" }), {
+        messageId: 9004,
+        retryAfter: null,
+        peerFlood: false,
+        outcome: "delivered",
+        delivered: "Так",
+      });
       assert.deepStrictEqual(
         world.sends.map((sent) => [sent.chatId, sent.replyTo]),
         [
           [PARENTS, 10],
           [PARENTS, 15],
           [PARENTS, 20],
+          [PARENTS, 21],
         ],
       );
     }),

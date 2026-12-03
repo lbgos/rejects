@@ -101,10 +101,13 @@ export const TgSendResult = Schema.Struct({
   peerFlood: Schema.Boolean,
   /**
    * `answered`: the owner or the desk already wrote in the chat after `replyTo`, so nothing went
-   * out. `unconfirmed`: Telegram failed the send, which may still have landed.
+   * out. `unconfirmed`: Telegram failed the send, which may still have landed. `delivered`: an
+   * earlier attempt with other words had landed and this text did not go out.
    */
-  outcome: Schema.NullOr(Schema.Literals(["answered", "unconfirmed"])).pipe(
+  outcome: Schema.NullOr(Schema.Literals(["answered", "unconfirmed", "delivered"])).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** With `delivered`: the words that went out, when the chat's history still shows them. */
+  delivered: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type TgSendResult = typeof TgSendResult.Type;

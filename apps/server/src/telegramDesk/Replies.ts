@@ -183,7 +183,9 @@ const cardText = (reply: TgReply, language: ChatLanguage): string => {
       ? reply.error
       : reply.status === "failed"
         ? `${CARD.failed[language]}: ${reply.error ?? ""}`
-        : CARD[reply.status][language];
+        : reply.status === "sent" && reply.error !== null
+          ? `${CARD.sent[language]}. ${reply.error}`
+          : CARD[reply.status][language];
   const text = reply.status === "sent" ? (reply.sentText ?? reply.draft) : reply.draft;
   return clip(
     [
@@ -342,6 +344,28 @@ const make = Effect.gen(function* () {
       return;
     }
     const sent = result.success;
+    if (sent.outcome === "delivered") {
+      // An earlier attempt landed before she edited the card: say so and keep the words that went out.
+      const words = sent.delivered ?? null;
+      const error =
+        words === null
+          ? "Your edit did not go out: the earlier version was already delivered. Its text is in the chat."
+          : "Your edit did not go out: the earlier version was already delivered.";
+      const wordsEdited = words !== null && words !== row.draft;
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`
+            UPDATE bot_replies SET status = 'sent', sent_message_id = ${sent.messageId},
+              sent_text = ${words}, edited = ${wordsEdited ? 1 : 0}, error = ${error},
+              retry_at = NULL, decided_at = ${at}
+            WHERE id = ${row.id}
+          `;
+          if (sent.messageId !== null && words !== null)
+            yield* recordSent(row, sent.messageId, words, wordsEdited, at);
+        }),
+      );
+      return;
+    }
     if (sent.messageId !== null) {
       yield* sql.withTransaction(
         Effect.gen(function* () {
