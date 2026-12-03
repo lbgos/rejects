@@ -96,6 +96,8 @@ const makeWorld = () => {
     typed: [] as Array<number>,
     sendCalls: 0,
     sendFaults: [] as Array<TgFault>,
+    /** Each listen takes the next fault, the way a reconnect fails while Telegram is out of reach. */
+    listenFaults: [] as Array<TgFault>,
     sends: [] as Array<{ chatId: number; text: string; replyTo: number | null }>,
     /** The sent message's own update arrives before sendText resolves. */
     echo: false,
@@ -204,6 +206,8 @@ const makeWorld = () => {
       return id;
     };
     listen: TgClient["listen"] = async (onUpdate, onFault) => {
+      const fault = world.listenFaults.shift();
+      if (fault !== undefined) throw fault;
       const text = NodeFS.readFileSync(this.file, "utf8");
       if (text.length === 0) throw tgFault("revoked", "Telegram ended this session.");
       const user = JSON.parse(text) as TgUser;
@@ -237,7 +241,7 @@ const setup = Effect.gen(function* () {
     appVersion: "test",
   });
   yield* tg.setApi(12345, "0123456789abcdef0123456789abcdef");
-  return { tg, world, store, fs, path };
+  return { tg, world, store, fs, path, factory };
 });
 type Setup = Effect.Success<typeof setup>;
 
@@ -786,7 +790,7 @@ it.layer(layer)("TelegramAccounts send", (it) => {
       const oksana = { accountKey: desk, chatId: OKSANA, replyTo: 11, text: "Добре", key: "k2" };
       // The first attempt is 2 s after the group reply, the account gap is 5 s: a spacing wait.
       const spaced = yield* sendThrough(tg, oksana);
-      assert.deepStrictEqual([spaced.retryAfter, spaced.gap], [3, true]);
+      assert.deepStrictEqual([spaced.retryAfter, spaced.brief], [3, true]);
       yield* TestClock.adjust("3 seconds");
       assert.strictEqual((yield* sendThrough(tg, oksana)).messageId, 9002);
       assert.deepStrictEqual(world.sends[1], { chatId: OKSANA, text: "Добре", replyTo: null });
@@ -1024,6 +1028,35 @@ it.layer(layer)("TelegramAccounts send", (it) => {
           9002,
         );
       }),
+  );
+
+  it.effect("after a restart, a send waits briefly until the account has connected again", () =>
+    Effect.gen(function* () {
+      const env = yield* deskSetup;
+      const { world, store, factory, desk } = env;
+      yield* env.tg.setAutopilot({ ...AUTOPILOT, accountKey: desk, until: START + DAY_MS });
+      yield* env.tg.setChat({ accountKey: desk, chatId: PARENTS, mode: "auto", botThreadId: BOT });
+      world.listenFaults.push(tgFault("failed", "Connection refused."));
+      const tg = yield* TelegramAccounts.make({
+        store,
+        loadFactory: async () => factory,
+        appVersion: "test",
+      });
+      yield* tg.start;
+      const hold = {
+        accountKey: desk,
+        chatId: PARENTS,
+        replyTo: 10,
+        actor: "hold" as const,
+        text: AUTOPILOT.holding,
+        key: "h1",
+      };
+      const waiting = yield* sendThrough(tg, hold);
+      assert.deepStrictEqual([waiting.messageId, waiting.brief], [null, true]);
+      yield* TestClock.adjust("1 minute");
+      yield* Effect.promise(() => world.listened(DESK.id));
+      assert.strictEqual((yield* sendThrough(tg, hold)).messageId, 9001);
+    }),
   );
 
   it.effect(

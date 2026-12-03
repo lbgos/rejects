@@ -91,6 +91,7 @@ type Store = Pick<
 const REVOKED = "Telegram ended this session. Log in again.";
 const WAIT_MAX_MS = 30_000;
 const LOGOUT_MS = 15_000;
+const RECONNECT_WAIT_MS = 15_000;
 
 interface Login {
   readonly id: string;
@@ -1138,13 +1139,14 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
           });
           if (!taken.ok)
             return taken.gap === true
-              ? { ...later(taken.retryAfterMs), gap: true }
+              ? { ...later(taken.retryAfterMs), brief: true }
               : later(taken.retryAfterMs);
           const ownerAt = account.ownerAt[id] ?? null;
           if (input.actor !== "user" && ownerAt !== null && now - ownerAt < OWNER_QUIET_MS)
             return yield* fail("The owner wrote in this chat less than 2 hours ago.");
           const client = clients.get(key);
-          if (client === undefined) return yield* fail("This account is still connecting.");
+          // Right after a start the client may still be connecting; a failed connect retries each minute.
+          if (client === undefined) return { ...later(RECONNECT_WAIT_MS), brief: true };
           const target = yield* call(() => client.message(input.chatId, input.replyTo)).pipe(
             Effect.catch((fault) => faultError(key, fault)),
           );

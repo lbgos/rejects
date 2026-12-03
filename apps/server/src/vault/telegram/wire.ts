@@ -109,7 +109,10 @@ export const TgSendResult = Schema.Struct({
   ),
   /** With `delivered`: the words that went out, when the chat's history still shows them. */
   delivered: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  /** With `retryAfter`: only the 5 s or 20 s spacing holds it, not a day cap or Telegram. */
-  gap: Schema.optionalKey(Schema.Boolean),
+  /**
+   * With `retryAfter`: a short wait worth sitting out, the 5 s or 20 s spacing or the account still
+   * connecting after a start; not a day cap or Telegram's own limit.
+   */
+  brief: Schema.optionalKey(Schema.Boolean),
 });
 export type TgSendResult = typeof TgSendResult.Type;
