@@ -164,12 +164,15 @@ it.each([
   ["ended exactly now", deskAccount(pilot("2026-12-03T09:00:00.000Z")), ["done", null]],
 ] as const)("a desk row: %s", (_name, account, expected) => {
   const row = deskRow(account, { sent: 4, held: 2, offline: 1 }, NOW);
-  assert.deepEqual<ReadonlyArray<string | null> | null>(row && [row.status, row.pausedBy], expected);
+  assert.deepEqual<ReadonlyArray<string | null> | null>(
+    row && [row.status, row.pausedBy],
+    expected,
+  );
   if (row !== null)
-    assert.deepEqual([row.expiresAt, row.desk], [
-      account.autopilot?.until,
-      { sent: 4, held: 2, offline: 1 },
-    ]);
+    assert.deepEqual(
+      [row.expiresAt, row.desk],
+      [account.autopilot?.until, { sent: 4, held: 2, offline: 1 }],
+    );
 });
 
 const withAutomations = <A, E>(

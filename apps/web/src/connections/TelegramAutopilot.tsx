@@ -38,8 +38,9 @@ export function TelegramAutopilot({
   const [holding, setHolding] = useState(pilot.holding);
   const [wait, setWait] = useState(pilot.fallbackMinutes);
   const [busy, setBusy] = useState(false);
+  const [now] = useState(() => Date.now());
   const end = pilot.until === null ? null : Date.parse(pilot.until);
-  const running = end !== null && end > Date.now();
+  const running = end !== null && end > now;
   const save = (fields: { until?: string | null; paused?: boolean }) => {
     const typed = Date.parse(until);
     setBusy(true);
