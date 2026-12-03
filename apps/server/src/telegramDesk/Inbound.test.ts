@@ -365,7 +365,12 @@ it.effect(
                   auto: record("auto"),
                   autopilot: () =>
                     Effect.sync(() =>
-                      Option.some({ on, holding: "Відповімо згодом.", fallbackMinutes: 180 }),
+                      Option.some({
+                        on,
+                        ended: !on,
+                        holding: "Відповімо згодом.",
+                        fallbackMinutes: 180,
+                      }),
                     ),
                   chatFacts: () =>
                     Effect.succeed({ answeredBefore: true, ownerAt: null, autoToday: 0 }),
