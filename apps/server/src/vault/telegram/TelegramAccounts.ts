@@ -33,7 +33,9 @@ import type {
   TgUser,
 } from "./client.ts";
 import {
+  AUTOPILOT_MAX_MS,
   allowedModes,
+  autopilotOn,
   BUFFER_EVENTS,
   BUFFER_MS,
   CODE_TRIES,
@@ -43,8 +45,10 @@ import {
   HISTORY_PAGE_MAX,
   HISTORY_PER_DAY,
   HISTORY_PER_MINUTE,
+  HOLD_EVERY_MS,
   isoOf,
   LOGIN_LIMIT_MS,
+  NO_AUTOPILOT,
   NO_SENDS,
   OWNER_QUIET_MS,
   PASSWORD_TRIES,
@@ -147,7 +151,25 @@ const accountView = (key: string, account: TelegramFile["accounts"][string]): Tg
   paused: account.paused,
   connectedAt: account.connectedAt,
   botThreadId: account.botThreadId,
+  autopilot:
+    account.role === "desk"
+      ? {
+          until: account.autopilot.until === null ? null : isoOf(account.autopilot.until),
+          paused: account.autopilot.paused,
+          holding: account.autopilot.holding,
+          fallbackMinutes: account.autopilot.fallbackMinutes,
+        }
+      : null,
 });
+
+/** Auto chats answer by the owner's tap again. */
+const draftChats = (chats: TelegramAccount["chats"]): TelegramAccount["chats"] =>
+  Object.fromEntries(
+    Object.entries(chats).map(([id, chat]) => [
+      id,
+      chat.mode === "auto" ? { ...chat, mode: "draft" as const } : chat,
+    ]),
+  );
 
 export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
   readonly store: Store;
@@ -621,6 +643,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
                   sent: {},
                   ownerAt: {},
                   answeredId: {},
+                  autopilot: NO_AUTOPILOT,
                 }
               : { ...known, ...fields },
         },
@@ -693,7 +716,27 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
     yield* Deferred.succeed(pending, value);
   });
 
+  /** An account whose autopilot ended gets its Auto chats back in Draft, once. */
+  const lapse = Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const ended = (account: TelegramAccount) =>
+      account.autopilot.until !== null &&
+      now >= account.autopilot.until &&
+      Object.values(account.chats).some((chat) => chat.mode === "auto");
+    if (!Object.values(store.telegram().accounts).some(ended)) return;
+    yield* edit((file) => ({
+      ...file,
+      accounts: Object.fromEntries(
+        Object.entries(file.accounts).map(([key, account]) => [
+          key,
+          ended(account) ? { ...account, chats: draftChats(account.chats) } : account,
+        ]),
+      ),
+    }));
+  });
+
   const state = Effect.gen(function* () {
+    yield* lapse;
     const api = yield* store.getTelegramApi.pipe(asError);
     const file = store.telegram();
     return {
@@ -871,6 +914,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
       );
       if (dialog === undefined) return yield* fail("That chat is not in this account's list.");
       if (unbindable(dialog)) return yield* fail("That chat cannot be read by a bot.");
+      const now = yield* Clock.currentTimeMillis;
       yield* edit((file) => {
         const account = file.accounts[input.accountKey];
         if (account === undefined) return "That account is gone.";
@@ -883,6 +927,9 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         );
         if (holder !== undefined)
           return `${holder[1].name} already reads this chat. Move it from there.`;
+        const until = account.autopilot.until;
+        if (input.mode === "auto" && (until === null || until <= now))
+          return "Set when autopilot ends first.";
         return {
           ...file,
           accounts: {
@@ -1023,8 +1070,11 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         lock = Semaphore.makeUnsafe(1);
         sendLocks.set(key, lock);
       }
-      const allows = (mode: TgMode | undefined) =>
-        input.actor === "auto" ? mode === "auto" : mode === "draft" || mode === "auto";
+      // Autopilot and its holding reply only in an Auto chat while autopilot runs.
+      const allows = (account: TelegramAccount, mode: TgMode | undefined, now: number) =>
+        input.actor === "user"
+          ? mode === "draft" || mode === "auto"
+          : mode === "auto" && autopilotOn(account.autopilot, now);
       const later = (ms: number): TgSendResult => ({
         messageId: null,
         retryAfter: Math.max(1, Math.ceil(ms / 1000)),
@@ -1055,18 +1105,24 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
               peerFlood: false,
               outcome: null,
             } satisfies TgSendResult;
+          const now = yield* Clock.currentTimeMillis;
           const chat = account.chats[id];
-          if (chat === undefined || !allows(chat.mode))
+          if (chat === undefined || !allows(account, chat.mode, now))
             return yield* fail(
-              input.actor === "auto"
-                ? "This chat is not on autopilot."
-                : "This chat is not in Draft mode on this account.",
+              input.actor === "user"
+                ? "This chat is not in Draft mode on this account."
+                : "This chat is not on autopilot.",
             );
           if (chat.kind === "channel") return yield* fail("Nobody answers in a channel.");
           if (answered(account)) return stopped("answered");
           const refusal = sendTextRefusal(input.text, input.actor);
           if (refusal !== undefined) return yield* fail(refusal);
-          const now = yield* Clock.currentTimeMillis;
+          if (input.actor === "hold") {
+            if (account.autopilot.holding === "" || input.text !== account.autopilot.holding)
+              return yield* fail("That is not the holding reply.");
+            if (now - (account.autopilot.heldAt[id] ?? -HOLD_EVERY_MS) < HOLD_EVERY_MS)
+              return yield* fail("The holding reply already went out in this chat today.");
+          }
           if (account.sendBlockedUntil !== null && account.sendBlockedUntil > now)
             return later(account.sendBlockedUntil - now);
           if (account.floodUntil !== null && account.floodUntil > now)
@@ -1082,7 +1138,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
           });
           if (!taken.ok) return later(taken.retryAfterMs);
           const ownerAt = account.ownerAt[id] ?? null;
-          if (input.actor === "auto" && ownerAt !== null && now - ownerAt < OWNER_QUIET_MS)
+          if (input.actor !== "user" && ownerAt !== null && now - ownerAt < OWNER_QUIET_MS)
             return yield* fail("The owner wrote in this chat less than 2 hours ago.");
           const client = clients.get(key);
           if (client === undefined) return yield* fail("This account is still connecting.");
@@ -1105,7 +1161,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
             after === undefined ||
             after.status !== "connected" ||
             after.paused ||
-            !allows(after.chats[id]?.mode)
+            !allows(after, after.chats[id]?.mode, yield* Clock.currentTimeMillis)
           )
             return yield* fail("This chat moved or changed mode.");
           if (answered(after)) return stopped("answered");
@@ -1114,6 +1170,8 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
             const sentAt = yield* Clock.currentTimeMillis;
             lastSendAt.set(key, sentAt);
             chatSendAt.set(flight, sentAt);
+            // The holding reply answers nothing: her own reply to the parent still goes out.
+            const hold = input.actor === "hold";
             yield* editAccount(key, (current) => ({
               ...current,
               sendDay: taken.state,
@@ -1121,9 +1179,15 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
                 ...current.sent,
                 [id]: [
                   ...(current.sent[id] ?? []),
-                  { id: messageId, key: input.key, to: input.replyTo },
+                  { id: messageId, key: input.key, to: hold ? null : input.replyTo },
                 ].slice(-SENT_IDS_KEPT),
               },
+              autopilot: hold
+                ? {
+                    ...current.autopilot,
+                    heldAt: { ...current.autopilot.heldAt, [id]: sentAt },
+                  }
+                : current.autopilot,
             }));
             return {
               messageId,
@@ -1205,6 +1269,50 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         next: events.at(-1)?.seq ?? seq,
         events,
       } satisfies TgWaitResult;
+    }),
+    /** A changed end must lie within 60 days; ending it gives the Auto chats back to Draft. */
+    setAutopilot: Effect.fn("TelegramAccounts.setAutopilot")(function* (input: {
+      readonly accountKey: string;
+      readonly until: number | null;
+      readonly paused: boolean;
+      readonly holding: string;
+      readonly fallbackMinutes: number;
+    }) {
+      const now = yield* Clock.currentTimeMillis;
+      const holding = input.holding.trim();
+      const refusal = holding === "" ? undefined : sendTextRefusal(holding, "hold");
+      if (refusal !== undefined) return yield* fail(refusal);
+      if (holding.length > 500) return yield* fail("A holding reply is at most 500 characters.");
+      if (input.fallbackMinutes < 30 || input.fallbackMinutes > 1_440)
+        return yield* fail("The holding reply waits between 30 minutes and a day.");
+      yield* edit((file) => {
+        const account = file.accounts[input.accountKey];
+        if (account === undefined) return "That account is gone.";
+        if (account.role !== "desk") return "A read-only account never sends.";
+        if (
+          input.until !== null &&
+          input.until !== account.autopilot.until &&
+          (input.until <= now || input.until > now + AUTOPILOT_MAX_MS)
+        )
+          return "Autopilot ends between now and 60 days from now.";
+        return {
+          ...file,
+          accounts: {
+            ...file.accounts,
+            [input.accountKey]: {
+              ...account,
+              chats: input.until === null ? draftChats(account.chats) : account.chats,
+              autopilot: {
+                ...account.autopilot,
+                until: input.until,
+                paused: input.paused,
+                holding,
+                fallbackMinutes: input.fallbackMinutes,
+              },
+            },
+          },
+        };
+      });
     }),
     pause: Effect.fn("TelegramAccounts.pause")(function* (accountKey: string, paused: boolean) {
       yield* editAccount(accountKey, (account) => ({ ...account, paused }));

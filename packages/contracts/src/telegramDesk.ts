@@ -26,6 +26,20 @@ export const TgCode = Schema.String.check(Schema.isPattern(/^\d{4,8}$/));
 export const TgPassword = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256));
 export const TgApiHash = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/));
 
+/**
+ * Autopilot on a desk account: its Auto chats answer routine messages on their own until `until`,
+ * then go back to Draft. `holding` is the owner's own reply for a parent kept waiting on a card,
+ * sent `fallbackMinutes` after it opened; "" sends nothing.
+ */
+export const TG_HOLDING_MAX_LENGTH = 500;
+export const TgAutopilot = Schema.Struct({
+  until: Schema.NullOr(Schema.String),
+  paused: Schema.Boolean,
+  holding: Schema.String,
+  fallbackMinutes: Schema.Int,
+});
+export type TgAutopilot = typeof TgAutopilot.Type;
+
 export const TgAccount = Schema.Struct({
   key: Schema.String,
   role: TgRole,
@@ -38,6 +52,8 @@ export const TgAccount = Schema.Struct({
   paused: Schema.Boolean,
   connectedAt: Schema.NullOr(Schema.String),
   botThreadId: ThreadId,
+  /** Desk accounts only; absent from a vault older than autopilot. */
+  autopilot: Schema.NullOr(TgAutopilot).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
 });
 export type TgAccount = typeof TgAccount.Type;
 
@@ -271,6 +287,19 @@ export const TELEGRAM_DESK_ENDPOINTS = {
       from: Schema.String,
       to: Schema.String,
       chatIds: Schema.Array(TgChatId).check(Schema.isMinLength(1), Schema.isMaxLength(500)),
+    }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  /** `until` null ends autopilot now; its chats go back to Draft. */
+  autopilot: {
+    path: "/api/connections/tg/autopilot",
+    payload: Schema.Struct({
+      accountKey: Schema.String,
+      until: Schema.NullOr(Schema.String),
+      paused: Schema.Boolean,
+      holding: Schema.String.check(Schema.isMaxLength(TG_HOLDING_MAX_LENGTH)),
+      fallbackMinutes: Schema.Int.check(Schema.isBetween({ minimum: 30, maximum: 1_440 })),
     }),
     success: Ok,
     scope: AuthOrchestrationOperateScope,
