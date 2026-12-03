@@ -63,7 +63,17 @@ const messages = [
   }),
 ];
 /** Sender names in the batch, the owner's among them. */
-const names = ["Олена", "Оксана Петренко", "Ірина", "Марта", "Віталій", "Люда", "Оля", "Ян"];
+const names = [
+  "Олена",
+  "Оксана Петренко",
+  "Ірина",
+  "Марта",
+  "Віталій",
+  "Люда",
+  "Оля",
+  "Ян",
+  "Анна-Марія",
+];
 
 const note = (fields: Partial<LearnNote>): LearnNote => ({
   kind: "sop",
@@ -278,6 +288,16 @@ describe("checkProposal", () => {
         quote: "одужуйте",
       }),
       refused: /names Іру/,
+    },
+    {
+      name: "Марії for a sender named Анна-Марія",
+      note: note({
+        kind: "context",
+        messageId: "-100:11",
+        text: "Марії не дають горіхів",
+        quote: "одужуйте",
+      }),
+      refused: /names Марії/,
     },
     {
       name: "Яну in the question for a sender named Ян",

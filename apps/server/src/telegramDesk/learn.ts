@@ -182,11 +182,14 @@ function senderName(
   messages: ReadonlyArray<LearnMessage>,
   own: string,
 ) {
+  // Each part of Анна-Марія is a name of its own, in the sender list and in the note.
+  const parts = (words: string) =>
+    words.split(/[\s-]+/u).flatMap((part) => [...part.matchAll(NAME)]);
   const stems = [...names, ...messages.flatMap((m) => (m.replyTo ? [m.replyTo.name] : []))]
-    .flatMap((name) => [...name.matchAll(NAME)])
+    .flatMap(parts)
     .map((match) => nameStem(match[0]));
-  const owned = new Set(own.toLowerCase().split(/[^\p{L}\p{N}'’-]+/u));
-  return [...text.matchAll(NAME)]
+  const owned = new Set(own.toLowerCase().split(/[^\p{L}\p{N}'’]+/u));
+  return parts(text)
     .map((match) => match[0])
     .find((word) => {
       const lower = word.toLowerCase();
