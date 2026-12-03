@@ -119,6 +119,10 @@ const TelegramAccount = Schema.Struct({
   ownerAt: Schema.Record(Schema.String, Schema.Number).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Per chat, the newest message id the owner or the desk wrote: everything before is answered. */
+  answeredId: Schema.Record(Schema.String, Schema.Int).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
 });
 export type TelegramAccount = typeof TelegramAccount.Type;
 /** `owners` keeps every user id ever confirmed, so the owner's messages stay theirs after a disconnect. */

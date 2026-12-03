@@ -756,6 +756,7 @@ it.layer(layer)("TelegramAccounts send", (it) => {
         messageId: 9001,
         retryAfter: null,
         peerFlood: false,
+        outcome: null,
       });
       assert.strictEqual((yield* sendThrough(tg, { ...parents, key: "k1" })).messageId, 9001);
       assert.deepStrictEqual(world.sends, [
@@ -769,8 +770,10 @@ it.layer(layer)("TelegramAccounts send", (it) => {
       assert.strictEqual((yield* sendThrough(tg, oksana)).messageId, 9002);
       assert.deepStrictEqual(world.sends[1], { chatId: OKSANA, text: "Добре", replyTo: null });
       yield* TestClock.adjust("5 seconds");
-      // 14 s after the group's last reply: one per chat per 20 s.
-      assert.strictEqual((yield* sendThrough(tg, { ...parents, key: "k3" })).retryAfter, 6);
+      // 14 s after the group's last reply, to a newer question: one per chat per 20 s.
+      world.messages.set(`${PARENTS}:9100`, message(PARENTS, 9100));
+      const later = { ...parents, replyTo: 9100, key: "k3" };
+      assert.strictEqual((yield* sendThrough(tg, later)).retryAfter, 6);
       assert.strictEqual(world.sends.length, 2);
     }),
   );
@@ -784,6 +787,7 @@ it.layer(layer)("TelegramAccounts send", (it) => {
         messageId: null,
         retryAfter: 30,
         peerFlood: false,
+        outcome: null,
       });
       assert.strictEqual(world.sendCalls, 1);
       yield* TestClock.adjust("30 seconds");
@@ -792,6 +796,7 @@ it.layer(layer)("TelegramAccounts send", (it) => {
         messageId: null,
         retryAfter: 86_400,
         peerFlood: true,
+        outcome: null,
       });
       yield* TestClock.adjust("23 hours");
       assert.strictEqual((yield* sendThrough(tg, { ...reply, key: "k2" })).retryAfter, 3_600);
@@ -833,18 +838,62 @@ it.layer(layer)("TelegramAccounts send", (it) => {
       const page = yield* tg.history({ accountKey: desk, chatId: PARENTS, limit: 10 });
       assert.strictEqual(page.messages[0]?.from, "desk");
       yield* TestClock.adjust("25 seconds");
+      // Oksana asks again after her answer: autopilot still waits.
+      world.messages.set(`${OKSANA}:61`, message(OKSANA, 61, { chatId: OKSANA }));
       assert.strictEqual(
         yield* failure(
           sendThrough(tg, {
             accountKey: desk,
             chatId: OKSANA,
-            replyTo: 11,
+            replyTo: 61,
             text: "Добре",
             key: "k2",
             actor: "auto",
           }),
         ),
         "The owner wrote in this chat less than 2 hours ago.",
+      );
+    }),
+  );
+
+  it.effect("an owner or desk message after the parent's stops every later send to it", () =>
+    Effect.gen(function* () {
+      const { tg, world, desk } = yield* deskSetup;
+      const { stream, next } = yield* tg.wait(null, 0, 0);
+      const answered = {
+        messageId: null,
+        retryAfter: null,
+        peerFlood: false,
+        outcome: "answered" as const,
+      };
+      // She answered Oksana from her phone a minute before the card was approved.
+      world.emit(DESK.id, {
+        type: "message",
+        message: message(OKSANA, 60, { outgoing: true, senderId: DESK.id, text: "До 18:00" }),
+      });
+      const stamped = yield* tg.wait(stream, next, 25_000);
+      const oksana = { accountKey: desk, chatId: OKSANA, replyTo: 11, text: "До 18:00" };
+      assert.deepStrictEqual(yield* sendThrough(tg, { ...oksana, key: "k1" }), answered);
+      // A desk reply answers the group's message for any later card or tg_draft.
+      const parents = { accountKey: desk, chatId: PARENTS, replyTo: 10, text: "Так" };
+      assert.strictEqual((yield* sendThrough(tg, { ...parents, key: "k2" })).messageId, 9001);
+      yield* TestClock.adjust("25 seconds");
+      assert.deepStrictEqual(yield* sendThrough(tg, { ...parents, key: "k3" }), answered);
+      // A send Telegram did not confirm may still have landed: its own update closes the card.
+      world.messages.set(`${PARENTS}:9050`, message(PARENTS, 9050));
+      world.sendFaults.push(tgFault("failed", "Connection reset."));
+      const unconfirmed = { ...parents, replyTo: 9050, key: "k4" };
+      assert.strictEqual((yield* sendThrough(tg, unconfirmed)).outcome, "unconfirmed");
+      world.emit(DESK.id, {
+        type: "message",
+        message: message(PARENTS, 9060, { outgoing: true, senderId: DESK.id, text: "Так" }),
+      });
+      yield* tg.wait(stream, stamped.next, 25_000);
+      yield* TestClock.adjust("25 seconds");
+      assert.deepStrictEqual(yield* sendThrough(tg, unconfirmed), answered);
+      assert.deepStrictEqual(
+        world.sends.map((sent) => sent.chatId),
+        [PARENTS],
       );
     }),
   );
@@ -861,7 +910,7 @@ it.layer(layer)("TelegramAccounts send", (it) => {
         delayMs: 5_000,
       };
       const { stream, next } = yield* tg.wait(null, 0, 0);
-      const owner = yield* tg.send({ ...reply, key: "k1" }).pipe(Effect.flip, Effect.forkChild);
+      const owner = yield* tg.send({ ...reply, key: "k1" }).pipe(Effect.forkChild);
       yield* TestClock.adjust("1 second");
       world.emit(DESK.id, {
         type: "message",
@@ -870,12 +919,12 @@ it.layer(layer)("TelegramAccounts send", (it) => {
       // Buffered only after the chat is stamped.
       yield* tg.wait(stream, next, 25_000);
       yield* TestClock.adjust("4 seconds");
-      assert.strictEqual(
-        (yield* Fiber.join(owner)).message,
-        "The owner wrote in this chat meanwhile.",
-      );
+      assert.strictEqual((yield* Fiber.join(owner)).outcome, "answered");
       yield* TestClock.adjust("20 seconds");
-      const moved = yield* tg.send({ ...reply, key: "k2" }).pipe(Effect.flip, Effect.forkChild);
+      world.messages.set(`${PARENTS}:80`, message(PARENTS, 80));
+      const moved = yield* tg
+        .send({ ...reply, replyTo: 80, key: "k2" })
+        .pipe(Effect.flip, Effect.forkChild);
       yield* TestClock.adjust("1 second");
       yield* tg.setChat({ accountKey: desk, chatId: PARENTS, mode: "read", botThreadId: BOT });
       yield* TestClock.adjust("4 seconds");

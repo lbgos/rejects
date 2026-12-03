@@ -32,7 +32,12 @@ import {
   inboundPrompt,
 } from "./extract.ts";
 import { Replies } from "./Replies.ts";
-import { type ChatRow, chatKey, TelegramDeskStore } from "./TelegramDeskStore.ts";
+import {
+  type ChatRow,
+  chatKey,
+  type StoredMessage,
+  TelegramDeskStore,
+} from "./TelegramDeskStore.ts";
 import {
   cardAllowed,
   type WakeAnswers,
@@ -85,6 +90,10 @@ export const localTime = (ms: number, zone: string) => {
   const part = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
   return { day: `${part("year")}-${part("month")}-${part("day")}`, hour: Number(part("hour")) };
 };
+
+/** The owner or the desk wrote after this message; ids only grow within a chat. */
+export const answeredSince = (recent: ReadonlyArray<StoredMessage>, messageId: number) =>
+  recent.some((message) => message.from !== "them" && message.messageId > messageId);
 
 /** The owner's own notes, the only source a draft may take a link, mention or number from. */
 export const ownerNotes = Effect.fn("Inbound.ownerNotes")(function* (
@@ -164,7 +173,13 @@ const make = Effect.gen(function* () {
         refused: checked.refused,
       });
     const answered = burst.messages.findLast((message) => message.from === "them");
-    if (drafting && notes !== undefined && output.needsReply && answered !== undefined) {
+    if (
+      drafting &&
+      notes !== undefined &&
+      output.needsReply &&
+      answered !== undefined &&
+      !answeredSince(recent, answered.messageId)
+    ) {
       const texts = burst.messages.map((message) => message.text);
       const checked = checkDraft({
         reply: output.reply,

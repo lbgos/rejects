@@ -23,6 +23,7 @@ import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { type CardButton, Telegram, type TelegramError } from "../telegram/Telegram.ts";
 import { VaultClient } from "../connections/VaultClient.ts";
 import { TgSendResult } from "../vault/telegram/wire.ts";
+import { plainWhy } from "./extract.ts";
 import { TelegramDeskStore } from "./TelegramDeskStore.ts";
 
 export class RepliesError extends Schema.TaggedError<RepliesError>()("RepliesError", {
@@ -78,6 +79,7 @@ export class Replies extends Context.Service<
       readonly id: string;
       readonly action: "send" | "skip";
       readonly text?: string | undefined;
+      readonly version?: string | undefined;
     }) => Effect.Effect<TgReply, RepliesError>;
     /** Closes pending cards: the owner answered herself, or the chats moved to another account. */
     readonly supersede: (
@@ -128,6 +130,7 @@ const view = (row: ReplyRow): TgReply => ({
   draft: row.draft,
   why: row.why,
   status: row.status,
+  version: row.nonce,
   sentText: row.sentText,
   edited: row.edited === 1 || row.revised === 1,
   error: row.error,
@@ -351,11 +354,24 @@ const make = Effect.gen(function* () {
       );
       return;
     }
-    // A ceiling or Telegram's wait: the card opens again unless a newer one took the chat.
-    const retryAt = iso(Date.parse(at) + (sent.retryAfter ?? 60) * 1000);
-    const error = sent.peerFlood
-      ? "Telegram limited this account's messages for a day."
-      : "Telegram's limits hold this reply for now.";
+    if (sent.outcome === "answered") {
+      yield* sql`
+        UPDATE bot_replies SET status = 'superseded', sent_text = NULL, decided_at = ${at},
+          error = 'You already answered this message in Telegram.'
+        WHERE id = ${row.id} AND status = 'sending'
+      `;
+      return;
+    }
+    // A ceiling, Telegram's wait or an unconfirmed send: the card opens again unless a newer one
+    // took the chat. After an unconfirmed send she looks first; a landed one reads as answered.
+    const retryAt =
+      sent.outcome === "unconfirmed" ? null : iso(Date.parse(at) + (sent.retryAfter ?? 60) * 1000);
+    const error =
+      sent.outcome === "unconfirmed"
+        ? "Telegram did not confirm the send. Look in the chat before you send it again."
+        : sent.peerFlood
+          ? "Telegram limited this account's messages for a day."
+          : "Telegram's limits hold this reply for now.";
     const newer = yield* sql<{ readonly id: string }>`
       SELECT id FROM bot_replies
       WHERE bot_thread_id = ${row.botThreadId} AND chat_id = ${row.chatId} AND status = 'pending'
@@ -390,6 +406,7 @@ const make = Effect.gen(function* () {
     readonly id: string;
     readonly action: "send" | "skip";
     readonly text?: string | undefined;
+    readonly version?: string | undefined;
   }) {
     const row = yield* byId(input.id);
     if (row === undefined) return yield* fail("That reply is gone.");
@@ -399,6 +416,8 @@ const make = Effect.gen(function* () {
         ? "This card is closed: a newer message, your own answer or a move replaced it."
         : "This reply was already decided.";
     if (row.status !== "pending") return yield* fail(closed(row.status));
+    if (input.version !== undefined && input.version !== row.nonce)
+      return yield* fail("This reply changed in Telegram. Check the new text and send again.");
     if (input.action === "skip") {
       const done = yield* sql<{ readonly id: string }>`
         UPDATE bot_replies SET status = 'skipped', decided_at = ${at}
@@ -456,7 +475,7 @@ const make = Effect.gen(function* () {
               VALUES ('r' || lower(hex(randomblob(8))), ${reply.botThreadId}, ${reply.accountKey},
                 ${reply.chatId}, ${reply.chatTitle}, ${reply.chatKind}, ${reply.replyTo},
                 ${clip(reply.excerpt, EXCERPT_CHARS)}, ${clip(reply.draft, TG_REPLY_MAX_LENGTH)},
-                ${reply.topic}, ${clip(reply.why, 200)}, 'pending', lower(hex(randomblob(4))),
+                ${reply.topic}, ${clip(plainWhy(reply.why), 200)}, 'pending', lower(hex(randomblob(4))),
                 ${iso(at)}, ${ends})
               RETURNING id
             `;

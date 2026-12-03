@@ -90,6 +90,7 @@ export function ReplyCards({
     botRequest(environmentId, TG.decideReply, {
       id: reply.id,
       action,
+      version: reply.version,
       ...(text === undefined ? {} : { text }),
     })
       .then(() => setEditing(null), failed)
