@@ -187,6 +187,7 @@ const make = Effect.gen(function* () {
     const ask = {
       state: vetoState({
         kind,
+        staff: burst.callNames,
         notes: input.notes.filter((note) => output.basis.includes(note.id)),
         burst: burst.messages,
         reply: input.draft,

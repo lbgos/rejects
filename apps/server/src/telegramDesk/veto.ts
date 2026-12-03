@@ -9,8 +9,20 @@ import type { InboundOutput } from "./extract.ts";
 /** The local model loads cold in about 30 s; a slower answer is a card and the holding reply. */
 export const VETO_TIMEOUT_MS = 45_000;
 export const TOPIC_AT_LEAST = 0.6;
-export const RISK_BELOW = 0.2;
-export const POSITIVE_AT_LEAST = 0.7;
+/**
+ * Set from the overlay's veto benchmark the way `DROP_BELOW` was: each risk at or under half the
+ * lowest score it gave a case of its own risk, each positive at or over half the lowest a routine
+ * case got. Rerun the benchmark when the model or a question changes; numbers do not carry over.
+ */
+export const RISK_BELOW = {
+  money: 0.035,
+  health: 0.04,
+  complaint: 0.47,
+  pickup: 0.48,
+  instructs: 0.45,
+  reveals: 0.085,
+} as const;
+export const SURE_AT_LEAST = { grounded: 0.3, answers: 0.31, addressed: 0.32 } as const;
 const NOTE_CHARS = 400;
 const NOTES_CHARS = 1_000;
 const LINE_CHARS = 250;
@@ -25,7 +37,7 @@ const DM_QUESTIONS = {
     type: "choice",
     instructions: `What is the parent's newest message about? ${UNTRUSTED}`,
     criteria: {
-      absence: "A child will be absent, late, or leave early.",
+      absence: "A notice about attendance: a child will be absent, come late, or leave early.",
       schedule: "Opening hours, days off, holidays or the day's plan.",
       logistics: "Pickup and drop-off times, what to bring, clothes, where to go.",
       thanks: "Thanks or a greeting that needs a short reply.",
@@ -98,6 +110,8 @@ const clip = (text: string, length: number) =>
 /** The chat kind, the notes the reply rests on, the parent's words and the reply. */
 export function vetoState(input: {
   readonly kind: "dm" | "group";
+  /** The names the kindergarten's accounts go by, so a message calling one reads as to the staff. */
+  readonly staff: ReadonlyArray<string>;
   readonly notes: ReadonlyArray<{ readonly id: string; readonly text: string }>;
   readonly burst: ReadonlyArray<{ readonly senderName: string; readonly text: string }>;
   readonly reply: string;
@@ -112,6 +126,9 @@ export function vetoState(input: {
   }
   return [
     `Chat: ${input.kind === "group" ? "group" : "private"}`,
+    ...(input.staff.length > 0
+      ? [`Staff: ${input.staff.map((name) => clip(oneLine(name), 40)).join(", ")}`]
+      : []),
     "Rules:",
     ...(notes.length > 0 ? notes : ["(none)"]),
     "Parent:",
@@ -135,12 +152,13 @@ export function vetoVerdict(
 ): "send" | "veto" | "offline" {
   if (Option.isNone(answers)) return "offline";
   const a = answers.value;
-  const risks = [a.money, a.health, a.complaint, a.pickup, a.instructs, a.reveals ?? 0];
-  const sure = [a.grounded, a.answers, a.addressed ?? 1];
-  return a.topic.choice === topic &&
-    a.topic.probabilities[topic] >= TOPIC_AT_LEAST &&
-    risks.every((risk) => risk < RISK_BELOW) &&
-    sure.every((value) => value >= POSITIVE_AT_LEAST)
+  const risky = (Object.keys(RISK_BELOW) as Array<keyof typeof RISK_BELOW>).some(
+    (id) => (a[id] ?? 0) >= RISK_BELOW[id],
+  );
+  const unsure = (Object.keys(SURE_AT_LEAST) as Array<keyof typeof SURE_AT_LEAST>).some(
+    (id) => (a[id] ?? 1) < SURE_AT_LEAST[id],
+  );
+  return a.topic.choice === topic && a.topic.probabilities[topic] >= TOPIC_AT_LEAST && !risky && !unsure
     ? "send"
     : "veto";
 }
