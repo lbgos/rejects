@@ -46,6 +46,7 @@ const account = (key: string, name: string): TgAccount => ({
   paused: false,
   connectedAt: iso(NOW),
   botThreadId: BOT,
+  autopilot: null,
 });
 
 const bound = (chatId: number, extra: Partial<TgVaultChat> = {}): TgVaultChat => ({

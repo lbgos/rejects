@@ -13,7 +13,12 @@ import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import Migration095 from "../persistence/Migrations/095_TelegramReplies.ts";
 import Migration096 from "../persistence/Migrations/096_TelegramAutopilot.ts";
 import type { CardButton } from "../telegram/Telegram.ts";
-import { type NewReply, Replies, layer as RepliesLayer } from "./Replies.ts";
+import {
+  autopilotDigest,
+  type NewReply,
+  Replies,
+  layer as RepliesLayer,
+} from "./Replies.ts";
 import * as Store from "./TelegramDeskStore.ts";
 
 const NOW = 1_800_000_000_000;
@@ -367,6 +372,29 @@ describe("Replies", () => {
         heldCards: [{ chatTitle: "Група Сонечко", held: "limit" }],
       });
     }));
+
+  it("the digest says what autopilot sent and left to her, and why, in her language", () => {
+    assert.strictEqual(
+      autopilotDigest(
+        {
+          sent: 4,
+          held: 2,
+          offline: 1,
+          heldCards: [
+            { chatTitle: "Оксана", held: "offline" },
+            { chatTitle: "Група Сонечко", held: "topic" },
+          ],
+        },
+        "uk",
+      ),
+      [
+        "Автопілот за добу: надіслано 4, залишено вам 2.",
+        "Із них через недоступну перевірку безпеки: 1.",
+        "• Оксана: Перевірка безпеки була недоступна.",
+        "• Група Сонечко: Автопілот не відповідає на цю тему.",
+      ].join("\n"),
+    );
+  });
 
   test("a card nobody decided gets her holding reply once, never the draft", () =>
     Effect.gen(function* () {

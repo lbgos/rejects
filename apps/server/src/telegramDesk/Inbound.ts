@@ -35,7 +35,7 @@ import {
   inboundPrompt,
 } from "./extract.ts";
 import { autopilotPolicy } from "./policy.ts";
-import { type NewReply, Replies } from "./Replies.ts";
+import { autopilotButton, autopilotDigest, type NewReply, Replies } from "./Replies.ts";
 import {
   type ChatRow,
   chatKey,
@@ -358,6 +358,33 @@ const make = Effect.gen(function* () {
         .pipe(Effect.ignore({ log: true }));
   });
 
+  /** What autopilot did on each of the bot's accounts in the last day, and a Pause per account. */
+  const autopilotLines = Effect.fn("Inbound.autopilotLines")(function* (
+    botThreadId: string,
+    at: number,
+    language: Parameters<typeof autopilotDigest>[1],
+  ) {
+    const lines: Array<string> = [];
+    const buttons: Array<ReturnType<typeof autopilotButton>> = [];
+    if (Option.isNone(replies)) return { lines, buttons };
+    const accounts = new Set(
+      (yield* store.chats)
+        .filter((row) => row.botThreadId === botThreadId)
+        .map((row) => row.accountKey),
+    );
+    for (const accountKey of accounts) {
+      const pilot = yield* replies.value.autopilot(accountKey);
+      if (Option.isNone(pilot)) continue;
+      const day = yield* replies.value
+        .autopilotDay(accountKey, iso(at - 86_400_000))
+        .pipe(Effect.orElseSucceed(() => ({ sent: 0, held: 0, offline: 0, heldCards: [] })));
+      if (!pilot.value.on && day.sent + day.held === 0) continue;
+      lines.push(autopilotDigest(day, language));
+      if (pilot.value.on) buttons.push(autopilotButton(accountKey, language));
+    }
+    return { lines, buttons };
+  });
+
   const digest = Effect.fn("Inbound.digest")(function* (at: number) {
     const zone = yield* bots.timeZone;
     const { day, hour } = localTime(at, zone);
@@ -377,12 +404,17 @@ const make = Effect.gen(function* () {
         ON CONFLICT (bot_thread_id) DO UPDATE SET digest_day = excluded.digest_day
       `;
       const id = ThreadId.make(botThreadId);
-      const text = Records.digestText(
+      const language = yield* chatLanguageOf(threads, id);
+      const absent = Records.digestText(
         yield* records.list(id, { from: day, to: day }),
         day,
-        yield* chatLanguageOf(threads, id),
+        language,
       );
-      if (text !== undefined) yield* notifications.notify(id, text);
+      const pilot = yield* autopilotLines(botThreadId, at, language);
+      const text = [absent, ...pilot.lines].filter((part) => part !== undefined).join("\n\n");
+      if (text !== "") yield* notifications.notify(id, text);
+      if (pilot.buttons.length > 0 && Option.isSome(replies))
+        yield* replies.value.notice(pilot.lines.join("\n\n"), pilot.buttons);
     }
   });
 
