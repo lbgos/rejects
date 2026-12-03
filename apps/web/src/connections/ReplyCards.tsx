@@ -49,7 +49,7 @@ const outcome = (reply: TgReply): string | null => {
     case "sending":
       return t("Sending…");
     case "sent":
-      return reply.edited ? t("Sent as you wrote it") : t("Sent");
+      return reply.error ?? (reply.edited ? t("Sent as you wrote it") : t("Sent"));
     case "skipped":
       return t("Skipped");
     case "superseded":

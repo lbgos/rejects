@@ -1031,7 +1031,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         peerFlood: false,
         outcome: null,
       });
-      const stopped = (outcome: "answered" | "unconfirmed"): TgSendResult => ({
+      const stopped = (outcome: "answered" | "unconfirmed" | "delivered"): TgSendResult => ({
         messageId: null,
         retryAfter: null,
         peerFlood: false,
@@ -1155,21 +1155,25 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
             }
             // A flood or slow-mode wait: the caller decides, nothing here retries.
             if (fault.kind === "flood") return later(fault.seconds * 1000);
-            // The send's random id comes from its key: an earlier attempt landed. Take its id
-            // from the chat, or close the card if it cannot be found.
+            // The send's random id comes from its key: an earlier attempt landed, maybe with
+            // other words. Take it from the chat; nothing sends a second message.
             if (fault.kind === "duplicate") {
               const recent = yield* call(() => client.history(input.chatId, { limit: 20 })).pipe(
                 Effect.orElseSucceed(() => []),
               );
-              const landed = recent
-                .filter(
-                  (message) =>
-                    message.outgoing &&
-                    message.messageId > input.replyTo &&
-                    message.text.trim() === input.text.trim(),
-                )
-                .map((message) => message.messageId);
-              return landed.length > 0 ? yield* record(Math.max(...landed)) : stopped("answered");
+              const outgoing = recent
+                .filter((message) => message.outgoing && message.messageId > input.replyTo)
+                .toSorted((a, b) => b.messageId - a.messageId);
+              const same = outgoing.find((message) => message.text.trim() === input.text.trim());
+              if (same !== undefined) return yield* record(same.messageId);
+              const landed = outgoing[0];
+              if (landed === undefined)
+                return { ...stopped("delivered"), delivered: null } satisfies TgSendResult;
+              return {
+                ...(yield* record(landed.messageId)),
+                outcome: "delivered",
+                delivered: landed.text,
+              } satisfies TgSendResult;
             }
             if (fault.kind === "failed") {
               // It may have landed: its update still reads as desk, and a retry reuses the id.

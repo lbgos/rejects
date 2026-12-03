@@ -26,7 +26,8 @@ type SendAnswer =
       readonly messageId: number | null;
       readonly retryAfter: number | null;
       readonly peerFlood: boolean;
-      readonly outcome?: "answered" | "unconfirmed" | null;
+      readonly outcome?: "answered" | "unconfirmed" | "delivered" | null;
+      readonly delivered?: string | null;
     }
   | "unavailable";
 
@@ -300,6 +301,27 @@ describe("Replies", () => {
         vault.sends.map((sent) => sent.key),
         [group.id, other.id, other.id],
       );
+    }));
+
+  test("an edit after an unconfirmed send that had landed says which words went out", () =>
+    Effect.gen(function* () {
+      const { sql, vault, replies } = yield* setup;
+      const dm = yield* replies.create(card(OKSANA));
+      vault.answers.push({
+        messageId: 950,
+        retryAfter: null,
+        peerFlood: false,
+        outcome: "delivered",
+        delivered: "Добрий день! До 18:00.",
+      });
+      const sent = yield* replies.decide({ id: dm.id, action: "send", text: "До 17:00." });
+      assert.deepStrictEqual(
+        [sent.status, sent.sentText, sent.edited],
+        ["sent", "Добрий день! До 18:00.", false],
+      );
+      assert.match(sent.error ?? "", /earlier version was already delivered/);
+      const stored = yield* sql<{ readonly text: string }>`SELECT text FROM tg_messages`;
+      assert.deepStrictEqual(stored, [{ text: "Добрий день! До 18:00." }]);
     }));
 
   test("a card's why holds no link, mention or long number, whoever wrote it", () =>
