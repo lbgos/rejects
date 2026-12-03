@@ -161,7 +161,7 @@ export const wakeShadowLine = (input: {
   readonly chatId: number;
   readonly messageId: number;
   readonly answers: Option.Option<WakeAnswers>;
-  readonly model: "card" | "reply" | "records" | "nothing" | "failed";
+  readonly model: "auto" | "card" | "reply" | "records" | "nothing" | "failed";
 }) => {
   const answers = Option.getOrUndefined(input.answers);
   return {
