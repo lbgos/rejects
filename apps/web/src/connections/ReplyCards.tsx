@@ -79,11 +79,7 @@ const outcome = (reply: TgReply): string | null => {
     case "sent":
       return (
         reply.error ??
-        (reply.auto
-          ? t("Sent by autopilot")
-          : reply.edited
-            ? t("Sent as you wrote it")
-            : t("Sent"))
+        (reply.auto ? t("Sent by autopilot") : reply.edited ? t("Sent as you wrote it") : t("Sent"))
       );
     case "skipped":
       return t("Skipped");

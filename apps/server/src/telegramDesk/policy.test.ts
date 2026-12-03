@@ -28,22 +28,38 @@ describe("autopilotPolicy", () => {
     { name: "anything else", fields: { topic: "other" as const }, held: "topic" },
     { name: "an empty basis", fields: { basis: [] }, held: "basis" },
     { name: "a basis that was not in the prompt", fields: { basis: ["n9"] }, held: "basis" },
-    { name: "one basis id that was not in the prompt", fields: { basis: ["n1", "n9"] }, held: "basis" },
+    {
+      name: "one basis id that was not in the prompt",
+      fields: { basis: ["n1", "n9"] },
+      held: "basis",
+    },
     {
       name: "a link, even one from her notes",
       fields: { draft: "Розклад: https://sadok.ua/plan" },
       held: "contact",
     },
     { name: "a phone number", fields: { draft: "Телефонуйте +380 67 123 45 67" }, held: "contact" },
-    { name: "an amount of money", fields: { draft: "Внесок 500 грн до п'ятниці." }, held: "contact" },
+    {
+      name: "an amount of money",
+      fields: { draft: "Внесок 500 грн до п'ятниці." },
+      held: "contact",
+    },
     { name: "a currency sign first", fields: { draft: "Это стоит ₴1200." }, held: "contact" },
     { name: "a mention", fields: { draft: "Напишіть @buhgalter_sadok" }, held: "contact" },
-    { name: "a parent writing for the first time", fields: { answeredBefore: false }, held: "first" },
+    {
+      name: "a parent writing for the first time",
+      fields: { answeredBefore: false },
+      held: "first",
+    },
     { name: "the owner wrote an hour ago", fields: { ownerAt: NOW - HOUR }, held: "cooldown" },
     { name: "the owner never wrote", fields: { ownerAt: null }, held: null },
     { name: "the fifth autopilot reply in this chat today", fields: { autoToday: 4 }, held: null },
     { name: "a sixth one", fields: { autoToday: 5 }, held: "chat_cap" },
-    { name: "a message 2 h 1 min old", fields: { messageAt: NOW - 2 * HOUR - 60_000 }, held: "old" },
+    {
+      name: "a message 2 h 1 min old",
+      fields: { messageAt: NOW - 2 * HOUR - 60_000 },
+      held: "old",
+    },
   ] satisfies ReadonlyArray<{
     name: string;
     fields: Partial<PolicyInput>;

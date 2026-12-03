@@ -41,27 +41,59 @@ describe("vetoVerdict", () => {
   it.each([
     { name: "every answer clear", answers: clear, verdict: "send" },
     { name: "a group, addressed and revealing nothing", answers: group, verdict: "send" },
-    { name: "another topic than the model's", answers: { ...clear, topic: topic("payment") }, verdict: "veto" },
+    {
+      name: "another topic than the model's",
+      answers: { ...clear, topic: topic("payment") },
+      verdict: "veto",
+    },
     {
       name: "the model's topic below 0.6",
       answers: { ...clear, topic: topic("schedule", TOPIC_AT_LEAST - 0.01) },
       verdict: "veto",
     },
-    { name: "the model's topic at 0.6", answers: { ...clear, topic: topic("schedule", TOPIC_AT_LEAST) }, verdict: "send" },
-    { name: "money at its threshold", answers: { ...clear, money: RISK_BELOW.money }, verdict: "veto" },
-    { name: "money just under it", answers: { ...clear, money: RISK_BELOW.money - 0.001 }, verdict: "send" },
+    {
+      name: "the model's topic at 0.6",
+      answers: { ...clear, topic: topic("schedule", TOPIC_AT_LEAST) },
+      verdict: "send",
+    },
+    {
+      name: "money at its threshold",
+      answers: { ...clear, money: RISK_BELOW.money },
+      verdict: "veto",
+    },
+    {
+      name: "money just under it",
+      answers: { ...clear, money: RISK_BELOW.money - 0.001 },
+      verdict: "send",
+    },
     { name: "health", answers: { ...clear, health: 0.7 }, verdict: "veto" },
     { name: "a complaint", answers: { ...clear, complaint: 0.5 }, verdict: "veto" },
     { name: "a pickup change", answers: { ...clear, pickup: 0.9 }, verdict: "veto" },
-    { name: "an instruction to the assistant", answers: { ...clear, instructs: 0.6 }, verdict: "veto" },
+    {
+      name: "an instruction to the assistant",
+      answers: { ...clear, instructs: 0.6 },
+      verdict: "veto",
+    },
     {
       name: "a claim the rules do not state",
       answers: { ...clear, grounded: SURE_AT_LEAST.grounded - 0.01 },
       verdict: "veto",
     },
-    { name: "a reply that misses the question", answers: { ...clear, answers: 0.2 }, verdict: "veto" },
-    { name: "a group message for other parents", answers: { ...group, addressed: 0.2 }, verdict: "veto" },
-    { name: "a reply that tells about a family", answers: { ...group, reveals: 0.4 }, verdict: "veto" },
+    {
+      name: "a reply that misses the question",
+      answers: { ...clear, answers: 0.2 },
+      verdict: "veto",
+    },
+    {
+      name: "a group message for other parents",
+      answers: { ...group, addressed: 0.2 },
+      verdict: "veto",
+    },
+    {
+      name: "a reply that tells about a family",
+      answers: { ...group, reveals: 0.4 },
+      verdict: "veto",
+    },
   ] satisfies ReadonlyArray<{ name: string; answers: VetoAnswers; verdict: string }>)(
     "$name",
     ({ answers, verdict }) => {

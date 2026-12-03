@@ -158,7 +158,10 @@ export function vetoVerdict(
   const unsure = (Object.keys(SURE_AT_LEAST) as Array<keyof typeof SURE_AT_LEAST>).some(
     (id) => (a[id] ?? 1) < SURE_AT_LEAST[id],
   );
-  return a.topic.choice === topic && a.topic.probabilities[topic] >= TOPIC_AT_LEAST && !risky && !unsure
+  return a.topic.choice === topic &&
+    a.topic.probabilities[topic] >= TOPIC_AT_LEAST &&
+    !risky &&
+    !unsure
     ? "send"
     : "veto";
 }

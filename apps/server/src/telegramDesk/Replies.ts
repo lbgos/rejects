@@ -120,7 +120,11 @@ export class Replies extends Context.Service<
       botThreadId: string,
       chatId: number,
     ) => Effect.Effect<
-      { readonly answeredBefore: boolean; readonly ownerAt: number | null; readonly autoToday: number },
+      {
+        readonly answeredBefore: boolean;
+        readonly ownerAt: number | null;
+        readonly autoToday: number;
+      },
       RepliesError
     >;
     readonly autopilotDay: (
@@ -339,9 +343,7 @@ const DIGEST_HELD_LINES = 8;
 export const autopilotDigest = (day: AutopilotDay, language: ChatLanguage): string =>
   [
     DIGEST.head[language].replace("{sent}", String(day.sent)).replace("{held}", String(day.held)),
-    ...(day.offline > 0
-      ? [DIGEST.offline[language].replace("{count}", String(day.offline))]
-      : []),
+    ...(day.offline > 0 ? [DIGEST.offline[language].replace("{count}", String(day.offline))] : []),
     ...day.heldCards
       .slice(-DIGEST_HELD_LINES)
       .map((card) => `• ${clip(card.chatTitle, 60)}: ${HELD[card.held][language]}`),

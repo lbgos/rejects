@@ -690,8 +690,9 @@ export const RU = {
   "Ended {time}": "Закончился {time}",
   "Paused until {time}": "На паузе до {time}",
   "On until {time}": "Включён до {time}",
-  "Autopilot": "Автопилот",
-  "Auto chats answer routine messages from your notes until then; everything else waits for you. A parent kept waiting gets your holding reply once a day. Leave it empty to send nothing.": "До этого времени чаты в режиме «Авто» отвечают на обычные сообщения по вашим заметкам; остальное ждёт вас. Родители, которые ждут, раз в день получают ваш ответ на время ожидания. Оставьте его пустым, чтобы ничего не отправлять.",
+  Autopilot: "Автопилот",
+  "Auto chats answer routine messages from your notes until then; everything else waits for you. A parent kept waiting gets your holding reply once a day. Leave it empty to send nothing.":
+    "До этого времени чаты в режиме «Авто» отвечают на обычные сообщения по вашим заметкам; остальное ждёт вас. Родители, которые ждут, раз в день получают ваш ответ на время ожидания. Оставьте его пустым, чтобы ничего не отправлять.",
   "Holding reply": "Ответ на время ожидания",
   "Thank you! We will answer a little later.": "Спасибо! Ответим чуть позже.",
   "Send it after": "Отправить через",
@@ -700,5 +701,6 @@ export const RU = {
   "Autopilot: {name}": "Автопилот: {name}",
   "{sent} sent · {held} left to you": "отправлено {sent} · оставлено вам {held}",
   "Answers parents in Auto chats": "Отвечает родителям в чатах «Авто»",
-  "Answers routine parent messages from your notes. Everything else waits for you.": "Отвечает на обычные сообщения родителей по вашим заметкам. Остальное ждёт вас.",
+  "Answers routine parent messages from your notes. Everything else waits for you.":
+    "Отвечает на обычные сообщения родителей по вашим заметкам. Остальное ждёт вас.",
 } as const satisfies Record<UiText, string>;
