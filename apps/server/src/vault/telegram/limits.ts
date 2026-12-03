@@ -86,8 +86,86 @@ export const takeSendCode = (
 export const phoneTail = (phone: string | null) =>
   phone === null || phone.length < 2 ? null : phone.slice(-2);
 
+/** Who asks for a send: the owner's tap on a card, or autopilot (PR 5). */
+export type TgActor = "user" | "auto";
+
+const SEND_GAP_MS = 5_000;
+const CHAT_SEND_GAP_MS = 20_000;
+const SENDS_PER_DAY = { dm: 20, group: 10 } as const;
+const ACCOUNT_SENDS_PER_DAY = 150;
+const AUTO_SENDS_PER_DAY = 100;
+const SEND_CHARS = 4_096;
+export const SENT_IDS_KEPT = 50;
+const HOUR_MS = 3_600_000;
+/** How old the message a send answers may be. */
+export const REPLY_AGE_MS: Record<TgActor, number> = { user: 48 * HOUR_MS, auto: 2 * HOUR_MS };
+/** Autopilot stays quiet in a chat this long after the owner wrote there. */
+export const OWNER_QUIET_MS = 2 * HOUR_MS;
+/** `PEER_FLOOD`: Telegram thinks the account spams, so it sends nothing for a day. */
+export const PEER_FLOOD_MS = 24 * HOUR_MS;
+export const sendDelay = (ms: number) => Math.min(Math.max(ms, 1_500), 15_000);
+
+export interface SendDay {
+  readonly date: string;
+  readonly total: number;
+  readonly auto: number;
+  readonly chats: Readonly<Record<string, number>>;
+}
+export const NO_SENDS: SendDay = { date: "", total: 0, auto: 0, chats: {} };
+
+/**
+ * The send ceilings for one account: 5 s between sends, one per chat per 20 s, 20 a day in a
+ * private chat and 10 in a group, 150 a day on the account with 100 of them autopilot.
+ */
+export const takeSend = (input: {
+  readonly day: SendDay;
+  readonly lastAt: number | null;
+  readonly chatLastAt: number | null;
+  readonly chatId: number;
+  readonly kind: "dm" | "group";
+  readonly actor: TgActor;
+  readonly now: number;
+}): Taken<SendDay> => {
+  const { now } = input;
+  if (input.lastAt !== null && now - input.lastAt < SEND_GAP_MS)
+    return { ok: false, retryAfterMs: SEND_GAP_MS - (now - input.lastAt) };
+  if (input.chatLastAt !== null && now - input.chatLastAt < CHAT_SEND_GAP_MS)
+    return { ok: false, retryAfterMs: CHAT_SEND_GAP_MS - (now - input.chatLastAt) };
+  const date = dayOf(now);
+  const day = input.day.date === date ? input.day : { ...NO_SENDS, date };
+  const chat = day.chats[String(input.chatId)] ?? 0;
+  if (
+    chat >= SENDS_PER_DAY[input.kind] ||
+    day.total >= ACCOUNT_SENDS_PER_DAY ||
+    (input.actor === "auto" && day.auto >= AUTO_SENDS_PER_DAY)
+  )
+    return { ok: false, retryAfterMs: nextMidnight(now) - now };
+  return {
+    ok: true,
+    state: {
+      date,
+      total: day.total + 1,
+      auto: day.auto + (input.actor === "auto" ? 1 : 0),
+      chats: { ...day.chats, [String(input.chatId)]: chat + 1 },
+    },
+  };
+};
+
+const LINK = /https?:\/\/|www\.|t\.me\/|\b[\w-]+\.(?:com|net|org|ua|ru|me|io|info)\b/iu;
+const MENTION = /(?<![\w@])@\w{3,}/u;
+
+/** Why a send's text is refused: empty, too long, or a link or mention from autopilot. */
+export const sendTextRefusal = (text: string, actor: TgActor): string | undefined => {
+  if (text.trim() === "") return "The reply is empty.";
+  if (text.length > SEND_CHARS) return `A reply is at most ${SEND_CHARS} characters.`;
+  if (actor === "auto" && (LINK.test(text) || MENTION.test(text)))
+    return "Autopilot never sends a link or a mention.";
+  return undefined;
+};
+
 const TgFaultKind = Schema.Literals([
   "flood",
+  "peer_flood",
   "revoked",
   "password_needed",
   "code_invalid",
@@ -132,6 +210,8 @@ export const faultOf = (text: string, seconds: number | undefined): TgFault => {
   if (CODE_INVALID.has(text)) return tgFault("code_invalid", "That code did not work.");
   if (text === "PASSWORD_HASH_INVALID")
     return tgFault("password_invalid", "That password did not work.");
+  if (text === "PEER_FLOOD")
+    return tgFault("peer_flood", "Telegram limited this account's messages for a day.");
   if (text === "PHONE_NUMBER_INVALID")
     return tgFault("failed", "Telegram does not know that phone number.");
   if (text === "PHONE_NUMBER_BANNED") return tgFault("failed", "Telegram banned that number.");

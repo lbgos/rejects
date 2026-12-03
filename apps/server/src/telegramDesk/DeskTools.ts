@@ -1,6 +1,7 @@
 /**
  * What a bot bound to Telegram chats reaches through MCP: its chats, their recent messages and its
- * records. Messages and records come back marked untrusted; nothing here writes to Telegram.
+ * records, and the reply cards it drafts. Messages and records come back marked untrusted; nothing
+ * here writes to Telegram: a card sends only when the owner approves it.
  */
 import { OrchestratorMcpFailure, RecordKind, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -8,11 +9,14 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Memory from "../bots/BotMemoryStore.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import * as Records from "../bots/Records.ts";
 import { ConnectionStore } from "../connections/ConnectionStore.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
-import { localTime } from "./Inbound.ts";
+import { checkDraft } from "./extract.ts";
+import { localTime, ownerNotes } from "./Inbound.ts";
+import { Replies } from "./Replies.ts";
 import { chatKey, TelegramDeskStore } from "./TelegramDeskStore.ts";
 
 export const TG_READ_MAX = 30;
@@ -37,6 +41,10 @@ export class DeskTools extends Context.Service<
         readonly note?: string | undefined;
       },
     ) => Effect.Effect<string, OrchestratorMcpFailure>;
+    readonly draft: (
+      scope: McpInvocationScope,
+      input: { readonly chatId: number; readonly text: string; readonly why?: string | undefined },
+    ) => Effect.Effect<string, OrchestratorMcpFailure>;
     readonly listRecords: (
       scope: McpInvocationScope,
       input: { readonly from?: string | undefined; readonly to?: string | undefined },
@@ -57,6 +65,8 @@ const make = Effect.gen(function* () {
   const connections = yield* ConnectionStore;
   const store = yield* TelegramDeskStore;
   const records = yield* Records.Records;
+  const replies = yield* Replies;
+  const memory = yield* Effect.serviceOption(Memory.BotMemoryStore);
   const unavailable = Effect.mapError(
     () =>
       new OrchestratorMcpFailure({
@@ -153,6 +163,56 @@ const make = Effect.gen(function* () {
       // @effect-diagnostics-next-line globalJsonInEffect:off - tool text for the model; nothing decodes it.
       return JSON.stringify({
         saved: { day: saved.day, subject: saved.subject, kind: saved.kind },
+      });
+    }),
+    draft: Effect.fn("DeskTools.draft")(function* (scope, input) {
+      const bot = yield* callingBot(scope);
+      const chat = (yield* boundChats(bot.threadId)).find((row) => row.chatId === input.chatId);
+      if (chat === undefined)
+        return yield* refuse("That chat is not bound to you. tg_chats lists yours.");
+      if (chat.mode !== "draft" && chat.mode !== "auto")
+        return yield* refuse(
+          "That chat is not in Draft mode. The user sets it on the account page.",
+        );
+      const recent = yield* store.recent(chat, TG_READ_MAX).pipe(unavailable);
+      const answered = recent.findLast((message) => message.from === "them");
+      if (answered === undefined)
+        return yield* refuse("Nobody in that chat is waiting for a reply.");
+      const notes = yield* ownerNotes(memory, ThreadId.make(bot.threadId));
+      const checked = checkDraft({
+        reply: input.text,
+        notes: [notes.style ?? "", ...notes.notes.map((note) => note.text)],
+        burst: recent.flatMap((message) => [message.text, message.senderName]),
+      });
+      if (checked.dropped !== undefined || checked.draft === "")
+        return yield* refuse(
+          `Not drafted: ${checked.dropped ?? "the draft is empty"}. Links, @mentions and long numbers come only from the user's own notes; the user can add them when editing the card.`,
+        );
+      const card = yield* replies
+        .create({
+          botThreadId: ThreadId.make(bot.threadId),
+          accountKey: chat.accountKey,
+          chatId: chat.chatId,
+          chatTitle: chat.title,
+          chatKind: chat.kind,
+          replyTo: answered.messageId,
+          excerpt: answered.text,
+          draft: checked.draft,
+          topic: "",
+          why: input.why ?? "",
+          at: answered.at,
+        })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
+          ),
+        );
+      // @effect-diagnostics-next-line globalJsonInEffect:off - tool text for the model; nothing decodes it.
+      return JSON.stringify({
+        card: card.id,
+        chat: chat.title,
+        status: "waiting for the user to send, edit or skip it",
       });
     }),
     listRecords: Effect.fn("DeskTools.listRecords")(function* (scope, input) {

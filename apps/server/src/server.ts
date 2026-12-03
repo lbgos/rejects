@@ -267,6 +267,7 @@ import * as Records from "./bots/Records.ts";
 import * as DeskTools from "./telegramDesk/DeskTools.ts";
 import * as Inbound from "./telegramDesk/Inbound.ts";
 import * as NoteProposals from "./telegramDesk/NoteProposals.ts";
+import * as Replies from "./telegramDesk/Replies.ts";
 import * as TelegramDesk from "./telegramDesk/TelegramDesk.ts";
 import * as TelegramDeskHttp from "./telegramDesk/http.ts";
 import * as TelegramDeskStore from "./telegramDesk/TelegramDeskStore.ts";
@@ -933,6 +934,7 @@ const layerMakeRoutesBase = Layer.mergeAll(
   Layer.effectDiscard(BotSetup.BotSetup.pipe(Effect.flatMap((setup) => setup.start()))),
   layerExtensionRoutes,
   Layer.effectDiscard(Telegram.Telegram.pipe(Effect.flatMap((telegram) => telegram.start()))),
+  Replies.telegramCards,
 ).pipe(
   Layer.provide(Layer.merge(BotSetup.layer, BotAdmin.layer)),
   Layer.provideMerge(BotFiles.layer),
@@ -944,6 +946,10 @@ const layerMakeRoutesBase = Layer.mergeAll(
       Layer.provide(FetchHttpClient.layer),
     ),
   ),
+);
+
+const RepliesLive = Replies.layer.pipe(
+  Layer.provide(Layer.merge(VaultClient.layer, TelegramDeskStore.layer)),
 );
 
 const layerMakeRoutesWithBots = layerMakeRoutesBase.pipe(
@@ -958,13 +964,18 @@ const layerMakeRoutesWithBots = layerMakeRoutesBase.pipe(
           ),
         ),
       ),
-      Layer.provide(Layer.mergeAll(VaultClient.layer, TelegramDeskStore.layer, Records.layer)),
+      Layer.provide(
+        Layer.mergeAll(VaultClient.layer, TelegramDeskStore.layer, Records.layer, RepliesLive),
+      ),
     ),
   ),
   Layer.provide(
-    Layer.merge(
-      DeskTools.layer.pipe(Layer.provide(Layer.merge(TelegramDeskStore.layer, Records.layer))),
+    Layer.mergeAll(
+      DeskTools.layer.pipe(
+        Layer.provide(Layer.mergeAll(TelegramDeskStore.layer, Records.layer, RepliesLive)),
+      ),
       NoteProposals.layer,
+      RepliesLive,
     ),
   ),
   Layer.provide(

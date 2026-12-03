@@ -665,4 +665,14 @@ export const UK = {
   "Reading history": "Читає історію",
   "Telegram may still list this login": "Telegram може й далі показувати цей вхід",
   "Remove it in Telegram: Settings, Devices.": "Видаліть його в Telegram: Налаштування, Пристрої.",
+  Sent: "Надіслано",
+  "Sent as you wrote it": "Надіслано у вашій редакції",
+  Skip: "Пропустити",
+  Skipped: "Пропущено",
+  "Held by Telegram’s limits until {time}": "Telegram притримує відповідь до {time}",
+  "Closed: a newer message, your own answer or a move replaced it":
+    "Закрито: її замінило новіше повідомлення, ваша відповідь або перенесення чату",
+  "Closed: the parent’s message is too old to answer":
+    "Закрито: повідомлення батьків надто давнє для відповіді",
+  "Not sent: {error}": "Не надіслано: {error}",
 } as const satisfies Record<string, string>;

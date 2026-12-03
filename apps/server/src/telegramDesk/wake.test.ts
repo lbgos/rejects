@@ -2,6 +2,7 @@ import * as Option from "effect/Option";
 import { describe, expect, it } from "@effect/vitest";
 import {
   ADDRESSED_BELOW,
+  cardAllowed,
   type BurstMessage,
   FACT_BELOW,
   type WakeAnswers,
@@ -102,6 +103,55 @@ describe("wakeVerdict", () => {
     { name: "no answer", given: Option.none(), verdict: "wake" },
   ] as const)("$name", ({ given, verdict }) => {
     expect(wakeVerdict(given)).toBe(verdict);
+  });
+});
+
+describe("cardAllowed", () => {
+  it.each([
+    {
+      name: "a private chat",
+      kind: "dm" as const,
+      rule: "wake" as const,
+      given: Option.none(),
+      card: true,
+    },
+    {
+      name: "a mention in a group",
+      kind: "group" as const,
+      rule: "wake" as const,
+      given: Option.none(),
+      card: true,
+    },
+    {
+      name: "a gated group burst addressed to the staff",
+      kind: "group" as const,
+      rule: "gate" as const,
+      given: answers(0.5, 0, "staff_question", 0.1),
+      card: true,
+    },
+    {
+      name: "a gated group burst the gate doubts",
+      kind: "group" as const,
+      rule: "gate" as const,
+      given: answers(0.49, 0.9, "notice", 0.1),
+      card: false,
+    },
+    {
+      name: "a gate that did not answer",
+      kind: "group" as const,
+      rule: "gate" as const,
+      given: Option.none(),
+      card: false,
+    },
+    {
+      name: "a channel post",
+      kind: "channel" as const,
+      rule: "store" as const,
+      given: Option.none(),
+      card: false,
+    },
+  ])("$name", ({ kind, rule, given, card }) => {
+    expect(cardAllowed(kind, rule, given)).toBe(card);
   });
 });
 

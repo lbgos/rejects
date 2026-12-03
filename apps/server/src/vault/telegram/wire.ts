@@ -89,5 +89,15 @@ export const TgVaultDialog = Schema.Struct({
   lastAt: Schema.NullOr(Schema.String),
   mode: TgMode,
   botThreadId: Schema.NullOr(ThreadId),
+  /** Absent from a vault older than reply drafts. */
+  drafts: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
 export type TgVaultDialog = typeof TgVaultDialog.Type;
+
+/** A send went out (`messageId`), or must wait `retryAfter` seconds; `peerFlood` started a day's block. */
+export const TgSendResult = Schema.Struct({
+  messageId: Schema.NullOr(Schema.Int),
+  retryAfter: Schema.NullOr(Schema.Int),
+  peerFlood: Schema.Boolean,
+});
+export type TgSendResult = typeof TgSendResult.Type;

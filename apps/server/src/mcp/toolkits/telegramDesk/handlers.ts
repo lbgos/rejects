@@ -24,6 +24,7 @@ export const layer = Access.toLayer(TelegramDeskToolkit, {
   tg_read: Access.readsAsCaller((input) =>
     withDesk((desk, scope) => desk.read(scope, input), true),
   ),
+  tg_draft: Access.actsAsCaller((input) => withDesk((desk, scope) => desk.draft(scope, input))),
   record_add: Access.actsAsCaller((input) =>
     withDesk((desk, scope) => desk.addRecord(scope, input)),
   ),

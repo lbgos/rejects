@@ -3,13 +3,18 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { route } from "../bots/http.ts";
 import { NoteProposals } from "./NoteProposals.ts";
+import { Replies } from "./Replies.ts";
 import { TelegramDesk } from "./TelegramDesk.ts";
 
-/** Owner routes only. No MCP tool reaches a login, a binding, a move or a proposal decision. */
+/**
+ * Owner routes only. No MCP tool reaches a login, a binding, a move, a proposal decision or a
+ * reply's send.
+ */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const desk = yield* TelegramDesk;
     const proposals = yield* NoteProposals;
+    const replies = yield* Replies;
     const ok = Effect.map(() => ({}));
     return Layer.mergeAll(
       route(ENDPOINTS.state, () => desk.state),
@@ -28,6 +33,8 @@ export const layer = Layer.unwrap(
       route(ENDPOINTS.proposals, ({ threadId }) => proposals.list(threadId)),
       route(ENDPOINTS.acceptProposal, ({ id, text }) => proposals.accept(id, text).pipe(ok)),
       route(ENDPOINTS.rejectProposal, ({ id }) => proposals.reject(id).pipe(ok)),
+      route(ENDPOINTS.replies, ({ threadId }) => replies.list(threadId)),
+      route(ENDPOINTS.decideReply, (input) => replies.decide(input)),
     );
   }),
 );

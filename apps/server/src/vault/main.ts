@@ -176,6 +176,15 @@ const VaultRequests = {
     after: Schema.Int,
     waitMs: Schema.Int,
   }),
+  "/tg/send": Schema.Struct({
+    accountKey: Schema.String,
+    chatId: Schema.Int,
+    replyTo: Schema.Int,
+    text: Schema.String,
+    actor: Schema.Literals(["user", "auto"]),
+    delayMs: Schema.Int,
+    key: Schema.String,
+  }),
   "/tg/pause": Schema.Struct({ accountKey: Schema.String, paused: Schema.Boolean }),
   "/tg/disconnect": Schema.Struct({ accountKey: Schema.String }),
 } as const;
@@ -226,6 +235,7 @@ const handlers = (
   "/tg/move": ({ from, to, chatIds }) => telegram.move(from, to, chatIds),
   "/tg/history": (input) => telegram.history(input),
   "/tg/wait": ({ stream, after, waitMs }) => telegram.wait(stream, after, waitMs),
+  "/tg/send": (input) => telegram.send(input),
   "/tg/pause": ({ accountKey, paused }) => telegram.pause(accountKey, paused),
   "/tg/disconnect": ({ accountKey }) => telegram.disconnect(accountKey),
 });

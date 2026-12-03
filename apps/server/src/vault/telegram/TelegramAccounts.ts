@@ -1,6 +1,7 @@
 /**
- * Telegram accounts in the vault: logins, the chat allowlist, read limits and the event buffer.
- * Nothing leaves here for a chat that is not bound, and no code here can send.
+ * Telegram accounts in the vault: logins, the chat allowlist, read limits, the event buffer and
+ * replies. Nothing leaves here for a chat that is not bound, and only a `desk` account sends, in a
+ * chat whose mode allows the actor, within the ceilings in `limits.ts`.
  */
 import type {
   TgAccount,
@@ -44,11 +45,20 @@ import {
   HISTORY_PER_MINUTE,
   isoOf,
   LOGIN_LIMIT_MS,
+  NO_SENDS,
+  OWNER_QUIET_MS,
   PASSWORD_TRIES,
+  PEER_FLOOD_MS,
   phoneTail,
+  REPLY_AGE_MS,
+  SENT_IDS_KEPT,
+  sendDelay,
+  sendTextRefusal,
   TEXT_CHARS,
+  type TgActor,
   takeDay,
   takeMinute,
+  takeSend,
   takeSendCode,
   isTgFault,
   type TgFault,
@@ -59,6 +69,7 @@ import type {
   TgEvent,
   TgHistoryPage,
   TgMessageRow,
+  TgSendResult,
   TgVaultDialog,
   TgVaultState,
   TgWaitResult,
@@ -100,11 +111,20 @@ interface Login {
   fiber: Fiber.Fiber<void> | undefined;
 }
 
-const messageRow = (message: TgMessage, owners: ReadonlyArray<number>): TgMessageRow => ({
+/** `desk` is a message the vault sent; `owner` one the owner wrote, here or from another device. */
+const messageRow = (
+  message: TgMessage,
+  owners: ReadonlyArray<number>,
+  sent: (message: TgMessage) => boolean,
+): TgMessageRow => ({
   chatId: message.chatId,
   messageId: message.messageId,
   at: isoOf(message.at),
-  from: message.outgoing || owners.includes(message.senderId) ? "owner" : "them",
+  from: sent(message)
+    ? "desk"
+    : message.outgoing || owners.includes(message.senderId)
+      ? "owner"
+      : "them",
   senderId: message.senderId,
   senderName: message.senderName,
   text: message.text.slice(0, TEXT_CHARS),
@@ -156,6 +176,20 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
   >();
   const dialogFetchedAt = new Map<string, number>();
   let sentCodes: ReadonlyArray<{ readonly phone: string; readonly at: number }> = [];
+  const sendLocks = new Map<string, Semaphore.Semaphore>();
+  const lastSendAt = new Map<string, number>();
+  const chatSendAt = new Map<string, number>();
+  /** The text a send is putting out, so its own update arriving first reads as `desk`. */
+  const inFlight = new Map<string, string>();
+  const sentBy = (key: string) => (message: TgMessage) => {
+    const account = store.telegram().accounts[key];
+    return (
+      (account?.sent[String(message.chatId)] ?? []).some(
+        (entry) => entry.id === message.messageId,
+      ) ||
+      (message.outgoing && inFlight.get(`${key}:${message.chatId}`) === message.text)
+    );
+  };
   let login: Login | undefined;
   let factory: Promise<TgClientFactory> | undefined;
 
@@ -283,7 +317,13 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
     if (update.type === "message") {
       const chat = account.chats[String(update.message.chatId)];
       if (chat === undefined || chat.mode === "off") return;
-      const row = messageRow(update.message, file.owners);
+      const row = messageRow(update.message, file.owners, sentBy(key));
+      // A new owner message keeps autopilot quiet in that chat for a while.
+      if (row.from === "owner" && !row.edited)
+        yield* editAccount(key, (current) => ({
+          ...current,
+          ownerAt: { ...current.ownerAt, [String(row.chatId)]: update.message.at },
+        })).pipe(Effect.ignore({ log: true }));
       yield* push((seq) => ({ type: "message", seq, accountKey: key, ...row }));
       return;
     }
@@ -570,6 +610,10 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
                   chats: {},
                   day: { date: dayOf(now), historyPages: 0 },
                   floodUntil: null,
+                  sendDay: NO_SENDS,
+                  sendBlockedUntil: null,
+                  sent: {},
+                  ownerAt: {},
                 }
               : { ...known, ...fields },
         },
@@ -796,6 +840,8 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
             lastAt: dialog.lastAt === null ? null : isoOf(dialog.lastAt),
             mode: chat?.mode ?? "off",
             botThreadId: chat?.botThreadId ?? null,
+            drafts:
+              account !== undefined && allowedModes(account.role, dialog.capped).includes("draft"),
           };
         });
     }),
@@ -939,7 +985,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
       if (result._tag === "Success") {
         const owners = store.telegram().owners;
         return {
-          messages: result.success.map((message) => messageRow(message, owners)),
+          messages: result.success.map((message) => messageRow(message, owners, sentBy(key))),
           retryAfter: null,
         } satisfies TgHistoryPage;
       }
@@ -948,6 +994,146 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         return { messages: [], retryAfter: seconds } satisfies TgHistoryPage;
       }
       return yield* faultError(key, result.failure);
+    }),
+    /**
+     * A reply from a `desk` account to the message `replyTo`, which must be someone else's and
+     * recent. It marks the chat read, shows typing, waits `delayMs` (1.5 to 15 s), checks again and
+     * sends; a group reply quotes the message. A `key` that already went out returns its message.
+     */
+    send: Effect.fn("TelegramAccounts.send")(function* (input: {
+      readonly accountKey: string;
+      readonly chatId: number;
+      readonly replyTo: number;
+      readonly text: string;
+      readonly actor: TgActor;
+      readonly delayMs: number;
+      readonly key: string;
+    }) {
+      const key = input.accountKey;
+      const id = String(input.chatId);
+      let lock = sendLocks.get(key);
+      if (lock === undefined) {
+        lock = Semaphore.makeUnsafe(1);
+        sendLocks.set(key, lock);
+      }
+      const allows = (mode: TgMode | undefined) =>
+        input.actor === "auto" ? mode === "auto" : mode === "draft" || mode === "auto";
+      const later = (ms: number): TgSendResult => ({
+        messageId: null,
+        retryAfter: Math.max(1, Math.ceil(ms / 1000)),
+        peerFlood: false,
+      });
+      return yield* lock.withPermit(
+        Effect.gen(function* () {
+          const account = yield* readable(key);
+          if (account.role !== "desk") return yield* fail("A read-only account never sends.");
+          // A retried key answers with the send it made, even if the chat moved since.
+          const done = account.sent[id]?.find((entry) => entry.key === input.key);
+          if (done !== undefined)
+            return {
+              messageId: done.id,
+              retryAfter: null,
+              peerFlood: false,
+            } satisfies TgSendResult;
+          const chat = account.chats[id];
+          if (chat === undefined || !allows(chat.mode))
+            return yield* fail(
+              input.actor === "auto"
+                ? "This chat is not on autopilot."
+                : "This chat is not in Draft mode on this account.",
+            );
+          if (chat.kind === "channel") return yield* fail("Nobody answers in a channel.");
+          const refusal = sendTextRefusal(input.text, input.actor);
+          if (refusal !== undefined) return yield* fail(refusal);
+          const now = yield* Clock.currentTimeMillis;
+          if (account.sendBlockedUntil !== null && account.sendBlockedUntil > now)
+            return later(account.sendBlockedUntil - now);
+          if (account.floodUntil !== null && account.floodUntil > now)
+            return later(account.floodUntil - now);
+          const taken = takeSend({
+            day: account.sendDay,
+            lastAt: lastSendAt.get(key) ?? null,
+            chatLastAt: chatSendAt.get(`${key}:${id}`) ?? null,
+            chatId: input.chatId,
+            kind: chat.kind,
+            actor: input.actor,
+            now,
+          });
+          if (!taken.ok) return later(taken.retryAfterMs);
+          const ownerAt = account.ownerAt[id] ?? null;
+          if (input.actor === "auto" && ownerAt !== null && now - ownerAt < OWNER_QUIET_MS)
+            return yield* fail("The owner wrote in this chat less than 2 hours ago.");
+          const client = clients.get(key);
+          if (client === undefined) return yield* fail("This account is still connecting.");
+          const target = yield* call(() => client.message(input.chatId, input.replyTo)).pipe(
+            Effect.catch((fault) => faultError(key, fault)),
+          );
+          if (target === null) return yield* fail("That message is gone.");
+          if (target.outgoing || store.telegram().owners.includes(target.senderId))
+            return yield* fail("That message is not from someone else.");
+          if (now - target.at > REPLY_AGE_MS[input.actor])
+            return yield* fail("That message is too old to answer.");
+          yield* call(() => client.markRead(input.chatId, input.replyTo)).pipe(
+            Effect.ignore({ log: true }),
+          );
+          yield* call(() => client.typing(input.chatId)).pipe(Effect.ignore({ log: true }));
+          yield* Effect.sleep(Duration.millis(sendDelay(input.delayMs)));
+          // The chat may have moved, changed mode or heard from the owner during the delay.
+          const after = store.telegram().accounts[key];
+          if (
+            after === undefined ||
+            after.status !== "connected" ||
+            after.paused ||
+            !allows(after.chats[id]?.mode)
+          )
+            return yield* fail("This chat moved or changed mode.");
+          if ((after.ownerAt[id] ?? null) !== ownerAt)
+            return yield* fail("The owner wrote in this chat meanwhile.");
+          const flight = `${key}:${id}`;
+          inFlight.set(flight, input.text);
+          return yield* Effect.gen(function* () {
+            const sent = yield* call(() =>
+              client.sendText(
+                input.chatId,
+                input.text,
+                chat.kind === "group" ? input.replyTo : null,
+              ),
+            ).pipe(Effect.result);
+            const sentAt = yield* Clock.currentTimeMillis;
+            if (sent._tag === "Failure") {
+              const fault = sent.failure;
+              if (fault.kind === "peer_flood") {
+                yield* editAccount(key, (current) => ({
+                  ...current,
+                  sendBlockedUntil: sentAt + PEER_FLOOD_MS,
+                }));
+                return { ...later(PEER_FLOOD_MS), peerFlood: true } satisfies TgSendResult;
+              }
+              // A flood or slow-mode wait: the caller decides, nothing here retries.
+              if (fault.kind === "flood") return later(fault.seconds * 1000);
+              return yield* faultError(key, fault);
+            }
+            lastSendAt.set(key, sentAt);
+            chatSendAt.set(flight, sentAt);
+            yield* editAccount(key, (current) => ({
+              ...current,
+              sendDay: taken.state,
+              sent: {
+                ...current.sent,
+                [id]: [...(current.sent[id] ?? []), { id: sent.success, key: input.key }].slice(
+                  -SENT_IDS_KEPT,
+                ),
+              },
+            }));
+            return {
+              messageId: sent.success,
+              retryAfter: null,
+              peerFlood: false,
+            } satisfies TgSendResult;
+            // Until its id is saved, the message's own update is known by its text.
+          }).pipe(Effect.ensuring(Effect.sync(() => inFlight.delete(flight))));
+        }),
+      );
     }),
     /** Events after `after`, held until a later call passes their seq; a new `stream` means a lost buffer. */
     wait: Effect.fn("TelegramAccounts.wait")(function* (

@@ -135,13 +135,33 @@ export const wakeOutcome = (
   return { act: mode === "on" && verdict === "drop" ? "drop" : "wake", verdict };
 };
 
+/** A group burst the gate wakes gets a card only when the gate is this sure it asks the staff. */
+const CARD_ADDRESSED_AT_LEAST = 0.5;
+
+/**
+ * Whether a woken burst may get a reply card: always in a private chat; in a group only when a
+ * rule woke it (a mention, a reply to the owner or desk, a call name) or the gate finds it
+ * addressed to the staff. A gate that did not answer gives no card.
+ */
+export const cardAllowed = (
+  kind: TgChatKind,
+  rule: WakeRule,
+  answers: Option.Option<WakeAnswers>,
+): boolean =>
+  kind === "dm" ||
+  (kind === "group" &&
+    (rule === "wake" ||
+      (rule === "gate" &&
+        Option.isSome(answers) &&
+        answers.value.addressed >= CARD_ADDRESSED_AT_LEAST)));
+
 /** One line per gated burst for the shadow log: ids and numbers, never message text. */
 export const wakeShadowLine = (input: {
   readonly time: string;
   readonly chatId: number;
   readonly messageId: number;
   readonly answers: Option.Option<WakeAnswers>;
-  readonly model: "reply" | "records" | "nothing" | "failed";
+  readonly model: "card" | "reply" | "records" | "nothing" | "failed";
 }) => {
   const answers = Option.getOrUndefined(input.answers);
   return {

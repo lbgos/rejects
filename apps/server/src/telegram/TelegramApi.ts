@@ -57,6 +57,7 @@ export const TelegramMessage = Schema.Struct({
   voice: Schema.optional(FileRef),
   audio: Schema.optional(FileRef),
   video: Schema.optional(FileRef),
+  reply_to_message: Schema.optional(Schema.Struct({ message_id: Schema.Number })),
 });
 export type TelegramMessage = typeof TelegramMessage.Type;
 export const TelegramCallbackQuery = Schema.Struct({
@@ -208,8 +209,27 @@ export const makeTelegramApi = (client: HttpClient.HttpClient, base: string, tok
         callback_query_id: id,
         ...(text === undefined ? {} : { text }),
       }),
-    editMessageText: (chatId: number, messageId: number, text: string) =>
-      json("editMessageText", Schema.Unknown, { chat_id: chatId, message_id: messageId, text }),
+    /** Without `buttons` the edit also drops the message's inline buttons. */
+    editMessageText: (
+      chatId: number,
+      messageId: number,
+      text: string,
+      buttons?: ReadonlyArray<{ readonly text: string; readonly data: string }>,
+    ) =>
+      json("editMessageText", Schema.Unknown, {
+        chat_id: chatId,
+        message_id: messageId,
+        text,
+        ...(buttons === undefined
+          ? {}
+          : {
+              reply_markup: {
+                inline_keyboard: [
+                  buttons.map((button) => ({ text: button.text, callback_data: button.data })),
+                ],
+              },
+            }),
+      }),
     deleteMessage: (chatId: number, messageId: number) =>
       json("deleteMessage", Schema.Boolean, { chat_id: chatId, message_id: messageId }),
     sendChatAction: (chatId: number, action: "typing" | "upload_document") =>

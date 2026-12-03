@@ -66,6 +66,8 @@ export const TgDialog = Schema.Struct({
   mode: TgMode,
   botThreadId: Schema.NullOr(ThreadId),
   known: Schema.Boolean,
+  /** A desk account may draft replies here: not a channel, forum or gigagroup. */
+  drafts: Schema.Boolean,
 });
 export type TgDialog = typeof TgDialog.Type;
 
@@ -141,6 +143,43 @@ export const NoteProposal = Schema.Struct({
   at: Schema.String,
 });
 export type NoteProposal = typeof NoteProposal.Type;
+
+/**
+ * A reply the bot drafted for a parent, waiting for the owner. Only the owner's Send makes the
+ * vault send it, as the text shown or as she edited it; a chat has at most one pending reply.
+ */
+export const TgReplyStatus = Schema.Literals([
+  "pending",
+  "sending",
+  "sent",
+  "skipped",
+  "superseded",
+  "lapsed",
+  "failed",
+]);
+export type TgReplyStatus = typeof TgReplyStatus.Type;
+export const TG_REPLY_MAX_LENGTH = 4_096;
+export const TgReply = Schema.Struct({
+  id: Schema.String,
+  chatId: TgChatId,
+  chatTitle: Schema.String,
+  /** The parent's messages the reply answers, at most 300 characters. */
+  excerpt: Schema.String,
+  /** The model's draft; "" when no draft passed the checks and the owner writes it. */
+  draft: Schema.String,
+  /** Why the bot drafted this, for the owner. */
+  why: Schema.String,
+  status: TgReplyStatus,
+  /** What went out, or is going out. */
+  sentText: Schema.NullOr(Schema.String),
+  edited: Schema.Boolean,
+  /** Why the last send did not go out: a ceiling, Telegram's wait or a refusal. */
+  error: Schema.NullOr(Schema.String),
+  /** A ceiling or Telegram's wait: Send works again after this time. */
+  retryAt: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+});
+export type TgReply = typeof TgReply.Type;
 
 export const RecordKind = Schema.Literals(["absent", "late", "present"]);
 export type RecordKind = typeof RecordKind.Type;
@@ -268,6 +307,26 @@ export const TELEGRAM_DESK_ENDPOINTS = {
     path: "/api/connections/tg/proposals/reject",
     payload: Schema.Struct({ id: Schema.String }),
     success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  /** Pending replies first, then the last day's decided ones. */
+  replies: {
+    path: "/api/connections/tg/replies",
+    payload: Schema.Struct({ threadId: ThreadId }),
+    success: Schema.Array(TgReply),
+    scope: AuthOrchestrationReadScope,
+  },
+  /** Send sends `text` when given, else the draft, exactly once; Skip leaves no trace in Telegram. */
+  decideReply: {
+    path: "/api/connections/tg/replies/decide",
+    payload: Schema.Struct({
+      id: Schema.String,
+      action: Schema.Literals(["send", "skip"]),
+      text: Schema.optional(
+        Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(TG_REPLY_MAX_LENGTH)),
+      ),
+    }),
+    success: TgReply,
     scope: AuthOrchestrationOperateScope,
   },
 } as const;

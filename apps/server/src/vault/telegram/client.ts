@@ -1,8 +1,7 @@
 /**
- * The one file that calls Telegram. It imports eight mtcute methods, all login or read, and makes
- * no raw call; `client.test.ts` fails when that changes. Everything leaves here as plain data.
- * Chats are marked numeric ids, which mtcute resolves from the session's peer cache without a
- * network lookup; a string would make it resolve a username.
+ * The one file that calls Telegram: twelve mtcute methods and no raw call (`client.test.ts` pins
+ * them). Everything leaves as plain data. Chats are marked numeric ids, which mtcute resolves from
+ * the session's peer cache; a string would make it look up a username.
  */
 import type { TgChatKind } from "@t3tools/contracts";
 import {
@@ -19,9 +18,13 @@ import {
   checkPassword,
   getHistory,
   getMe,
+  getMessages,
   iterDialogs,
   logOut,
+  readHistory,
   sendCode,
+  sendText,
+  sendTyping,
   signIn,
   signInQr,
 } from "@mtcute/core/methods.js";
@@ -103,6 +106,12 @@ export interface TgClient {
   readonly logOut: () => Promise<void>;
   readonly dialogs: () => Promise<ReadonlyArray<TgDialogInfo>>;
   readonly history: (chatId: number, query: TgHistoryQuery) => Promise<ReadonlyArray<TgMessage>>;
+  /** One message, or null when it is gone. */
+  readonly message: (chatId: number, messageId: number) => Promise<TgMessage | null>;
+  readonly markRead: (chatId: number, maxId: number) => Promise<void>;
+  readonly typing: (chatId: number) => Promise<void>;
+  /** Text only; `replyTo` quotes that message. Resolves to the new message's id. */
+  readonly sendText: (chatId: number, text: string, replyTo: number | null) => Promise<number>;
   /** Resumes the stored session and starts delivering updates. */
   readonly listen: (
     onUpdate: (update: TgUpdate) => void,
@@ -254,6 +263,21 @@ export const makeClient: TgClientFactory = async (options) => {
         ).then((page) =>
           page.filter((message) => !message.isService).map((message) => messageOf(message, false)),
         ),
+      ),
+    message: (chatId, messageId) =>
+      guard(
+        getMessages(client, chatId, [messageId]).then(([found]) =>
+          found === undefined || found === null || found.isService ? null : messageOf(found, false),
+        ),
+      ),
+    markRead: (chatId, maxId) => guard(readHistory(client, chatId, { maxId })),
+    typing: (chatId) => guard(sendTyping(client, chatId, "typing")),
+    sendText: (chatId, text, replyTo) =>
+      guard(
+        sendText(client, chatId, text, {
+          ...(replyTo === null ? {} : { replyTo }),
+          disableWebPreview: true,
+        }).then((sent) => sent.id),
       ),
     listen: (onUpdate, onFault) =>
       guard(
