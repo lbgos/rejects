@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId, type TgReply } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -30,6 +30,7 @@ type SendAnswer =
       readonly outcome?: "answered" | "unconfirmed" | "delivered" | null;
       readonly delivered?: string | null;
       readonly brief?: boolean;
+      readonly gap?: boolean;
     }
   | "unavailable"
   | { readonly refused: string };
@@ -434,24 +435,18 @@ describe("Replies", () => {
         [shown?.status, shown?.holdingAt],
         ["pending", iso(NOW + 3 * 3_600_000 + 5_000)],
       );
-      // A refusal that will not change, a day cap or a flood is not asked again.
+      // A refusal that will not change is not asked again.
       const refused = yield* replies.create(
         card(PARENTS, { replyTo: 43, held: "veto", fallbackAt: iso(NOW) }),
       );
-      const capped = yield* replies.create(
-        card(OKSANA, { replyTo: 44, held: "veto", fallbackAt: iso(NOW) }),
-      );
-      vault.answers.push(
-        { refused: "The holding reply already went out in this chat today." },
-        { messageId: null, retryAfter: 60, peerFlood: false },
-      );
+      vault.answers.push({ refused: "The holding reply already went out in this chat today." });
       yield* replies.tick;
       yield* TestClock.adjust("2 minutes");
       yield* replies.tick;
-      assert.deepStrictEqual([holds(refused.id).length, holds(capped.id).length], [1, 1]);
+      assert.strictEqual(holds(refused.id).length, 1);
     }));
 
-  test("a brief wait holds a send until it may go; for autopilot a day cap or the 2 h limit makes a card", () =>
+  test("a brief wait holds a send until it may go; for autopilot a wait past its 2 h makes a card", () =>
     Effect.gen(function* () {
       const { vault, replies } = yield* setup;
       vault.answers.push({ messageId: null, retryAfter: 5, peerFlood: false, brief: true });
@@ -465,7 +460,7 @@ describe("Replies", () => {
         "sent",
       );
       assert.strictEqual(vault.sends.filter((send) => send.key === spaced.id).length, 2);
-      vault.answers.push({ messageId: null, retryAfter: 3_600, peerFlood: false });
+      vault.answers.push({ messageId: null, retryAfter: 36_000, peerFlood: false });
       const capped = yield* replies.auto(card(PARENTS, { replyTo: 41 }));
       vault.answers.push({ messageId: null, retryAfter: 7_200, peerFlood: false, brief: true });
       const late = yield* replies.auto(card(OKSANA, { replyTo: 42 }));
@@ -486,6 +481,87 @@ describe("Replies", () => {
         (yield* replies.list(BOT)).find((reply) => reply.id === hers.id)?.status,
         "sent",
       );
+    }));
+
+  test("every vault answer: the holding reply and an autopilot send wait it out in their window, or stop", () =>
+    Effect.gen(function* () {
+      const { sql, vault, replies } = yield* setup;
+      const wait = (seconds: number) => ({
+        messageId: null,
+        retryAfter: seconds,
+        peerFlood: false,
+      });
+      // The parent wrote a minute ago: autopilot may answer for 2 h, the holding reply for 48 h.
+      const table: ReadonlyArray<
+        readonly [
+          string,
+          SendAnswer,
+          "again" | "stop" | number,
+          "again" | TgReply["status"] | number,
+        ]
+      > = [
+        ["the 5 s spacing or a vault still connecting", { ...wait(5), brief: true }, 5, 5],
+        ["an older vault's spacing", { ...wait(5), gap: true }, 5, 5],
+        ["slow mode or a flood wait", wait(60), 60, 60],
+        ["a day cap that resets within 2 h", wait(3_600), 3_600, 3_600],
+        ["a day cap that resets later that day", wait(36_000), 36_000, "pending"],
+        ["a day cap that resets past the window", wait(48 * 3_600), "stop", "pending"],
+        ["Telegram's day limit", { ...wait(86_400), peerFlood: true }, "stop", "pending"],
+        ["her answer", { ...wait(0), retryAfter: null, outcome: "answered" }, "stop", "superseded"],
+        [
+          "a send that may have landed",
+          { ...wait(0), retryAfter: null, outcome: "unconfirmed" },
+          60,
+          "pending",
+        ],
+        ["the vault down", "unavailable", "again", "again"],
+        ["Auto off in that chat", { refused: "This chat is not on autopilot." }, "stop", "pending"],
+      ];
+      const holding: Array<readonly [string, "again" | "stop" | number]> = [];
+      for (const [name, answer] of table) {
+        const reply = yield* replies.create(card(OKSANA, { held: "veto", fallbackAt: iso(NOW) }));
+        vault.answers.push(answer);
+        yield* replies.tick;
+        const [row] = yield* sql<{ readonly fallback_at: string | null }>`
+          SELECT fallback_at FROM bot_replies WHERE id = ${reply.id}
+        `;
+        const at = row?.fallback_at ?? null;
+        holding.push([
+          name,
+          at === null ? "stop" : at === iso(NOW) ? "again" : (Date.parse(at) - NOW) / 1000,
+        ]);
+      }
+      assert.deepStrictEqual(
+        holding,
+        table.map(([name, , hold]) => [name, hold]),
+      );
+      const auto: Array<readonly [string, "again" | TgReply["status"] | number]> = [];
+      for (const [name, answer] of table) {
+        vault.answers.push(answer);
+        const sent = yield* replies.auto(card(PARENTS));
+        auto.push([
+          name,
+          sent.status !== "sending"
+            ? sent.status
+            : sent.retryAt === null
+              ? "again"
+              : (Date.parse(sent.retryAt) - NOW) / 1000,
+        ]);
+        if (sent.status === "pending") assert.strictEqual(sent.held, "limit");
+      }
+      assert.deepStrictEqual(
+        auto,
+        table.map(([name, , , autopilot]) => [name, autopilot]),
+      );
+      // Autopilot ended: the holding reply is not asked for, and never will be.
+      vault.autopilot.until = iso(NOW - 1);
+      const ended = yield* replies.create(card(OKSANA, { held: "veto", fallbackAt: iso(NOW) }));
+      const asked = vault.sends.length;
+      yield* replies.tick;
+      const [row] = yield* sql<{ readonly fallback_at: string | null }>`
+        SELECT fallback_at FROM bot_replies WHERE id = ${ended.id}
+      `;
+      assert.deepStrictEqual([vault.sends.length - asked, row?.fallback_at], [0, null]);
     }));
 
   test("a card's why holds no link, mention or long number, whoever wrote it", () =>

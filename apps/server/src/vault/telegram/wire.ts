@@ -114,5 +114,7 @@ export const TgSendResult = Schema.Struct({
    * connecting after a start; not a day cap or Telegram's own limit.
    */
   brief: Schema.optionalKey(Schema.Boolean),
+  /** `brief` as a vault from before the rename sends it; read until every vault has restarted. */
+  gap: Schema.optionalKey(Schema.Boolean),
 });
 export type TgSendResult = typeof TgSendResult.Type;

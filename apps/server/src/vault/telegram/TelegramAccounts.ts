@@ -1125,7 +1125,7 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
               return yield* fail("The holding reply already went out in this chat today.");
           }
           if (account.sendBlockedUntil !== null && account.sendBlockedUntil > now)
-            return later(account.sendBlockedUntil - now);
+            return { ...later(account.sendBlockedUntil - now), peerFlood: true };
           if (account.floodUntil !== null && account.floodUntil > now)
             return later(account.floodUntil - now);
           const taken = takeSend({

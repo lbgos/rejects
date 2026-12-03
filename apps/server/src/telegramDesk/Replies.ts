@@ -43,6 +43,18 @@ const SEND_TIMEOUT_MS = 40_000;
 /** How long the account shows typing before a reply: 2 s plus 50 ms a character, at most 12 s. */
 const typingMs = (text: string) => Math.min(12_000, 2_000 + 50 * text.length);
 
+const isBrief = (sent: TgSendResult) => sent.brief === true || sent.gap === true;
+
+/**
+ * When a send that did not go out may try again: at its `retryAfter`, a spacing, flood or slow-mode
+ * wait or a day cap's reset, while that is before `until`. Telegram's day limit never.
+ */
+const retryWithin = (sent: TgSendResult, at: number, until: number): number | null => {
+  if (sent.peerFlood || sent.retryAfter === null) return null;
+  const retryAt = at + sent.retryAfter * 1000;
+  return retryAt < until ? retryAt : null;
+};
+
 export interface NewReply {
   readonly botThreadId: ThreadId;
   readonly accountKey: string;
@@ -65,6 +77,8 @@ export interface NewReply {
 /** Autopilot on one desk account as the vault reports it. */
 export interface Autopilot {
   readonly on: boolean;
+  /** No end set, or it passed: unlike a pause, nothing waits for it. */
+  readonly ended: boolean;
   readonly holding: string;
   readonly fallbackMinutes: number;
 }
@@ -437,11 +451,11 @@ const make = Effect.gen(function* () {
     Effect.catchCause((cause) => Effect.logWarning("telegram reply cards failed", { cause })),
   );
 
-  const push = (botThreadId: string, text: string) =>
+  const push = (botThreadId: string, text: string, quiet = false) =>
     Option.isNone(notifications)
       ? Effect.void
       : notifications.value
-          .notify(botThreadId as ThreadId, text, { inChat: true })
+          .notify(botThreadId as ThreadId, text, { inChat: true, quiet })
           .pipe(Effect.ignore({ log: true }));
 
   /** A sent reply as the server stores it: hers when she edited it, else the desk's; `reply_to` is
@@ -561,12 +575,16 @@ const make = Effect.gen(function* () {
       `;
       return;
     }
-    // A brief wait, the spacing or the vault reconnecting after a restart: the send goes out with
-    // the same key once it may, while the message is still young enough for whoever sends it.
-    if (sent.brief === true && sent.retryAfter !== null) {
-      const retryAt = Date.parse(at) + sent.retryAfter * 1000;
+    // Autopilot waits out any wait inside its 2 h; her tap waits out only a brief one, and a
+    // longer one reopens her card. Either goes out with the same key.
+    if (row.actor === "auto" || isBrief(sent)) {
       const window = Date.parse(row.windowEndsAt);
-      if (retryAt < (row.actor === "auto" ? window - WINDOW_MS + AUTO_AGE_MS : window)) {
+      const retryAt = retryWithin(
+        sent,
+        Date.parse(at),
+        row.actor === "auto" ? window - WINDOW_MS + AUTO_AGE_MS : window,
+      );
+      if (retryAt !== null) {
         yield* sql`
           UPDATE bot_replies SET retry_at = ${iso(retryAt)}
           WHERE id = ${row.id} AND status = 'sending'
@@ -698,8 +716,10 @@ const make = Effect.gen(function* () {
     const pilot = state.value.accounts.find((account) => account.key === accountKey)?.autopilot;
     if (pilot === undefined || pilot === null) return Option.none<Autopilot>();
     const until = pilot.until === null ? null : Date.parse(pilot.until);
+    const at = yield* now;
     return Option.some({
-      on: autopilotOn({ until, paused: pilot.paused }, yield* now),
+      on: autopilotOn({ until, paused: pilot.paused }, at),
+      ended: until === null || at >= until,
       holding: pilot.holding,
       fallbackMinutes: pilot.fallbackMinutes,
     } satisfies Autopilot);
@@ -716,14 +736,16 @@ const make = Effect.gen(function* () {
         AND fallback_at <= ${iso(at)}
     `;
     const pilots = new Map<string, Option.Option<Autopilot>>();
-    const later = (row: ReplyRow, ms: number) =>
-      sql`UPDATE bot_replies SET fallback_at = ${iso(at + ms)} WHERE id = ${row.id}`;
     const giveUp = (row: ReplyRow) =>
       sql`UPDATE bot_replies SET fallback_at = NULL WHERE id = ${row.id}`;
     for (const row of due) {
       if (!pilots.has(row.accountKey)) pilots.set(row.accountKey, yield* autopilot(row.accountKey));
       const pilot = pilots.get(row.accountKey) ?? Option.none();
-      // Paused, ended or unreadable: it waits, and goes out if autopilot runs again in time.
+      if (Option.isSome(pilot) && pilot.value.ended) {
+        yield* giveUp(row);
+        continue;
+      }
+      // Paused or unreadable: it waits, and goes out if autopilot runs again in time.
       if (Option.isNone(pilot) || !pilot.value.on || pilot.value.holding === "") continue;
       const result = yield* vault
         .call(
@@ -752,11 +774,15 @@ const make = Effect.gen(function* () {
       const sent = result.success;
       if (sent.messageId !== null)
         yield* sql`UPDATE bot_replies SET holding_at = ${iso(at)} WHERE id = ${row.id}`;
-      // A brief wait, or a send that may have landed (the key makes a retry safe), is tried again;
-      // her answer, a day cap or a flood ends it.
-      else if (sent.brief === true || sent.outcome === "unconfirmed")
-        yield* later(row, (sent.retryAfter ?? 60) * 1000);
-      else yield* giveUp(row);
+      else {
+        // A send that may have landed is asked again: the key makes a retry safe.
+        const retryAt =
+          sent.outcome === "unconfirmed"
+            ? at + RETRY_SENDING_MS
+            : retryWithin(sent, at, Date.parse(row.windowEndsAt));
+        if (retryAt === null) yield* giveUp(row);
+        else yield* sql`UPDATE bot_replies SET fallback_at = ${iso(retryAt)} WHERE id = ${row.id}`;
+      }
     }
   });
 
@@ -861,6 +887,17 @@ const make = Effect.gen(function* () {
           UPDATE bot_replies SET decided_at = ${iso(at)}, retry_at = NULL WHERE id = ${row.id}
         `;
         yield* deliver(row, row.sentText ?? row.draft);
+        // Her tap finished in the background: the notice makes her open card read it again.
+        if (row.actor !== "user") continue;
+        const done = yield* reload(row.id);
+        if (done.status !== "sending")
+          yield* push(
+            row.botThreadId,
+            done.status === "sent"
+              ? `Reply sent to ${row.chatTitle}`
+              : `Reply to ${row.chatTitle} did not go out`,
+            true,
+          );
       }
       yield* holdingReplies(at);
       yield* syncCards;

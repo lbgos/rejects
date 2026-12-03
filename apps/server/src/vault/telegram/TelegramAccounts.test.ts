@@ -824,7 +824,8 @@ it.layer(layer)("TelegramAccounts send", (it) => {
         outcome: null,
       });
       yield* TestClock.adjust("23 hours");
-      assert.strictEqual((yield* sendThrough(tg, { ...reply, key: "k2" })).retryAfter, 3_600);
+      const blocked = yield* sendThrough(tg, { ...reply, key: "k2" });
+      assert.deepStrictEqual([blocked.retryAfter, blocked.peerFlood], [3_600, true]);
       assert.deepStrictEqual([world.sendCalls, world.sends], [2, []]);
     }),
   );
