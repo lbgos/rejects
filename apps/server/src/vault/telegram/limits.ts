@@ -166,6 +166,7 @@ export const sendTextRefusal = (text: string, actor: TgActor): string | undefine
 const TgFaultKind = Schema.Literals([
   "flood",
   "peer_flood",
+  "duplicate",
   "revoked",
   "password_needed",
   "code_invalid",
@@ -210,6 +211,8 @@ export const faultOf = (text: string, seconds: number | undefined): TgFault => {
   if (CODE_INVALID.has(text)) return tgFault("code_invalid", "That code did not work.");
   if (text === "PASSWORD_HASH_INVALID")
     return tgFault("password_invalid", "That password did not work.");
+  if (text === "RANDOM_ID_DUPLICATE")
+    return tgFault("duplicate", "Telegram already has a message with this send's id.");
   if (text === "PEER_FLOOD")
     return tgFault("peer_flood", "Telegram limited this account's messages for a day.");
   if (text === "PHONE_NUMBER_INVALID")

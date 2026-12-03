@@ -37,20 +37,31 @@ const chat = (chatId: number, mode: ChatRow["mode"]): ChatRow => ({
   reconcile: 0,
   syncedAt: null,
 });
-const said = (messageId: number, from: StoredMessage["from"], text: string): StoredMessage => ({
+const said = (
+  messageId: number,
+  from: StoredMessage["from"],
+  text: string,
+  replyTo: number | null = null,
+): StoredMessage => ({
   messageId,
   at: `2026-12-03T09:0${messageId}:00.000Z`,
   from,
   senderName: from === "them" ? "Оксана" : "Олена",
   text,
   media: null,
-  replyTo: null,
+  replyTo,
   mentioned: false,
 });
 const history: Record<number, ReadonlyArray<StoredMessage>> = {
   [-100]: [said(1, "them", "До котрої забрати?")],
   [-200]: [said(1, "them", "До котрої забрати?")],
   [3003]: [said(1, "them", "До котрої забрати?"), said(2, "owner", "До 18:00")],
+  // The desk answered the first question after a follow-up came in; the follow-up is still open.
+  [-400]: [
+    said(1, "them", "До котрої забрати?"),
+    said(2, "them", "А в п'ятницю?"),
+    said(3, "desk", "До 18:00", 1),
+  ],
 };
 
 it.effect(
@@ -72,6 +83,7 @@ it.effect(
                     chat(-100, "draft"),
                     chat(-200, "read"),
                     chat(3003, "draft"),
+                    chat(-400, "draft"),
                   ]),
                   recent: (row) => Effect.succeed(history[row.chatId] ?? []),
                 }),
@@ -108,9 +120,13 @@ it.effect(
       assert.match(yield* draft(-100, "Оплата тут: https://pay.example/x"), /a link/);
       assert.match(yield* draft(3003, "До 18:00"), /already answered/);
       assert.strictEqual(yield* draft(-100, "Добрий день! До 18:00."), "card");
+      assert.strictEqual(yield* draft(-400, "Добрий день! До 18:00."), "card");
       assert.deepStrictEqual(
         cards.map((card) => [card.chatId, card.accountKey, card.replyTo, card.draft]),
-        [[-100, "b", 1, "Добрий день! До 18:00."]],
+        [
+          [-100, "b", 1, "Добрий день! До 18:00."],
+          [-400, "b", 2, "Добрий день! До 18:00."],
+        ],
       );
     }),
 );

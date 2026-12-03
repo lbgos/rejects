@@ -9,7 +9,12 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodeZlib from "node:zlib";
 import { connectTcp } from "@fuman/node";
-import { IntermediatePacketCodec, type ICorePlatform, type TelegramTransport } from "@mtcute/core";
+import {
+  IntermediatePacketCodec,
+  type ICorePlatform,
+  Long,
+  type TelegramTransport,
+} from "@mtcute/core";
 import { BaseCryptoProvider, type IAesCtr, type IEncryptionScheme } from "@mtcute/core/utils.js";
 import { SIMD_AVAILABLE, ige256Decrypt, ige256Encrypt, initSync } from "@mtcute/wasm";
 
@@ -97,3 +102,14 @@ export const vaultPlatform = (log: (line: string) => void): ICorePlatform => ({
   },
   beforeExit: () => () => undefined,
 });
+
+/**
+ * The message random id for a send key: the same on every retry, so Telegram refuses a second copy
+ * of a message that already landed (`RANDOM_ID_DUPLICATE`).
+ */
+export const sendRandomId = (sendKey: string) =>
+  Long.fromString(
+    NodeCrypto.createHash("sha256").update(sendKey).digest("hex").slice(0, 15),
+    false,
+    16,
+  );

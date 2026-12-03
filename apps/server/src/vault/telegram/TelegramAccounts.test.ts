@@ -20,7 +20,7 @@ import type {
   TgUpdate,
   TgUser,
 } from "./client.ts";
-import { SERVICE_CHAT_ID, type TgFault, tgFault } from "./limits.ts";
+import { faultOf, SERVICE_CHAT_ID, type TgFault, tgFault } from "./limits.ts";
 import * as TelegramAccounts from "./TelegramAccounts.ts";
 
 const BOT = ThreadId.make("kindergarten");
@@ -98,6 +98,9 @@ const makeWorld = () => {
     sends: [] as Array<{ chatId: number; text: string; replyTo: number | null }>,
     /** The sent message's own update arrives before sendText resolves. */
     echo: false,
+    /** The next send lands in the chat, but its answer is lost on the way back. */
+    loseAnswer: false,
+    randomIds: new Map<string, number>(),
     scan: () => scanned?.(),
     listened: (userId: number) => {
       const existing = listening.get(userId);
@@ -179,12 +182,19 @@ const makeWorld = () => {
     typing: TgClient["typing"] = async (chatId) => {
       world.typed.push(chatId);
     };
-    sendText: TgClient["sendText"] = async (chatId, text, replyTo) => {
+    sendText: TgClient["sendText"] = async (chatId, text, replyTo, randomId) => {
       world.sendCalls += 1;
       const fault = world.sendFaults.shift();
       if (fault) throw fault;
+      // Telegram keeps each random id once: a resend of a landed message is refused.
+      if (world.randomIds.has(randomId)) throw faultOf("RANDOM_ID_DUPLICATE", undefined);
       world.sends.push({ chatId, text, replyTo });
       const id = 9000 + world.sends.length;
+      world.randomIds.set(randomId, id);
+      if (world.loseAnswer) {
+        world.loseAnswer = false;
+        throw tgFault("failed", "Connection reset.");
+      }
       if (world.echo && this.user)
         this.onUpdate?.({
           type: "message",
@@ -871,29 +881,36 @@ it.layer(layer)("TelegramAccounts send", (it) => {
         type: "message",
         message: message(OKSANA, 60, { outgoing: true, senderId: DESK.id, text: "До 18:00" }),
       });
-      const stamped = yield* tg.wait(stream, next, 25_000);
+      yield* tg.wait(stream, next, 25_000);
       const oksana = { accountKey: desk, chatId: OKSANA, replyTo: 11, text: "До 18:00" };
       assert.deepStrictEqual(yield* sendThrough(tg, { ...oksana, key: "k1" }), answered);
-      // A desk reply answers the group's message for any later card or tg_draft.
+      // A desk reply answers the message it replies to, and only that one.
+      world.messages.set(`${PARENTS}:15`, message(PARENTS, 15));
       const parents = { accountKey: desk, chatId: PARENTS, replyTo: 10, text: "Так" };
       assert.strictEqual((yield* sendThrough(tg, { ...parents, key: "k2" })).messageId, 9001);
       yield* TestClock.adjust("25 seconds");
       assert.deepStrictEqual(yield* sendThrough(tg, { ...parents, key: "k3" }), answered);
-      // A send Telegram did not confirm may still have landed: its own update closes the card.
-      world.messages.set(`${PARENTS}:9050`, message(PARENTS, 9050));
-      world.sendFaults.push(tgFault("failed", "Connection reset."));
-      const unconfirmed = { ...parents, replyTo: 9050, key: "k4" };
-      assert.strictEqual((yield* sendThrough(tg, unconfirmed)).outcome, "unconfirmed");
-      world.emit(DESK.id, {
-        type: "message",
-        message: message(PARENTS, 9060, { outgoing: true, senderId: DESK.id, text: "Так" }),
-      });
-      yield* tg.wait(stream, stamped.next, 25_000);
+      const followUp = { ...parents, replyTo: 15, text: "У п'ятницю до 17:00", key: "k5" };
+      assert.strictEqual((yield* sendThrough(tg, followUp)).messageId, 9002);
+      // It landed, but the answer was lost and no update came: the second tap sends nothing new.
       yield* TestClock.adjust("25 seconds");
-      assert.deepStrictEqual(yield* sendThrough(tg, unconfirmed), answered);
+      world.messages.set(`${PARENTS}:20`, message(PARENTS, 20));
+      world.loseAnswer = true;
+      const unconfirmed = { ...parents, replyTo: 20, key: "k4" };
+      assert.strictEqual((yield* sendThrough(tg, unconfirmed)).outcome, "unconfirmed");
+      world.history = (chatId) =>
+        world.sends.map((sent, index) =>
+          message(chatId, 9001 + index, { outgoing: true, senderId: DESK.id, text: sent.text }),
+        );
+      yield* TestClock.adjust("25 seconds");
+      assert.strictEqual((yield* sendThrough(tg, unconfirmed)).messageId, 9003);
       assert.deepStrictEqual(
-        world.sends.map((sent) => sent.chatId),
-        [PARENTS],
+        world.sends.map((sent) => [sent.chatId, sent.replyTo]),
+        [
+          [PARENTS, 10],
+          [PARENTS, 15],
+          [PARENTS, 20],
+        ],
       );
     }),
   );

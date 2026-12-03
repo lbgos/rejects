@@ -30,7 +30,7 @@ import {
 } from "@mtcute/core/methods.js";
 import { faultOf, isTgFault, type TgFault, tgFault } from "./limits.ts";
 import { sessionStorage } from "./nodeSqlite.ts";
-import { NodeCryptoProvider, tcpTransport, vaultPlatform } from "./platform.ts";
+import { NodeCryptoProvider, sendRandomId, tcpTransport, vaultPlatform } from "./platform.ts";
 
 export interface TgUser {
   readonly id: number;
@@ -111,7 +111,13 @@ export interface TgClient {
   readonly markRead: (chatId: number, maxId: number) => Promise<void>;
   readonly typing: (chatId: number) => Promise<void>;
   /** Text only; `replyTo` quotes that message. Resolves to the new message's id. */
-  readonly sendText: (chatId: number, text: string, replyTo: number | null) => Promise<number>;
+  /** `sendKey` fixes the message's random id, so a resend of a landed message is refused. */
+  readonly sendText: (
+    chatId: number,
+    text: string,
+    replyTo: number | null,
+    sendKey: string,
+  ) => Promise<number>;
   /** Resumes the stored session and starts delivering updates. */
   readonly listen: (
     onUpdate: (update: TgUpdate) => void,
@@ -272,11 +278,12 @@ export const makeClient: TgClientFactory = async (options) => {
       ),
     markRead: (chatId, maxId) => guard(readHistory(client, chatId, { maxId })),
     typing: (chatId) => guard(sendTyping(client, chatId, "typing")),
-    sendText: (chatId, text, replyTo) =>
+    sendText: (chatId, text, replyTo, sendKey) =>
       guard(
         sendText(client, chatId, text, {
           ...(replyTo === null ? {} : { replyTo }),
           disableWebPreview: true,
+          randomId: sendRandomId(sendKey),
         }).then((sent) => sent.id),
       ),
     listen: (onUpdate, onFault) =>
