@@ -21,10 +21,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as BotStore from "../bots/BotStore.ts";
+import { type ChatLanguage, chatLanguageOf } from "../bots/language.ts";
 import * as Connections from "../connections/Connections.ts";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { hasExpired } from "../scheduledTasks/Schedule.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
-import { type AutopilotDay, Replies } from "../telegramDesk/Replies.ts";
+import { type AutopilotDay, autopilotDigest, Replies } from "../telegramDesk/Replies.ts";
 import { TelegramDesk } from "../telegramDesk/TelegramDesk.ts";
 
 export class AutomationsError extends Schema.TaggedError<AutomationsError>()("AutomationsError", {
@@ -115,12 +117,14 @@ export function watchRow(view: ConnectionView): Automation | null {
 
 /**
  * Autopilot on a desk account, once it was ever given an end: active until then, paused while the
- * owner holds it, done after. Its end is the row's `expiresAt`.
+ * owner holds it, done after. Its end is the row's `expiresAt`, and the digest's lines for the
+ * last day are its last output.
  */
 export function deskRow(
   account: TgAccount,
-  day: Pick<AutopilotDay, "sent" | "held" | "offline">,
+  day: AutopilotDay,
   now: number,
+  language: ChatLanguage,
 ): Automation | null {
   const pilot = account.autopilot;
   if (pilot === null || pilot.until === null) return null;
@@ -138,7 +142,7 @@ export function deskRow(
     nextRunAt: null,
     lastRunAt: null,
     lastOutcome: null,
-    lastOutput: null,
+    lastOutput: autopilotDigest(day, language),
     lastError: account.error,
     lastThreadId: null,
     expiresAt: pilot.until,
@@ -164,6 +168,7 @@ const make = Effect.gen(function* () {
   const bots = yield* BotStore.BotStore;
   const desk = yield* Effect.serviceOption(TelegramDesk);
   const replies = yield* Effect.serviceOption(Replies);
+  const threads = yield* Effect.serviceOption(Threads.ThreadManagementService);
   const fail = (error: { readonly message: string }) =>
     new AutomationsError({ message: error.message });
 
@@ -173,10 +178,17 @@ const make = Effect.gen(function* () {
     const since = DateTime.formatIso(DateTime.makeUnsafe(now - 86_400_000));
     const accounts = (yield* desk.value.state).accounts;
     return yield* Effect.forEach(accounts, (account) =>
-      replies.value.autopilotDay(account.key, since).pipe(
-        Effect.orElseSucceed(() => ({ sent: 0, held: 0, offline: 0 })),
-        Effect.map((day) => deskRow(account, day, now)),
-      ),
+      Effect.gen(function* () {
+        const day = yield* replies.value
+          .autopilotDay(account.key, since)
+          .pipe(Effect.orElseSucceed(() => ({ sent: 0, held: 0, offline: 0, heldCards: [] })));
+        const language = Option.isNone(threads)
+          ? "en"
+          : yield* chatLanguageOf(threads.value, account.botThreadId).pipe(
+              Effect.orElseSucceed((): ChatLanguage => "en"),
+            );
+        return deskRow(account, day, now, language);
+      }),
     ).pipe(Effect.map((rows) => rows.filter((row) => row !== null)));
   });
 

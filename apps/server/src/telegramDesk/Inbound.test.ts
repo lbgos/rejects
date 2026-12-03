@@ -433,6 +433,11 @@ it.effect(
       assert.deepStrictEqual(vetoes, ["clear"]);
       // Every reply goes to the chat whose burst it answers, whatever the model wrote.
       assert.isTrue(made.every(([, reply]) => reply.chatId === chat.chatId));
+      // A send the vault later refuses becomes a card with the same holding-reply time.
+      assert.strictEqual(
+        made[0]![1].fallbackAt,
+        DateTime.formatIso(DateTime.makeUnsafe(Date.parse("2026-11-12T15:01:01.000Z") + 3 * 3_600_000)),
+      );
       assert.strictEqual(
         made[1]![1].fallbackAt,
         DateTime.formatIso(DateTime.makeUnsafe(Date.parse("2026-11-12T15:02:02.000Z") + 3 * 3_600_000)),

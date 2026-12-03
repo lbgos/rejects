@@ -295,7 +295,11 @@ const make = Effect.gen(function* () {
         now: Date.parse(now),
       });
       const fallbackAt = iso(Date.parse(now) + pilot.value.fallbackMinutes * 60_000);
-      yield* (held === null ? desk.auto(reply) : desk.create({ ...reply, held, fallbackAt })).pipe(
+      yield* (
+        held === null
+          ? desk.auto({ ...reply, fallbackAt })
+          : desk.create({ ...reply, held, fallbackAt })
+      ).pipe(
         Effect.catch((error) =>
           Effect.logWarning("telegram autopilot reply failed", { error: error.message }),
         ),

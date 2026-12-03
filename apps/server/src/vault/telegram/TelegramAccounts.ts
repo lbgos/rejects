@@ -1136,7 +1136,10 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
             actor: input.actor,
             now,
           });
-          if (!taken.ok) return later(taken.retryAfterMs);
+          if (!taken.ok)
+            return taken.gap === true
+              ? { ...later(taken.retryAfterMs), gap: true }
+              : later(taken.retryAfterMs);
           const ownerAt = account.ownerAt[id] ?? null;
           if (input.actor !== "user" && ownerAt !== null && now - ownerAt < OWNER_QUIET_MS)
             return yield* fail("The owner wrote in this chat less than 2 hours ago.");

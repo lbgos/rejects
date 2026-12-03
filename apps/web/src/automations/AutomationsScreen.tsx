@@ -331,11 +331,14 @@ function AutomationDetail({
         <li className={DETAIL_ROW}>
           <span className={DETAIL_LABEL}>{t("Last run")}</span>
           <span className="flex min-w-0 flex-col gap-1">
-            <span
-              className={cn(automation.lastOutcome === "failed" && "text-destructive-foreground")}
-            >
-              {deskCounts(automation) ?? last ?? t("Not yet")}
-            </span>
+            {/* Autopilot's last output is the digest, which already opens with its counts. */}
+            {automation.kind === "desk" && automation.lastOutput ? null : (
+              <span
+                className={cn(automation.lastOutcome === "failed" && "text-destructive-foreground")}
+              >
+                {deskCounts(automation) ?? last ?? t("Not yet")}
+              </span>
+            )}
             {automation.lastOutcome === "failed" && automation.lastError ? (
               <span className="break-words text-muted-foreground">{automation.lastError}</span>
             ) : null}

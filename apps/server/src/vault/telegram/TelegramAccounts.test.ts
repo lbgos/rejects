@@ -784,8 +784,9 @@ it.layer(layer)("TelegramAccounts send", (it) => {
       ]);
       assert.deepStrictEqual([world.reads, world.typed], [[[PARENTS, 10]], [PARENTS]]);
       const oksana = { accountKey: desk, chatId: OKSANA, replyTo: 11, text: "Добре", key: "k2" };
-      // The first attempt is 2 s after the group reply, the account gap is 5 s.
-      assert.strictEqual((yield* sendThrough(tg, oksana)).retryAfter, 3);
+      // The first attempt is 2 s after the group reply, the account gap is 5 s: a spacing wait.
+      const spaced = yield* sendThrough(tg, oksana);
+      assert.deepStrictEqual([spaced.retryAfter, spaced.gap], [3, true]);
       yield* TestClock.adjust("3 seconds");
       assert.strictEqual((yield* sendThrough(tg, oksana)).messageId, 9002);
       assert.deepStrictEqual(world.sends[1], { chatId: OKSANA, text: "Добре", replyTo: null });
