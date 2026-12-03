@@ -4,6 +4,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { type TgLoginStep, type TgRole, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -1009,7 +1010,7 @@ it.layer(layer)("TelegramAccounts send", (it) => {
           state.chats.find((chat) => chat.chatId === PARENTS)?.mode,
           state.accounts.find((account) => account.key === desk)?.autopilot?.until,
         ],
-        ["draft", new Date(until).toISOString()],
+        ["draft", DateTime.formatIso(DateTime.makeUnsafe(until))],
       );
       // Her own tap still sends in the chat autopilot gave back.
       assert.strictEqual(

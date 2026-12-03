@@ -7,6 +7,7 @@ import {
   SCHEDULED_TASK_MISSED_RUN,
   type ScheduledTask,
   ScheduledTaskId,
+  type TgAccount,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -15,7 +16,7 @@ import * as Ref from "effect/Ref";
 import * as BotStore from "../bots/BotStore.ts";
 import * as Connections from "../connections/Connections.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
-import { Automations, layer, scheduleRow, watchRow } from "./Automations.ts";
+import { Automations, deskRow, layer, scheduleRow, watchRow } from "./Automations.ts";
 
 const bot = ThreadId.make("bot:home");
 
@@ -131,6 +132,44 @@ it.each([
     row && [row.status, row.pausedBy, row.lastOutcome],
     expected,
   );
+});
+
+const NOW = Date.parse("2026-12-03T09:00:00.000Z");
+const deskAccount = (autopilot: TgAccount["autopilot"]): TgAccount => ({
+  key: "desk",
+  role: "desk",
+  userId: 1,
+  name: "Садок Сонечко",
+  username: null,
+  phoneTail: null,
+  status: "connected",
+  error: null,
+  paused: false,
+  connectedAt: null,
+  botThreadId: bot,
+  autopilot,
+});
+const pilot = (until: string | null, paused = false) => ({
+  until,
+  paused,
+  holding: "",
+  fallbackMinutes: 180,
+});
+
+it.each([
+  ["a read-only account", deskAccount(null), null],
+  ["autopilot never set", deskAccount(pilot(null)), null],
+  ["on until January", deskAccount(pilot("2027-01-20T10:00:00.000Z")), ["active", null]],
+  ["paused by her", deskAccount(pilot("2027-01-20T10:00:00.000Z", true)), ["paused", "user"]],
+  ["ended exactly now", deskAccount(pilot("2026-12-03T09:00:00.000Z")), ["done", null]],
+] as const)("a desk row: %s", (_name, account, expected) => {
+  const row = deskRow(account, { sent: 4, held: 2, offline: 1 }, NOW);
+  assert.deepEqual<ReadonlyArray<string | null> | null>(row && [row.status, row.pausedBy], expected);
+  if (row !== null)
+    assert.deepEqual([row.expiresAt, row.desk], [
+      account.autopilot?.until,
+      { sent: 4, held: 2, offline: 1 },
+    ]);
 });
 
 const withAutomations = <A, E>(

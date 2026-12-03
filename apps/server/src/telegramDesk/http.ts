@@ -29,6 +29,7 @@ export const layer = Layer.unwrap(
       route(ENDPOINTS.chat, (input) => desk.setChat(input).pipe(ok)),
       route(ENDPOINTS.move, (input) => desk.move(input).pipe(ok)),
       route(ENDPOINTS.pause, (input) => desk.pause(input).pipe(ok)),
+      route(ENDPOINTS.autopilot, (input) => desk.autopilot(input).pipe(ok)),
       route(ENDPOINTS.disconnect, ({ accountKey }) => desk.disconnect(accountKey)),
       route(ENDPOINTS.proposals, ({ threadId }) => proposals.list(threadId)),
       route(ENDPOINTS.acceptProposal, ({ id, text }) => proposals.accept(id, text).pipe(ok)),

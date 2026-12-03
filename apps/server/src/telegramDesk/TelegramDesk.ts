@@ -26,7 +26,10 @@ import type * as Scope from "effect/Scope";
 import { ConnectionStore } from "../connections/ConnectionStore.ts";
 import * as Vault from "../connections/VaultClient.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { type ChatLanguage, chatLanguageOf } from "../bots/language.ts";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
+import { Telegram } from "../telegram/Telegram.ts";
 import {
   TgHistoryPage,
   TgVaultDialog,
@@ -34,7 +37,7 @@ import {
   TgWaitResult,
 } from "../vault/telegram/wire.ts";
 import { Inbound } from "./Inbound.ts";
-import { Replies } from "./Replies.ts";
+import { AUTOPILOT_PREFIX, Replies } from "./Replies.ts";
 import {
   type ChatRow,
   chatKey,
@@ -112,6 +115,19 @@ export class TelegramDesk extends Context.Service<
       readonly accountKey: string;
       readonly paused: boolean;
     }) => Effect.Effect<void, TelegramDeskError>;
+    /** `until` is an ISO time, or null to end autopilot now. */
+    readonly autopilot: (input: {
+      readonly accountKey: string;
+      readonly until: string | null;
+      readonly paused: boolean;
+      readonly holding: string;
+      readonly fallbackMinutes: number;
+    }) => Effect.Effect<void, TelegramDeskError>;
+    /** Pause or resume autopilot and keep its other settings. */
+    readonly pauseAutopilot: (
+      accountKey: string,
+      paused: boolean,
+    ) => Effect.Effect<void, TelegramDeskError>;
     readonly disconnect: (accountKey: string) => Effect.Effect<TgSessionEnd, TelegramDeskError>;
     /** One `/tg/wait` round: the only caller of it. */
     readonly pumpOnce: Effect.Effect<void, TelegramDeskError>;
@@ -261,6 +277,8 @@ export const make = Effect.gen(function* () {
   const tick = Effect.gen(function* () {
     if (Option.isSome(inbound)) yield* inbound.value.tick;
     if (Option.isSome(replies)) yield* replies.value.tick;
+    // The vault hands Auto chats back to Draft when autopilot ends; this picks the change up.
+    if ((yield* store.chats.pipe(saved)).some((row) => row.mode === "auto")) yield* sync;
     const at = yield* now;
     lastSweep ??= at;
     lastPrune ??= at;
@@ -380,6 +398,19 @@ export const make = Effect.gen(function* () {
   const thenSync = (path: string, body: object) =>
     passThrough(path, body).pipe(Effect.andThen(sync), Effect.asVoid);
 
+  const autopilot = Effect.fn("TelegramDesk.autopilot")(function* (input: {
+    readonly accountKey: string;
+    readonly until: string | null;
+    readonly paused: boolean;
+    readonly holding: string;
+    readonly fallbackMinutes: number;
+  }) {
+    const until = input.until === null ? null : Date.parse(input.until);
+    if (until !== null && Number.isNaN(until))
+      return yield* fail({ message: "That end time is not a date." });
+    yield* thenSync("/tg/autopilot", { ...input, until });
+  });
+
   return TelegramDesk.of({
     state,
     setApi: Effect.fn("TelegramDesk.setApi")((input) => passThrough("/tg/api", input)),
@@ -413,6 +444,13 @@ export const make = Effect.gen(function* () {
     setChat: Effect.fn("TelegramDesk.setChat")((input) => thenSync("/tg/chat", input)),
     move,
     pause: Effect.fn("TelegramDesk.pause")((input) => passThrough("/tg/pause", input)),
+    autopilot,
+    pauseAutopilot: Effect.fn("TelegramDesk.pauseAutopilot")(function* (accountKey, paused) {
+      const pilot = (yield* sync).accounts.find((account) => account.key === accountKey)?.autopilot;
+      if (pilot === undefined || pilot === null)
+        return yield* fail({ message: "This account has no autopilot." });
+      yield* autopilot({ ...pilot, accountKey, paused });
+    }),
     disconnect: Effect.fn("TelegramDesk.disconnect")((accountKey) =>
       call("/tg/disconnect", { accountKey }, TgSessionEnd).pipe(Effect.tap(() => sync)),
     ),
@@ -437,3 +475,36 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(TelegramDesk, make);
+
+const PAUSED = {
+  en: "Autopilot paused. Replies wait for you.",
+  uk: "Автопілот на паузі. Відповіді чекають на вас.",
+  ru: "Автопилот на паузе. Ответы ждут вас.",
+} as const;
+
+export const autopilotCards = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const telegram = yield* Telegram;
+    const desk = yield* TelegramDesk;
+    const threads = yield* Effect.serviceOption(Threads.ThreadManagementService);
+    const languageOf = Effect.fn("TelegramDesk.autopilotLanguage")(function* (accountKey: string) {
+      const bot = (yield* desk.state).accounts.find((account) => account.key === accountKey);
+      if (bot === undefined || Option.isNone(threads)) return "en" as const;
+      return yield* chatLanguageOf(threads.value, bot.botThreadId).pipe(
+        Effect.orElseSucceed((): ChatLanguage => "en"),
+      );
+    });
+    yield* telegram.onCards({
+      prefix: AUTOPILOT_PREFIX,
+      tap: (data) => {
+        const accountKey = data.slice(AUTOPILOT_PREFIX.length);
+        return desk.pauseAutopilot(accountKey, true).pipe(
+          Effect.andThen(languageOf(accountKey)),
+          Effect.map((language) => PAUSED[language]),
+          Effect.catch((error) => Effect.succeed(error.message)),
+        );
+      },
+      replied: () => Effect.succeed(false),
+    });
+  }),
+);

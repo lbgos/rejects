@@ -89,6 +89,17 @@ export interface CardSink {
 }
 
 const CARD_PREFIX = "rp:";
+/** The digest's Pause autopilot button in the owner's Telegram chat: `ap:<accountKey>`. */
+export const AUTOPILOT_PREFIX = "ap:";
+const PAUSE_LABEL = {
+  en: "Pause autopilot",
+  uk: "Призупинити автопілот",
+  ru: "Приостановить автопилот",
+} as const;
+export const autopilotButton = (accountKey: string, language: ChatLanguage): CardButton => ({
+  text: PAUSE_LABEL[language],
+  data: `${AUTOPILOT_PREFIX}${accountKey}`,
+});
 
 export class Replies extends Context.Service<
   Replies,
@@ -134,6 +145,8 @@ export class Replies extends Context.Service<
     readonly tap: (data: string) => Effect.Effect<string | undefined>;
     /** The owner's reply to a card replaces its draft; false when it is not an open card. */
     readonly revise: (cardMessageId: number, text: string) => Effect.Effect<boolean>;
+    /** A message with buttons in the owner's Telegram chat, when it is linked. */
+    readonly notice: (text: string, buttons: ReadonlyArray<CardButton>) => Effect.Effect<void>;
   }
 >()("t3/telegramDesk/Replies") {}
 
@@ -305,6 +318,32 @@ const cardText = (reply: TgReply, language: ChatLanguage): string => {
     TG_REPLY_MAX_LENGTH,
   );
 };
+
+const DIGEST = {
+  head: {
+    en: "Autopilot, last 24 hours: {sent} sent, {held} left to you.",
+    uk: "Автопілот за добу: надіслано {sent}, залишено вам {held}.",
+    ru: "Автопилот за сутки: отправлено {sent}, оставлено вам {held}.",
+  },
+  offline: {
+    en: "{count} of them because the safety check was offline.",
+    uk: "Із них через недоступну перевірку безпеки: {count}.",
+    ru: "Из них из-за недоступной проверки безопасности: {count}.",
+  },
+} as const;
+const DIGEST_HELD_LINES = 8;
+
+/** The autopilot lines of the morning digest: a template filled by code, no model. */
+export const autopilotDigest = (day: AutopilotDay, language: ChatLanguage): string =>
+  [
+    DIGEST.head[language].replace("{sent}", String(day.sent)).replace("{held}", String(day.held)),
+    ...(day.offline > 0
+      ? [DIGEST.offline[language].replace("{count}", String(day.offline))]
+      : []),
+    ...day.heldCards
+      .slice(-DIGEST_HELD_LINES)
+      .map((card) => `• ${clip(card.chatTitle, 60)}: ${HELD[card.held][language]}`),
+  ].join("\n");
 
 const cardButtons = (
   reply: Pick<TgReply, "id" | "draft">,
@@ -814,6 +853,10 @@ const make = Effect.gen(function* () {
         Effect.as(undefined),
         Effect.catch((error) => Effect.succeed(error.message)),
       );
+    }),
+    notice: Effect.fn("Replies.notice")(function* (text, buttons) {
+      if (sink === undefined) return;
+      yield* sink.send(clip(text, TG_REPLY_MAX_LENGTH), buttons).pipe(Effect.ignore({ log: true }));
     }),
     revise: Effect.fn("Replies.revise")(function* (cardMessageId, text) {
       const revised = yield* sql<{ readonly id: string }>`

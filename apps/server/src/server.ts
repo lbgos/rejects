@@ -935,6 +935,7 @@ const layerMakeRoutesBase = Layer.mergeAll(
   layerExtensionRoutes,
   Layer.effectDiscard(Telegram.Telegram.pipe(Effect.flatMap((telegram) => telegram.start()))),
   Replies.telegramCards,
+  TelegramDesk.autopilotCards,
 ).pipe(
   Layer.provide(Layer.merge(BotSetup.layer, BotAdmin.layer)),
   Layer.provideMerge(BotFiles.layer),

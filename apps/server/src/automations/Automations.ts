@@ -8,17 +8,23 @@ import {
   SCHEDULED_TASK_MISSED_RUN,
   type ScheduledTask,
   ScheduledTaskId,
+  type TgAccount,
   type ThreadId,
   isConnectionKind,
   scheduledTaskThreadMode,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as BotStore from "../bots/BotStore.ts";
 import * as Connections from "../connections/Connections.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import { type AutopilotDay, Replies } from "../telegramDesk/Replies.ts";
+import { TelegramDesk } from "../telegramDesk/TelegramDesk.ts";
 
 export class AutomationsError extends Schema.TaggedError<AutomationsError>()("AutomationsError", {
   message: Schema.String,
@@ -102,6 +108,40 @@ export function watchRow(view: ConnectionView): Automation | null {
   };
 }
 
+/**
+ * Autopilot on a desk account, once it was ever given an end: active until then, paused while the
+ * owner holds it, done after. Its end is the row's `expiresAt`.
+ */
+export function deskRow(
+  account: TgAccount,
+  day: Pick<AutopilotDay, "sent" | "held" | "offline">,
+  now: number,
+): Automation | null {
+  const pilot = account.autopilot;
+  if (pilot === null || pilot.until === null) return null;
+  const status = now >= Date.parse(pilot.until) ? "done" : pilot.paused ? "paused" : "active";
+  return {
+    id: `desk:${account.key}`,
+    kind: "desk",
+    title: account.name,
+    botThreadId: account.botThreadId,
+    prompt: null,
+    schedule: null,
+    connection: null,
+    status,
+    pausedBy: status === "paused" ? "user" : null,
+    nextRunAt: null,
+    lastRunAt: null,
+    lastOutcome: null,
+    lastOutput: null,
+    lastError: account.error,
+    lastThreadId: null,
+    expiresAt: pilot.until,
+    running: false,
+    desk: { sent: day.sent, held: day.held, offline: day.offline },
+  };
+}
+
 export class Automations extends Context.Service<
   Automations,
   {
@@ -117,8 +157,23 @@ const make = Effect.gen(function* () {
   const tasks = yield* ScheduledTaskService.ScheduledTaskService;
   const connections = yield* Connections.Connections;
   const bots = yield* BotStore.BotStore;
+  const desk = yield* Effect.serviceOption(TelegramDesk);
+  const replies = yield* Effect.serviceOption(Replies);
   const fail = (error: { readonly message: string }) =>
     new AutomationsError({ message: error.message });
+
+  const deskRows = Effect.gen(function* () {
+    if (Option.isNone(desk) || Option.isNone(replies)) return [];
+    const now = yield* Clock.currentTimeMillis;
+    const since = DateTime.formatIso(DateTime.makeUnsafe(now - 86_400_000));
+    const accounts = (yield* desk.value.state).accounts;
+    return yield* Effect.forEach(accounts, (account) =>
+      replies.value.autopilotDay(account.key, since).pipe(
+        Effect.orElseSucceed(() => ({ sent: 0, held: 0, offline: 0 })),
+        Effect.map((day) => deskRow(account, day, now)),
+      ),
+    ).pipe(Effect.map((rows) => rows.filter((row) => row !== null)));
+  });
 
   const list = Effect.gen(function* () {
     const listed = yield* tasks.list().pipe(Effect.mapError(fail));
@@ -144,7 +199,7 @@ const make = Effect.gen(function* () {
       const row = watchRow(view);
       return row === null ? [] : [row];
     });
-    return { automations: [...schedules, ...watchers] };
+    return { automations: [...schedules, ...watchers, ...(yield* deskRows)] };
   }).pipe(Effect.withSpan("Automations.list"));
 
   const act = Effect.fn("Automations.act")(function* (input: {
@@ -173,6 +228,17 @@ const make = Effect.gen(function* () {
         return yield* new AutomationsError({ message: "A watcher checks on its own." });
       return yield* connections
         .settings({ kind: key, watch: input.action === "resume" })
+        .pipe(Effect.mapError(fail));
+    }
+    if (separator > 0 && owner === "desk" && Option.isSome(desk)) {
+      if (input.action === "delete")
+        return yield* new AutomationsError({
+          message: "End autopilot on the account's Telegram page.",
+        });
+      if (input.action === "run")
+        return yield* new AutomationsError({ message: "Autopilot answers on its own." });
+      return yield* desk.value
+        .pauseAutopilot(key, input.action === "pause")
         .pipe(Effect.mapError(fail));
     }
     return yield* new AutomationsError({ message: "That automation does not exist." });
