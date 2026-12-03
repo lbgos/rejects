@@ -49,6 +49,11 @@ describe("takeSend", () => {
       wait: MIDNIGHT_S,
     },
     {
+      name: "a holding reply after 100 autopilot ones",
+      fields: { actor: "hold" as const, day: day({ total: 100, auto: 100 }) },
+      wait: MIDNIGHT_S,
+    },
+    {
       name: "a user send after 100 autopilot ones",
       fields: { day: day({ total: 100, auto: 100 }) },
       wait: null,
@@ -84,6 +89,7 @@ describe("sendTextRefusal", () => {
     { text: "Розклад тут: https://sadok.ua/plan", actor: "auto" as const, refused: /link/ },
     { text: "Напишіть @buhgalter_sadok", actor: "auto" as const, refused: /mention/ },
     { text: "Пишіть на sadok.com.ua", actor: "auto" as const, refused: /link/ },
+    { text: "Напишіть @buhgalter_sadok", actor: "hold" as const, refused: /mention/ },
   ])("$actor: $text", ({ text, actor, refused }) => {
     const result = sendTextRefusal(text, actor);
     if (refused === undefined) expect(result).toBeUndefined();

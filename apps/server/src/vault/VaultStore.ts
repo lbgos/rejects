@@ -130,6 +130,19 @@ const TelegramAccount = Schema.Struct({
   answeredId: Schema.Record(Schema.String, Schema.Int).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /** Autopilot answers in Auto chats while `until` is ahead and it is not paused. */
+  autopilot: Schema.Struct({
+    until: Schema.NullOr(Schema.Number),
+    paused: Schema.Boolean,
+    holding: Schema.String,
+    fallbackMinutes: Schema.Int,
+    /** Per chat, when the holding reply last went out there. */
+    heldAt: Schema.Record(Schema.String, Schema.Number),
+  }).pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed({ until: null, paused: false, holding: "", fallbackMinutes: 180, heldAt: {} }),
+    ),
+  ),
 });
 export type TelegramAccount = typeof TelegramAccount.Type;
 /** `owners` keeps every user id ever confirmed, so the owner's messages stay theirs after a disconnect. */
