@@ -29,7 +29,7 @@ type SendAnswer =
       readonly peerFlood: boolean;
       readonly outcome?: "answered" | "unconfirmed" | "delivered" | null;
       readonly delivered?: string | null;
-      readonly gap?: boolean;
+      readonly brief?: boolean;
     }
   | "unavailable"
   | { readonly refused: string };
@@ -402,14 +402,16 @@ describe("Replies", () => {
       yield* replies.decide({ id: answered.id, action: "send" });
       yield* replies.tick;
       yield* TestClock.adjust("3 hours");
-      // Paused: nothing yet. Then a spacing ceiling and a vault restart are both tried again.
+      // Paused: nothing yet. Then a vault that is down, then still connecting, is tried again.
       vault.autopilot.paused = true;
       yield* replies.tick;
       vault.autopilot.paused = false;
-      vault.answers.push(
-        { messageId: null, retryAfter: 5, peerFlood: false, gap: true },
-        "unavailable",
-      );
+      vault.answers.push("unavailable", {
+        messageId: null,
+        retryAfter: 5,
+        peerFlood: false,
+        brief: true,
+      });
       yield* replies.tick;
       yield* replies.tick;
       yield* TestClock.adjust("5 seconds");
@@ -432,20 +434,27 @@ describe("Replies", () => {
         [shown?.status, shown?.holdingAt],
         ["pending", iso(NOW + 3 * 3_600_000 + 5_000)],
       );
-      // A refusal that will not change, such as one a day per chat, is not asked again.
+      // A refusal that will not change, a day cap or a flood is not asked again.
       const refused = yield* replies.create(
         card(PARENTS, { replyTo: 43, held: "veto", fallbackAt: iso(NOW) }),
       );
-      vault.answers.push({ refused: "The holding reply already went out in this chat today." });
+      const capped = yield* replies.create(
+        card(OKSANA, { replyTo: 44, held: "veto", fallbackAt: iso(NOW) }),
+      );
+      vault.answers.push(
+        { refused: "The holding reply already went out in this chat today." },
+        { messageId: null, retryAfter: 60, peerFlood: false },
+      );
       yield* replies.tick;
+      yield* TestClock.adjust("2 minutes");
       yield* replies.tick;
-      assert.strictEqual(holds(refused.id).length, 1);
+      assert.deepStrictEqual([holds(refused.id).length, holds(capped.id).length], [1, 1]);
     }));
 
-  test("a spacing ceiling holds an autopilot send until it may go; a day cap or the 2 h limit makes a card", () =>
+  test("a brief wait holds a send until it may go; for autopilot a day cap or the 2 h limit makes a card", () =>
     Effect.gen(function* () {
       const { vault, replies } = yield* setup;
-      vault.answers.push({ messageId: null, retryAfter: 5, peerFlood: false, gap: true });
+      vault.answers.push({ messageId: null, retryAfter: 5, peerFlood: false, brief: true });
       const spaced = yield* replies.auto(card(OKSANA));
       assert.strictEqual(spaced.status, "sending");
       yield* replies.tick;
@@ -458,11 +467,24 @@ describe("Replies", () => {
       assert.strictEqual(vault.sends.filter((send) => send.key === spaced.id).length, 2);
       vault.answers.push({ messageId: null, retryAfter: 3_600, peerFlood: false });
       const capped = yield* replies.auto(card(PARENTS, { replyTo: 41 }));
-      vault.answers.push({ messageId: null, retryAfter: 7_200, peerFlood: false, gap: true });
+      vault.answers.push({ messageId: null, retryAfter: 7_200, peerFlood: false, brief: true });
       const late = yield* replies.auto(card(OKSANA, { replyTo: 42 }));
       assert.deepStrictEqual(
         [capped.status, capped.held, late.status, late.held],
         ["pending", "limit", "pending", "limit"],
+      );
+      // Her own send waits out a brief wait too, such as the vault reconnecting after a restart.
+      const hers = yield* replies.create(card(PARENTS, { replyTo: 45 }));
+      vault.answers.push({ messageId: null, retryAfter: 15, peerFlood: false, brief: true });
+      assert.strictEqual(
+        (yield* replies.decide({ id: hers.id, action: "send" })).status,
+        "sending",
+      );
+      yield* TestClock.adjust("15 seconds");
+      yield* replies.tick;
+      assert.strictEqual(
+        (yield* replies.list(BOT)).find((reply) => reply.id === hers.id)?.status,
+        "sent",
       );
     }));
 

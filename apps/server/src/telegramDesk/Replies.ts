@@ -561,11 +561,12 @@ const make = Effect.gen(function* () {
       `;
       return;
     }
-    // Only the 5 s or 20 s spacing held an autopilot send: it waits and goes out with the same
-    // key, while the parent's message is still young enough for autopilot.
-    if (row.actor === "auto" && sent.gap === true && sent.retryAfter !== null) {
+    // A brief wait, the spacing or the vault reconnecting after a restart: the send goes out with
+    // the same key once it may, while the message is still young enough for whoever sends it.
+    if (sent.brief === true && sent.retryAfter !== null) {
       const retryAt = Date.parse(at) + sent.retryAfter * 1000;
-      if (retryAt < Date.parse(row.windowEndsAt) - WINDOW_MS + AUTO_AGE_MS) {
+      const window = Date.parse(row.windowEndsAt);
+      if (retryAt < (row.actor === "auto" ? window - WINDOW_MS + AUTO_AGE_MS : window)) {
         yield* sql`
           UPDATE bot_replies SET retry_at = ${iso(retryAt)}
           WHERE id = ${row.id} AND status = 'sending'
@@ -751,8 +752,11 @@ const make = Effect.gen(function* () {
       const sent = result.success;
       if (sent.messageId !== null)
         yield* sql`UPDATE bot_replies SET holding_at = ${iso(at)} WHERE id = ${row.id}`;
-      else if (sent.outcome === "answered") yield* giveUp(row);
-      else yield* later(row, (sent.retryAfter ?? 60) * 1000);
+      // A brief wait, or a send that may have landed (the key makes a retry safe), is tried again;
+      // her answer, a day cap or a flood ends it.
+      else if (sent.brief === true || sent.outcome === "unconfirmed")
+        yield* later(row, (sent.retryAfter ?? 60) * 1000);
+      else yield* giveUp(row);
     }
   });
 
