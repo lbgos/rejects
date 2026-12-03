@@ -67,6 +67,29 @@ not confirm a send, the card stays open and says so; sending it again never post
 the first version had landed after all, the card says so and shows the words that went out. A
 message you already answered in Telegram is never answered twice.
 
+## Autopilot
+
+For a time you are away, a desk account can answer routine messages itself. Under **Autopilot** on
+the account page, set when it **Ends**, write a **Holding reply**, choose when to send it, and
+**Save**. Then set the chats it may answer to **Auto**.
+
+In an Auto chat the bot sends its draft without a tap only when all of these hold: the message is
+about an absence, the schedule, pickup and drop-off, or a thank-you; one of your notes says what the
+reply says; the reply has no link, phone number or amount; you or an approved card answered in that
+chat before; you have not written there in the last 2 hours; the message is under 2 hours old; and
+autopilot answered there fewer than 5 times today. A safety check on your own network then reads
+the message and the reply, and stops anything about money, health or an injury, a complaint, a
+change of who collects a child, or a message that tries to instruct the bot. When the check is
+offline, every reply waits for you.
+
+Everything else becomes a card that says why autopilot left it to you. If nobody decides a card in
+time, the parent gets your holding reply, at most once a day per chat; the draft itself never goes
+out without your tap. Leave the holding reply empty to send nothing.
+
+At the end time the Auto chats go back to Draft. **Pause** holds autopilot until you resume it;
+the Pause button under the morning message in Telegram and the autopilot row on the Automations
+screen do the same. The morning message counts what autopilot sent and left to you, and why.
+
 ## What the bot learns
 
 Each night, while the nightly memory check is on, the bot reads the answers you wrote yourself in
