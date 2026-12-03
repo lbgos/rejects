@@ -142,6 +142,7 @@ function TelegramChatPicker({
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
+  const [now] = useState(() => Date.now());
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the account's chat list from the vault
   useEffect(() => {
@@ -245,7 +246,7 @@ function TelegramChatPicker({
   );
   // Auto is offered while autopilot has an end ahead; the vault refuses it otherwise.
   const until = account.autopilot?.until ?? null;
-  const autopilot = until !== null && Date.parse(until) > Date.now();
+  const autopilot = until !== null && Date.parse(until) > now;
   const groups = group("group");
   const channels = group("channel");
   const dms = group("dm");

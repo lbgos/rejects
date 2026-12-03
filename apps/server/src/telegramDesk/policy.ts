@@ -9,7 +9,7 @@ const HOUR_MS = 3_600_000;
 /** The vault's own limits for autopilot, checked here so the card can say why. */
 const REPLY_AGE_MS = 2 * HOUR_MS;
 const OWNER_QUIET_MS = 2 * HOUR_MS;
-export const AUTO_PER_CHAT_DAY = 5;
+const AUTO_PER_CHAT_DAY = 5;
 const ROUTINE: ReadonlySet<InboundOutput["topic"]> = new Set([
   "absence",
   "schedule",
