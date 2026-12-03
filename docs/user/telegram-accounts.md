@@ -63,7 +63,7 @@ chat, when the chat moves to another account, or 48 hours after the parent's mes
 holds a link, an @mention or a long number that is not in your notes; when the bot would need one,
 the card has no draft and you write the reply. Telegram limits how often an account may write: a
 card held by those limits says until when, and **Send** works again after that. When Telegram does
-not confirm a send, the card stays open and says so: look in the chat before you send it again. A
+not confirm a send, the card stays open and says so; sending it again never posts a second copy. A
 message you already answered in Telegram is never answered twice.
 
 ## What the bot learns

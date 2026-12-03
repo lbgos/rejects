@@ -91,9 +91,16 @@ export const localTime = (ms: number, zone: string) => {
   return { day: `${part("year")}-${part("month")}-${part("day")}`, hour: Number(part("hour")) };
 };
 
-/** The owner or the desk wrote after this message; ids only grow within a chat. */
+/**
+ * The message has an answer: the owner wrote after it (ids only grow within a chat), or a desk
+ * reply answered this very message.
+ */
 export const answeredSince = (recent: ReadonlyArray<StoredMessage>, messageId: number) =>
-  recent.some((message) => message.from !== "them" && message.messageId > messageId);
+  recent.some(
+    (message) =>
+      (message.from === "owner" && message.messageId > messageId) ||
+      (message.from === "desk" && message.replyTo === messageId),
+  );
 
 /** The owner's own notes, the only source a draft may take a link, mention or number from. */
 export const ownerNotes = Effect.fn("Inbound.ownerNotes")(function* (

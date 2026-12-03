@@ -292,7 +292,8 @@ const make = Effect.gen(function* () {
           .notify(botThreadId as ThreadId, text, { inChat: true })
           .pipe(Effect.ignore({ log: true }));
 
-  /** What the server stores for a sent reply: the owner's words when she edited it, else the desk's. */
+  /** A sent reply as the server stores it: hers when she edited it, else the desk's; `reply_to` is
+   * the message it answered, quoted or not, so later cards know which message it answered. */
   const recordSent = (
     row: ReplyRow,
     messageId: number,
@@ -306,7 +307,7 @@ const make = Effect.gen(function* () {
       VALUES (${row.accountKey}, ${row.chatId}, ${messageId}, ${row.botThreadId}, ${at},
         ${edited ? "owner" : "desk"}, 0, '', ${text}, NULL, ${row.replyTo}, 0, 0)
       ON CONFLICT (account_key, chat_id, message_id, bot_thread_id) DO UPDATE SET
-        sender = excluded.sender
+        sender = excluded.sender, reply_to = excluded.reply_to
     `;
 
   /** One vault send for a row already marked `sending`; its id is the send key. */
@@ -368,7 +369,7 @@ const make = Effect.gen(function* () {
       sent.outcome === "unconfirmed" ? null : iso(Date.parse(at) + (sent.retryAfter ?? 60) * 1000);
     const error =
       sent.outcome === "unconfirmed"
-        ? "Telegram did not confirm the send. Look in the chat before you send it again."
+        ? "Telegram did not confirm the send. Sending again never posts a second copy."
         : sent.peerFlood
           ? "Telegram limited this account's messages for a day."
           : "Telegram's limits hold this reply for now.";

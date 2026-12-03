@@ -113,13 +113,20 @@ const TelegramAccount = Schema.Struct({
   /** Per chat, the last messages the vault sent and the send key of each. */
   sent: Schema.Record(
     Schema.String,
-    Schema.Array(Schema.Struct({ id: Schema.Int, key: Schema.String })),
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.Int,
+        key: Schema.String,
+        /** The message it answered; a desk reply answers that message and no other. */
+        to: Schema.NullOr(Schema.Int).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+      }),
+    ),
   ).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   /** Per chat, when the owner last wrote there. */
   ownerAt: Schema.Record(Schema.String, Schema.Number).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
-  /** Per chat, the newest message id the owner or the desk wrote: everything before is answered. */
+  /** Per chat, the newest message id the owner wrote: she answered everything before it. */
   answeredId: Schema.Record(Schema.String, Schema.Int).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),

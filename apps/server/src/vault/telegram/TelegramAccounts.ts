@@ -1037,12 +1037,11 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
         peerFlood: false,
         outcome,
       });
-      // Message ids only grow within a chat, so a newer owner or desk message answered `replyTo`.
+      // Message ids only grow within a chat: the owner's newer message answered everything before
+      // it, while a desk reply answered only the message it replied to.
       const answered = (account: TelegramAccount) =>
-        Math.max(
-          account.answeredId[id] ?? 0,
-          ...(account.sent[id] ?? []).map((entry) => entry.id),
-        ) > input.replyTo;
+        (account.answeredId[id] ?? 0) > input.replyTo ||
+        (account.sent[id] ?? []).some((entry) => entry.to === input.replyTo);
       return yield* lock.withPermit(
         Effect.gen(function* () {
           const account = yield* readable(key);
@@ -1111,31 +1110,8 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
             return yield* fail("This chat moved or changed mode.");
           if (answered(after)) return stopped("answered");
           const flight = `${key}:${id}`;
-          inFlight.set(flight, input.text);
-          return yield* Effect.gen(function* () {
-            const sent = yield* call(() =>
-              client.sendText(
-                input.chatId,
-                input.text,
-                chat.kind === "group" ? input.replyTo : null,
-              ),
-            ).pipe(Effect.result);
+          const record = Effect.fn("TelegramAccounts.recordSend")(function* (messageId: number) {
             const sentAt = yield* Clock.currentTimeMillis;
-            if (sent._tag === "Failure") {
-              const fault = sent.failure;
-              if (fault.kind === "peer_flood") {
-                yield* editAccount(key, (current) => ({
-                  ...current,
-                  sendBlockedUntil: sentAt + PEER_FLOOD_MS,
-                }));
-                return { ...later(PEER_FLOOD_MS), peerFlood: true } satisfies TgSendResult;
-              }
-              // A flood or slow-mode wait: the caller decides, nothing here retries.
-              if (fault.kind === "flood") return later(fault.seconds * 1000);
-              // No retry here: if it landed, its own update marks the chat answered.
-              if (fault.kind === "failed") return stopped("unconfirmed");
-              return yield* faultError(key, fault);
-            }
             lastSendAt.set(key, sentAt);
             chatSendAt.set(flight, sentAt);
             yield* editAccount(key, (current) => ({
@@ -1143,23 +1119,65 @@ export const make = Effect.fn("TelegramAccounts.make")(function* (options: {
               sendDay: taken.state,
               sent: {
                 ...current.sent,
-                [id]: [...(current.sent[id] ?? []), { id: sent.success, key: input.key }].slice(
-                  -SENT_IDS_KEPT,
-                ),
-              },
-              answeredId: {
-                ...current.answeredId,
-                [id]: Math.max(current.answeredId[id] ?? 0, sent.success),
+                [id]: [
+                  ...(current.sent[id] ?? []),
+                  { id: messageId, key: input.key, to: input.replyTo },
+                ].slice(-SENT_IDS_KEPT),
               },
             }));
             return {
-              messageId: sent.success,
+              messageId,
               retryAfter: null,
               peerFlood: false,
               outcome: null,
             } satisfies TgSendResult;
-            // Until its id is saved, the message's own update is known by its text.
-          }).pipe(Effect.ensuring(Effect.sync(() => inFlight.delete(flight))));
+          });
+          inFlight.set(flight, input.text);
+          let unconfirmed = false;
+          return yield* Effect.gen(function* () {
+            const sent = yield* call(() =>
+              client.sendText(
+                input.chatId,
+                input.text,
+                chat.kind === "group" ? input.replyTo : null,
+                input.key,
+              ),
+            ).pipe(Effect.result);
+            if (sent._tag === "Success") return yield* record(sent.success);
+            const fault = sent.failure;
+            if (fault.kind === "peer_flood") {
+              const at = yield* Clock.currentTimeMillis;
+              yield* editAccount(key, (current) => ({
+                ...current,
+                sendBlockedUntil: at + PEER_FLOOD_MS,
+              }));
+              return { ...later(PEER_FLOOD_MS), peerFlood: true } satisfies TgSendResult;
+            }
+            // A flood or slow-mode wait: the caller decides, nothing here retries.
+            if (fault.kind === "flood") return later(fault.seconds * 1000);
+            // The send's random id comes from its key: an earlier attempt landed. Take its id
+            // from the chat, or close the card if it cannot be found.
+            if (fault.kind === "duplicate") {
+              const recent = yield* call(() => client.history(input.chatId, { limit: 20 })).pipe(
+                Effect.orElseSucceed(() => []),
+              );
+              const landed = recent
+                .filter(
+                  (message) =>
+                    message.outgoing &&
+                    message.messageId > input.replyTo &&
+                    message.text.trim() === input.text.trim(),
+                )
+                .map((message) => message.messageId);
+              return landed.length > 0 ? yield* record(Math.max(...landed)) : stopped("answered");
+            }
+            if (fault.kind === "failed") {
+              // It may have landed: its update still reads as desk, and a retry reuses the id.
+              unconfirmed = true;
+              return stopped("unconfirmed");
+            }
+            return yield* faultError(key, fault);
+          }).pipe(Effect.ensuring(Effect.sync(() => unconfirmed || inFlight.delete(flight))));
         }),
       );
     }),
