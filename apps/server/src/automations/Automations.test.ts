@@ -163,15 +163,29 @@ it.each([
   ["paused by her", deskAccount(pilot("2027-01-20T10:00:00.000Z", true)), ["paused", "user"]],
   ["ended exactly now", deskAccount(pilot("2026-12-03T09:00:00.000Z")), ["done", null]],
 ] as const)("a desk row: %s", (_name, account, expected) => {
-  const row = deskRow(account, { sent: 4, held: 2, offline: 1 }, NOW);
+  const row = deskRow(
+    account,
+    { sent: 4, held: 2, offline: 1, heldCards: [{ chatTitle: "Оксана", held: "offline" }] },
+    NOW,
+    "en",
+  );
   assert.deepEqual<ReadonlyArray<string | null> | null>(
     row && [row.status, row.pausedBy],
     expected,
   );
+  // The digest's own lines, as spec §3 asks for the row's last output.
   if (row !== null)
     assert.deepEqual(
-      [row.expiresAt, row.desk],
-      [account.autopilot?.until, { sent: 4, held: 2, offline: 1 }],
+      [row.expiresAt, row.desk, row.lastOutput],
+      [
+        account.autopilot?.until,
+        { sent: 4, held: 2, offline: 1 },
+        [
+          "Autopilot, last 24 hours: 4 sent, 2 left to you.",
+          "1 of them because the safety check was offline.",
+          "• Оксана: The safety check was offline.",
+        ].join("\n"),
+      ],
     );
 });
 

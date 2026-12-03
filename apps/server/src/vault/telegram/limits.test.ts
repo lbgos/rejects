@@ -68,6 +68,15 @@ describe("takeSend", () => {
     expect(taken.ok ? null : Math.ceil(taken.retryAfterMs / 1_000)).toBe(wait);
   });
 
+  it("marks the two spacing waits, and only them, as a gap", () => {
+    const gap = (taken: ReturnType<typeof send>) => (taken.ok ? null : taken.gap);
+    expect([
+      gap(send({ lastAt: NOON - 1_000 })),
+      gap(send({ chatLastAt: NOON - 1_000 })),
+      gap(send({ day: day({ total: 150 }) })),
+    ]).toEqual([true, true, false]);
+  });
+
   it("counts the send it allows", () => {
     const taken = send({ actor: "auto", day: day({ total: 3, auto: 1, chats: { "-100": 2 } }) });
     expect(taken.ok && taken.state).toEqual({

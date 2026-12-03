@@ -34,6 +34,7 @@ type SendAnswer =
       readonly peerFlood: boolean;
       readonly outcome?: "answered" | "unconfirmed" | "delivered" | null;
       readonly delivered?: string | null;
+      readonly gap?: boolean;
     }
   | "unavailable"
   | { readonly refused: string };
@@ -396,34 +397,75 @@ describe("Replies", () => {
     );
   });
 
-  test("a card nobody decided gets her holding reply once, never the draft", () =>
+  test("her holding reply goes out once a card waits past its time, retried until the vault takes it, never after her answer", () =>
     Effect.gen(function* () {
       const { vault, replies } = yield* setup;
       const fallbackAt = iso(NOW + 3 * 3_600_000);
       const waiting = yield* replies.create(card(OKSANA, { held: "offline", fallbackAt }));
+      // She answered before its time: that parent gets no holding reply.
+      const answered = yield* replies.create(card(PARENTS, { held: "veto", fallbackAt }));
+      yield* replies.decide({ id: answered.id, action: "send" });
       yield* replies.tick;
       yield* TestClock.adjust("3 hours");
-      // A paused autopilot sends nothing, and the card is not tried again.
+      // Paused: nothing yet. Then a spacing ceiling and a vault restart are both tried again.
       vault.autopilot.paused = true;
-      yield* replies.create(card(PARENTS, { held: "veto", fallbackAt }));
       yield* replies.tick;
       vault.autopilot.paused = false;
-      yield* replies.tick;
-      assert.deepStrictEqual(vault.sends, []);
-      const later = yield* replies.create(
-        card(OKSANA, { replyTo: 42, held: "veto", fallbackAt: iso(NOW + 4 * 3_600_000) }),
-      );
-      yield* TestClock.adjust("1 hour");
+      vault.answers.push({ messageId: null, retryAfter: 5, peerFlood: false, gap: true }, "unavailable");
       yield* replies.tick;
       yield* replies.tick;
+      yield* TestClock.adjust("5 seconds");
+      yield* replies.tick;
+      yield* replies.tick;
+      yield* replies.tick;
+      const holds = (key: string) =>
+        vault.sends.filter((send) => send.actor === "hold" && send.key === `hold:${key}`);
       assert.deepStrictEqual(
-        vault.sends.map((send) => [send.actor, send.text, send.key, send.replyTo]),
-        [["hold", HOLDING, `hold:${later.id}`, 42]],
+        holds(waiting.id).map((send) => [send.text, send.replyTo]),
+        [
+          [HOLDING, 40],
+          [HOLDING, 40],
+          [HOLDING, 40],
+        ],
       );
-      const listed = yield* replies.list(BOT);
-      const shown = listed.find((reply) => reply.id === later.id);
-      assert.deepStrictEqual([shown?.status, shown?.holdingAt], ["pending", iso(NOW + 4 * 3_600_000)]);
-      assert.strictEqual(listed.find((reply) => reply.id === waiting.id)?.status, "superseded");
+      assert.deepStrictEqual(holds(answered.id), []);
+      const shown = (yield* replies.list(BOT)).find((reply) => reply.id === waiting.id);
+      assert.deepStrictEqual(
+        [shown?.status, shown?.holdingAt],
+        ["pending", iso(NOW + 3 * 3_600_000 + 5_000)],
+      );
+      // A refusal that will not change, such as one a day per chat, is not asked again.
+      const refused = yield* replies.create(
+        card(PARENTS, { replyTo: 43, held: "veto", fallbackAt: iso(NOW) }),
+      );
+      vault.answers.push({ refused: "The holding reply already went out in this chat today." });
+      yield* replies.tick;
+      yield* replies.tick;
+      assert.strictEqual(holds(refused.id).length, 1);
+    }));
+
+  test("a spacing ceiling holds an autopilot send until it may go; a day cap or the 2 h limit makes a card", () =>
+    Effect.gen(function* () {
+      const { vault, replies } = yield* setup;
+      vault.answers.push({ messageId: null, retryAfter: 5, peerFlood: false, gap: true });
+      const spaced = yield* replies.auto(card(OKSANA));
+      assert.strictEqual(spaced.status, "sending");
+      yield* replies.tick;
+      yield* TestClock.adjust("5 seconds");
+      yield* replies.tick;
+      assert.strictEqual(
+        (yield* replies.list(BOT)).find((reply) => reply.id === spaced.id)?.status,
+        "sent",
+      );
+      assert.strictEqual(vault.sends.filter((send) => send.key === spaced.id).length, 2);
+      vault.answers.push({ messageId: null, retryAfter: 3_600, peerFlood: false });
+      const capped = yield* replies.auto(card(PARENTS, { replyTo: 41 }));
+      vault.answers.push({ messageId: null, retryAfter: 7_200, peerFlood: false, gap: true });
+      const late = yield* replies.auto(card(OKSANA, { replyTo: 42 }));
+      assert.deepStrictEqual(
+        [capped.status, capped.held, late.status, late.held],
+        ["pending", "limit", "pending", "limit"],
+      );
     }));
 
   test("a card's why holds no link, mention or long number, whoever wrote it", () =>

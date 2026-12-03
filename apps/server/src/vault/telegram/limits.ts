@@ -139,7 +139,8 @@ export const NO_AUTOPILOT = {
 
 /**
  * The send ceilings for one account: 5 s between sends, one per chat per 20 s, 20 a day in a
- * private chat and 10 in a group, 150 a day on the account with 100 of them autopilot.
+ * private chat and 10 in a group, 150 a day on the account with 100 of them autopilot. `gap`
+ * marks the two spacing waits, which pass on their own within seconds.
  */
 export const takeSend = (input: {
   readonly day: SendDay;
@@ -149,12 +150,12 @@ export const takeSend = (input: {
   readonly kind: "dm" | "group";
   readonly actor: TgActor;
   readonly now: number;
-}): Taken<SendDay> => {
+}): Taken<SendDay> & { readonly gap?: boolean } => {
   const { now } = input;
   if (input.lastAt !== null && now - input.lastAt < SEND_GAP_MS)
-    return { ok: false, retryAfterMs: SEND_GAP_MS - (now - input.lastAt) };
+    return { ok: false, retryAfterMs: SEND_GAP_MS - (now - input.lastAt), gap: true };
   if (input.chatLastAt !== null && now - input.chatLastAt < CHAT_SEND_GAP_MS)
-    return { ok: false, retryAfterMs: CHAT_SEND_GAP_MS - (now - input.chatLastAt) };
+    return { ok: false, retryAfterMs: CHAT_SEND_GAP_MS - (now - input.chatLastAt), gap: true };
   const date = dayOf(now);
   const day = input.day.date === date ? input.day : { ...NO_SENDS, date };
   const chat = day.chats[String(input.chatId)] ?? 0;
@@ -163,7 +164,7 @@ export const takeSend = (input: {
     day.total >= ACCOUNT_SENDS_PER_DAY ||
     (input.actor !== "user" && day.auto >= AUTO_SENDS_PER_DAY)
   )
-    return { ok: false, retryAfterMs: nextMidnight(now) - now };
+    return { ok: false, retryAfterMs: nextMidnight(now) - now, gap: false };
   return {
     ok: true,
     state: {

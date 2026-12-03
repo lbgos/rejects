@@ -36,6 +36,8 @@ export class RepliesError extends Schema.TaggedError<RepliesError>()("RepliesErr
 const WINDOW_MS = 48 * 3_600_000;
 /** A send the vault did not answer is asked again with the same key after this. */
 const RETRY_SENDING_MS = 60_000;
+/** The vault's limit on how old a message autopilot may answer. */
+const AUTO_AGE_MS = 2 * 3_600_000;
 const EXCERPT_CHARS = 300;
 const SEND_TIMEOUT_MS = 40_000;
 /** How long the account shows typing before a reply: 2 s plus 50 ms a character, at most 12 s. */
@@ -557,6 +559,18 @@ const make = Effect.gen(function* () {
       `;
       return;
     }
+    // Only the 5 s or 20 s spacing held an autopilot send: it waits and goes out with the same
+    // key, while the parent's message is still young enough for autopilot.
+    if (row.actor === "auto" && sent.gap === true && sent.retryAfter !== null) {
+      const retryAt = Date.parse(at) + sent.retryAfter * 1000;
+      if (retryAt < Date.parse(row.windowEndsAt) - WINDOW_MS + AUTO_AGE_MS) {
+        yield* sql`
+          UPDATE bot_replies SET retry_at = ${iso(retryAt)}
+          WHERE id = ${row.id} AND status = 'sending'
+        `;
+        return;
+      }
+    }
     // A ceiling, Telegram's wait or an unconfirmed send: the card opens again unless a newer one
     // took the chat. After an unconfirmed send she looks first; a landed one reads as answered.
     const retryAt =
@@ -699,12 +713,16 @@ const make = Effect.gen(function* () {
         AND fallback_at <= ${iso(at)}
     `;
     const pilots = new Map<string, Option.Option<Autopilot>>();
+    const later = (row: ReplyRow, ms: number) =>
+      sql`UPDATE bot_replies SET fallback_at = ${iso(at + ms)} WHERE id = ${row.id}`;
+    const giveUp = (row: ReplyRow) =>
+      sql`UPDATE bot_replies SET fallback_at = NULL WHERE id = ${row.id}`;
     for (const row of due) {
-      yield* sql`UPDATE bot_replies SET holding_at = ${iso(at)} WHERE id = ${row.id}`;
       if (!pilots.has(row.accountKey)) pilots.set(row.accountKey, yield* autopilot(row.accountKey));
       const pilot = pilots.get(row.accountKey) ?? Option.none();
+      // Paused, ended or unreadable: it waits, and goes out if autopilot runs again in time.
       if (Option.isNone(pilot) || !pilot.value.on || pilot.value.holding === "") continue;
-      yield* vault
+      const result = yield* vault
         .call(
           "/tg/send",
           {
@@ -719,11 +737,20 @@ const make = Effect.gen(function* () {
           TgSendResult,
           { timeoutMs: SEND_TIMEOUT_MS },
         )
-        .pipe(
-          Effect.catch((error) =>
-            Effect.logInfo("telegram holding reply not sent", { error: error.message }),
-          ),
-        );
+        .pipe(Effect.result);
+      // The key makes a retry return the same message; the vault sends one a day per chat and
+      // none once the message has an answer.
+      if (result._tag === "Failure") {
+        if (result.failure.unavailable) continue;
+        yield* Effect.logInfo("telegram holding reply refused", { error: result.failure.message });
+        yield* giveUp(row);
+        continue;
+      }
+      const sent = result.success;
+      if (sent.messageId !== null)
+        yield* sql`UPDATE bot_replies SET holding_at = ${iso(at)} WHERE id = ${row.id}`;
+      else if (sent.outcome === "answered") yield* giveUp(row);
+      else yield* later(row, (sent.retryAfter ?? 60) * 1000);
     }
   });
 
@@ -810,9 +837,11 @@ const make = Effect.gen(function* () {
         UPDATE bot_replies SET status = 'lapsed', decided_at = ${iso(at)}
         WHERE status = 'pending' AND window_ends_at <= ${iso(at)}
       `;
+      // A send the vault did not answer, or an autopilot send waiting out the spacing.
       const stuck = yield* sql<ReplyRow>`
         SELECT ${columns} FROM bot_replies
-        WHERE status = 'sending' AND decided_at <= ${iso(at - RETRY_SENDING_MS)}
+        WHERE status = 'sending' AND (retry_at <= ${iso(at)}
+          OR (retry_at IS NULL AND decided_at <= ${iso(at - RETRY_SENDING_MS)}))
       `;
       for (const row of stuck) {
         if (row.windowEndsAt <= iso(at)) {
@@ -822,7 +851,9 @@ const make = Effect.gen(function* () {
           `;
           continue;
         }
-        yield* sql`UPDATE bot_replies SET decided_at = ${iso(at)} WHERE id = ${row.id}`;
+        yield* sql`
+          UPDATE bot_replies SET decided_at = ${iso(at)}, retry_at = NULL WHERE id = ${row.id}
+        `;
         yield* deliver(row, row.sentText ?? row.draft);
       }
       yield* holdingReplies(at);

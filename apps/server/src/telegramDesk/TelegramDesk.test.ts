@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import { type CardHandler, Telegram } from "../telegram/Telegram.ts";
 import { ConnectionStore, parseConnectionsFile } from "../connections/ConnectionStore.ts";
 import * as Vault from "../connections/VaultClient.ts";
 import Migration093 from "../persistence/Migrations/093_TelegramDesk.ts";
@@ -494,4 +495,31 @@ describe("TelegramDesk bindings", () => {
         [[OTHER_BOT, 2]],
       );
     }));
+});
+
+describe("TelegramDesk autopilot cards", () => {
+  it.effect("the digest's Pause autopilot button pauses that account's autopilot", () =>
+    Effect.gen(function* () {
+      const handlers: Array<CardHandler> = [];
+      const paused: Array<readonly [string, boolean]> = [];
+      yield* Layer.build(Desk.autopilotCards).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.mock(Telegram)({
+              onCards: (handler) => Effect.sync(() => void handlers.push(handler)),
+            }),
+            Layer.mock(Desk.TelegramDesk)({
+              state: Effect.succeed({ available: true, apiSetAt: null, accounts: [], chats: [] }),
+              pauseAutopilot: (accountKey, pause) =>
+                Effect.sync(() => void paused.push([accountKey, pause])),
+            }),
+          ),
+        ),
+        Effect.scoped,
+      );
+      const tap = handlers.find((handler) => "ap:desk1".startsWith(handler.prefix))?.tap;
+      assert.strictEqual(yield* tap!("ap:desk1"), "Autopilot paused. Replies wait for you.");
+      assert.deepStrictEqual(paused, [["desk1", true]]);
+    }),
+  );
 });
