@@ -1,4 +1,5 @@
 import {
+  AUTOMATIONS_ENDPOINTS,
   CONNECTIONS_CALLBACK_PATH,
   CONNECTIONS_ENDPOINTS,
   CONNECTIONS_LINK_PATH,
@@ -7,6 +8,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as Automations from "../automations/Automations.ts";
 import { route } from "../bots/http.ts";
 import * as BotSecrets from "../secrets/BotSecrets.ts";
 import * as Accounts from "./Accounts.ts";
@@ -39,8 +41,11 @@ export const layer = Layer.unwrap(
     const mail = yield* MailAccounts.MailAccounts;
     const accounts = yield* Accounts.Accounts;
     const secrets = yield* BotSecrets.BotSecrets;
+    const automations = yield* Automations.Automations;
     const ok = () => ({});
     return Layer.mergeAll(
+      route(AUTOMATIONS_ENDPOINTS.list, () => automations.list),
+      route(AUTOMATIONS_ENDPOINTS.act, (input) => automations.act(input).pipe(Effect.map(ok))),
       route(CONNECTIONS_ENDPOINTS.state, () => connections.state),
       route(CONNECTIONS_ENDPOINTS.setField, (input) =>
         connections.setField(input).pipe(Effect.map(ok)),

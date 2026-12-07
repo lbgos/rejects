@@ -246,6 +246,8 @@ export class BotStore extends Context.Service<
       BotStoreError
     >;
     readonly previousWake: (id: ThreadId) => Effect.Effect<Wake | undefined>;
+    /** The newest kept wake of a schedule, so its last run can be opened. */
+    readonly lastWake: (taskId: string) => Effect.Effect<Wake | undefined>;
     readonly forgetWakes: (
       botThreadId: ThreadId,
     ) => Effect.Effect<readonly ThreadId[], BotStoreError>;
@@ -541,6 +543,15 @@ const make = Effect.gen(function* () {
           )
           .toSorted((a, b) => b.startedAt - a.startedAt)[0];
       }),
+    lastWake: (taskId) =>
+      Effect.sync(() =>
+        (state.wakes ?? [])
+          .filter((w) => w.taskId === taskId)
+          .reduce<Wake | undefined>(
+            (newest, w) => (newest === undefined || w.startedAt > newest.startedAt ? w : newest),
+            undefined,
+          ),
+      ),
     forgetWakes: (botThreadId) =>
       mutate(() =>
         Effect.gen(function* () {

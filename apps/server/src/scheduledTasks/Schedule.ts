@@ -16,8 +16,26 @@ export function scheduleTimeZone(zoneId: string | undefined): DateTime.TimeZone 
   return Option.getOrElse(named, DateTime.zoneMakeLocal);
 }
 
-/** Fixed times are wall-clock times in `timeZone`, whatever zone `from` or the host is in. */
+/**
+ * Fixed times are wall-clock times in `timeZone`, whatever zone `from` or the host is in. An
+ * occurrence after `expiresAt` is no occurrence.
+ */
 export function nextScheduledRunAt(
+  schedule: ScheduledTaskSchedule,
+  from: DateTime.DateTime,
+  timeZone: DateTime.TimeZone,
+  expiresAt?: string | null,
+): DateTime.DateTime | null {
+  const next = nextOccurrence(schedule, from, timeZone);
+  const end = expiresAt == null ? Option.none() : DateTime.make(expiresAt);
+  return next !== null &&
+    Option.isSome(end) &&
+    DateTime.toEpochMillis(next) > DateTime.toEpochMillis(end.value)
+    ? null
+    : next;
+}
+
+function nextOccurrence(
   schedule: ScheduledTaskSchedule,
   from: DateTime.DateTime,
   timeZone: DateTime.TimeZone,
@@ -80,6 +98,32 @@ export function isSameSchedule(a: ScheduledTaskSchedule, b: ScheduledTaskSchedul
 }
 
 const MISSED_FIXED_TIME_GRACE_MS = 10 * MINUTE_MS;
+
+/** A bare date ends with that day in `timeZone`; an instant is kept as it is, in UTC. */
+export function scheduleEndAt(expires: string, timeZone: DateTime.TimeZone): string {
+  const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(expires);
+  const end = date
+    ? DateTime.makeZonedUnsafe(
+        {
+          year: Number(date[1]),
+          month: Number(date[2]),
+          day: Number(date[3]),
+          hour: 23,
+          minute: 59,
+          second: 59,
+          millisecond: 999,
+        },
+        { timeZone, adjustForTimeZone: true },
+      )
+    : DateTime.makeUnsafe(expires);
+  return DateTime.formatIso(DateTime.toUtc(end));
+}
+
+/** Whether the task's end has passed at `now`. */
+export function hasExpired(expiresAt: string | null | undefined, now: DateTime.DateTime): boolean {
+  const end = expiresAt == null ? Option.none() : DateTime.make(expiresAt);
+  return Option.isSome(end) && DateTime.toEpochMillis(now) > DateTime.toEpochMillis(end.value);
+}
 
 export function isMissedFixedTimeRun(
   schedule: ScheduledTaskSchedule,

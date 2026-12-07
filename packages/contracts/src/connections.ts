@@ -146,9 +146,21 @@ export const ConnectionSettings = Schema.Struct({
 });
 export type ConnectionSettings = typeof ConnectionSettings.Type;
 
+/** The watcher's last poll: when it ran and why it failed, if it did. */
+export const ConnectionWatchState = Schema.Struct({
+  checkedAt: Schema.String,
+  error: Schema.NullOr(Schema.String),
+});
+export type ConnectionWatchState = typeof ConnectionWatchState.Type;
+
+/** How often the watcher polls a connection it watches. */
+export const CONNECTION_WATCH_EVERY_MS = 5 * 60_000;
+
 export const ConnectionView = Schema.Struct({
   ...VaultConnection.fields,
   ...ConnectionSettings.fields,
+  watchedAt: Schema.NullOr(Schema.String),
+  watchError: Schema.NullOr(Schema.String),
 });
 export type ConnectionView = typeof ConnectionView.Type;
 

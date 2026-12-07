@@ -1,5 +1,6 @@
 import * as BotStore from "../bots/BotStore.ts";
 import { wakeMessage } from "../bots/instructions.ts";
+import { wakeAnswer } from "../bots/segments.ts";
 import { chatLanguageOf } from "../bots/language.ts";
 import {
   CommandId,
@@ -29,6 +30,7 @@ import {
   type ScheduledTaskUpsertInput,
   managedPolicyDeniedMessage,
   SCHEDULED_TASK_MISSED_RUN,
+  SCHEDULED_TASK_OUTPUT_MAX,
   scheduledTaskThreadMode,
   managedRuntimeModeDenial,
 } from "@t3tools/contracts";
@@ -63,6 +65,7 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  hasExpired,
   isMissedFixedTimeRun,
   isSameSchedule,
   nextScheduledRunAt,
@@ -237,6 +240,8 @@ interface ScheduledTaskRow {
   readonly last_run_at: string | null;
   readonly last_run_status: string;
   readonly last_run_error: string | null;
+  readonly last_run_output: string | null;
+  readonly expires_at: string | null;
   readonly run_count: number;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
@@ -326,14 +331,14 @@ const UNSUCCESSFUL_RUN_ERRORS = {
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
 
 function nextRunAt(
-  task: Pick<ScheduledTask, "enabled" | "schedule">,
+  task: Pick<ScheduledTask, "enabled" | "schedule" | "expiresAt">,
   from: DateTime.DateTime,
   timeZone: DateTime.TimeZone,
 ): string | null {
   if (!task.enabled) return null;
   // Decoded intervals can overflow DateTime; unrepresentable occurrences have no next run.
   try {
-    const next = nextScheduledRunAt(task.schedule, from, timeZone);
+    const next = nextScheduledRunAt(task.schedule, from, timeZone, task.expiresAt);
     return next !== null && Number.isFinite(DateTime.toEpochMillis(next)) ? iso(next) : null;
   } catch {
     return null;
@@ -345,7 +350,7 @@ function nextRunAt(
  * (`lastRunAt`), so a manual run that began before its time does not use it up.
  */
 function nextRunAfterRun(
-  task: Pick<ScheduledTask, "enabled" | "schedule" | "lastRunAt">,
+  task: Pick<ScheduledTask, "enabled" | "schedule" | "lastRunAt" | "expiresAt">,
   now: DateTime.DateTime,
   timeZone: DateTime.TimeZone,
 ): string | null {
@@ -424,6 +429,8 @@ const decodeRow = Effect.fnUntraced(
       lastRunAt: row.last_run_at,
       lastRunStatus: row.last_run_status,
       lastRunError: row.last_run_error,
+      lastRunOutput: row.last_run_output,
+      expiresAt: row.expires_at,
       runCount: row.run_count,
       ...(webhook === undefined ? {} : { webhook }),
     });
@@ -554,6 +561,8 @@ export const layer = Layer.effect(
         last_run_at,
         last_run_status,
         last_run_error,
+        last_run_output,
+        expires_at,
         run_count,
         webhook_token,
         webhook_secret
@@ -596,6 +605,8 @@ export const layer = Layer.effect(
         last_run_at,
         last_run_status,
         last_run_error,
+        last_run_output,
+        expires_at,
         run_count,
         webhook_token,
         webhook_secret
@@ -674,6 +685,8 @@ export const layer = Layer.effect(
           last_run_at,
           last_run_status,
           last_run_error,
+          last_run_output,
+          expires_at,
           run_count,
           webhook_token,
           webhook_secret
@@ -699,6 +712,8 @@ export const layer = Layer.effect(
           ${task.lastRunAt},
           ${task.lastRunStatus},
           ${task.lastRunError},
+          ${task.lastRunOutput ?? null},
+          ${task.expiresAt ?? null},
           ${task.runCount},
           ${webhook.token},
           ${webhook.secret}
@@ -725,6 +740,7 @@ export const layer = Layer.effect(
           interaction_mode = excluded.interaction_mode,
           creation_source = excluded.creation_source,
           updated_at = excluded.updated_at,
+          expires_at = excluded.expires_at,
           -- Keep a next_run_at that a finishing run moved during this save, unless
           -- another edit changed the schedule or enabled state meanwhile.
           next_run_at = CASE
@@ -779,7 +795,8 @@ export const layer = Layer.effect(
             last_run_at = ${startedAtIso},
             last_run_webhook_delivery_id = ${webhookDeliveryId ?? null},
             last_run_status = 'running',
-            last_run_error = NULL
+            last_run_error = NULL,
+            last_run_output = NULL
         WHERE task_id = ${id}
         RETURNING task_id
       `.pipe(
@@ -894,8 +911,8 @@ export const layer = Layer.effect(
     );
 
     // A dispatch is recorded once the message is accepted; the provider can still
-    // reject the turn after that, so follow the run and record its failure.
-    const recordRunFailure = Effect.fn("ScheduledTaskService.recordRunFailure")(function* (
+    // reject the turn after that, so follow the run and record its failure, or its reply.
+    const recordRunOutcome = Effect.fn("ScheduledTaskService.recordRunOutcome")(function* (
       taskId: ScheduledTaskId,
       startedAtIso: string,
       threadId: ThreadId,
@@ -912,12 +929,25 @@ export const layer = Layer.effect(
         runId: dispatched.id,
         timeoutMs: RUN_OUTCOME_WAIT_MS,
       });
-      if (
-        run === null ||
-        run.status === "completed" ||
-        !ThreadManagementService.isTerminalRunStatus(run.status)
-      )
+      if (run === null || !ThreadManagementService.isTerminalRunStatus(run.status)) return;
+      if (run.status === "completed") {
+        const records = yield* threadManagement.getProjectThreadRecords(
+          thread,
+          ["turnItems", "messages"],
+          { messageRunIds: [run.id], messageRoles: ["assistant"], turnItemRunIds: [run.id] },
+        );
+        const reply = wakeAnswer(records.turnItems, records.messages);
+        if (reply === "") return;
+        // Never end on a lone high surrogate, which renders as a broken character.
+        const output = reply.slice(0, SCHEDULED_TASK_OUTPUT_MAX).replace(/[\uD800-\uDBFF]$/, "");
+        const recorded = yield* sql`
+          UPDATE scheduled_tasks SET last_run_output = ${output}
+          WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso} AND last_run_status = 'succeeded'
+          RETURNING task_id
+        `;
+        if (recorded.length > 0) yield* notifyChanged;
         return;
+      }
       const { turnItems, messages } = yield* threadManagement.getProjectThreadRecords(thread, [
         "turnItems",
         "messages",
@@ -984,6 +1014,11 @@ export const layer = Layer.effect(
             Option.isNone(parsedNextRunAt) ||
             DateTime.toEpochMillis(parsedNextRunAt.value) > DateTime.toEpochMillis(startedAt))
         ) {
+          return { task: active, threadId: null, dispatchFailed: false };
+        }
+        // A slot that came due before the end can still be read after it, e.g. on boot.
+        if (trigger === "scheduled" && hasExpired(active.expiresAt, startedAt)) {
+          yield* rescheduleMissedRun(active, startedAt, "ended");
           return { task: active, threadId: null, dispatchFailed: false };
         }
         // A thread that stays busy would otherwise collect one copy of the
@@ -1270,7 +1305,7 @@ export const layer = Layer.effect(
           );
         if (written) yield* notifyChanged;
         if (written && threadId !== null) {
-          yield* recordRunFailure(active.id, startedAtIso, threadId, messageId).pipe(
+          yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Could not record scheduled run outcome", {
                 taskId: active.id,
@@ -1624,9 +1659,20 @@ export const layer = Layer.effect(
         (yield* managedFolders.isScratchProject(input.projectId))
           ? { type: "root" }
           : input.workspaceStrategy;
+      const expiresAt =
+        input.expiresAt === undefined
+          ? (existingTask?.expiresAt ?? null)
+          : input.expiresAt === null
+            ? null
+            : iso(DateTime.makeUnsafe(input.expiresAt));
+      if (input.expiresAt != null && hasExpired(expiresAt, now))
+        return yield* taskError("The end date has passed. Pick one in the future.", {
+          taskId: id,
+        });
       const scheduleUnchanged =
         existingTask !== null &&
         existingTask.enabled === input.enabled &&
+        (existingTask.expiresAt ?? null) === expiresAt &&
         isSameSchedule(existingTask.schedule, schedule);
       if (!scheduleUnchanged)
         yield* requireFutureOnce({ enabled: input.enabled, schedule }, now, id);
@@ -1649,10 +1695,12 @@ export const layer = Layer.effect(
         updatedAt: iso(now),
         nextRunAt: scheduleUnchanged
           ? existingTask.nextRunAt
-          : nextRunAt({ enabled: input.enabled, schedule }, now, yield* userZone),
+          : nextRunAt({ enabled: input.enabled, schedule, expiresAt }, now, yield* userZone),
         lastRunAt: existingTask?.lastRunAt ?? null,
         lastRunStatus: existingTask?.lastRunStatus ?? "never",
         lastRunError: existingTask?.lastRunError ?? null,
+        lastRunOutput: existingTask?.lastRunOutput ?? null,
+        expiresAt,
         runCount: existingTask?.runCount ?? 0,
       };
       yield* saveTask(
@@ -1690,11 +1738,7 @@ export const layer = Layer.effect(
         now,
         input.id,
       );
-      const next = nextRunAt(
-        { enabled: input.enabled, schedule: existing.schedule },
-        now,
-        yield* userZone,
-      );
+      const next = nextRunAt({ ...existing, enabled: input.enabled }, now, yield* userZone);
       // RETURNING so a task deleted between the load and this UPDATE is a
       // visible not-found error, not a false success.
       const updated = yield* sql<{ task_id: string }>`
@@ -2352,8 +2396,9 @@ export const layer = Layer.effect(
             yield* observe("rate_limited");
             return yield* releaseClaim({ _tag: "rate_limited", outcome: "rate_limited" } as const);
           }
-          if (!task.enabled) {
-            yield* log("disabled");
+          const ended = hasExpired(task.expiresAt, now);
+          if (!task.enabled || ended) {
+            yield* log("disabled", ended ? { error: "The task's end date has passed." } : {});
             yield* observe("disabled");
             return { _tag: "disabled" as const };
           }

@@ -422,10 +422,13 @@ it.effect("thread cleanup notifies subscribers and a finishing run cannot recrea
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+const reply = `Reviewed 3 pull requests. ${"x".repeat(600)}`;
+
 it.effect.each([
-  { status: "failed", error: "Weekly usage limit reached" },
-  { status: "interrupted", error: "The run was stopped." },
-  { status: "cancelled", error: "The run was cancelled." },
+  { status: "failed", recorded: ["failed", "Weekly usage limit reached", null] },
+  { status: "interrupted", recorded: ["failed", "The run was stopped.", null] },
+  { status: "cancelled", recorded: ["failed", "The run was cancelled.", null] },
+  { status: "completed", recorded: ["succeeded", null, reply.slice(0, 500)] },
 ] as const)("a run that ends $status after its message was accepted records it", (outcome) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:test");
@@ -449,14 +452,30 @@ it.effect.each([
                       { id: "run:1", status: "completed", userMessageId: "message:earlier" },
                       { ...run, userMessageId },
                     ],
-                    messages: [{ id: userMessageId, runId: "run:2" }],
+                    messages: [
+                      { id: userMessageId, runId: "run:2" },
+                      {
+                        id: "message:reply",
+                        runId: "run:2",
+                        role: "assistant",
+                        text: reply,
+                        streaming: false,
+                      },
+                    ],
                     turnItems: [
                       {
                         type: "error",
                         status: "failed",
                         runId: "run:2",
                         nodeId: "node:root",
+                        ordinal: 1,
                         failure: { message: "Weekly usage limit reached" },
+                      },
+                      {
+                        type: "assistant_message",
+                        runId: "run:2",
+                        ordinal: 2,
+                        messageId: "message:reply",
                       },
                     ],
                   }) as never,
@@ -496,15 +515,18 @@ it.effect.each([
         interactionMode: "default",
       });
       yield* service.runNow({ id: task.id });
-      const failed = yield* service.subscribeList().pipe(
+      const followed = yield* service.subscribeList().pipe(
         Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
-        Stream.filter((current) => current?.lastRunStatus === "failed"),
+        Stream.filter((current) => current?.lastRunError != null || current?.lastRunOutput != null),
         Stream.runHead,
         Effect.forkChild,
       );
       yield* Deferred.succeed(ended, undefined);
-      const recorded = Option.getOrUndefined(yield* Fiber.join(failed));
-      assert.equal(recorded?.lastRunError, outcome.error);
+      const recorded = Option.getOrUndefined(yield* Fiber.join(followed));
+      assert.deepEqual<ReadonlyArray<string | null | undefined>>(
+        [recorded?.lastRunStatus, recorded?.lastRunError, recorded?.lastRunOutput],
+        outcome.recorded,
+      );
       assert.equal(recorded?.runCount, 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

@@ -18,7 +18,12 @@ export function useBotsMode(): { readonly active: boolean; readonly home: boolea
   const notFound = useRouterState({
     select: ({ matches }) => matches.some((match) => match.globalNotFound === true),
   });
-  const active = home || pathname === "/connections" || bot !== undefined || notFound;
+  const active =
+    home ||
+    pathname === "/connections" ||
+    pathname === "/automations" ||
+    bot !== undefined ||
+    notFound;
   const modal = isAppModalPage(pathname);
   // A page that loads straight into Settings or Usage has no page under it yet; the app's home
   // is the bots list, so it is drawn as part of the bots app.

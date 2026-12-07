@@ -258,6 +258,7 @@ import * as MailAccounts from "./connections/MailAccounts.ts";
 import * as BotRecordings from "./bots/BotRecordings.ts";
 import * as BotSecrets from "./secrets/BotSecrets.ts";
 import * as Connections from "./connections/Connections.ts";
+import * as Automations from "./automations/Automations.ts";
 import * as ConnectionsHttp from "./connections/http.ts";
 import * as VaultClient from "./connections/VaultClient.ts";
 import * as BotLinkGuard from "./bots/BotLinkGuard.ts";
@@ -934,7 +935,8 @@ const layerMakeRoutesBase = Layer.mergeAll(
 
 const layerMakeRoutesWithBots = layerMakeRoutesBase.pipe(
   Layer.provide(
-    Layer.mergeAll(Connections.layer, Accounts.layer, MailAccounts.layer).pipe(
+    Automations.layer.pipe(
+      Layer.provideMerge(Layer.mergeAll(Connections.layer, Accounts.layer, MailAccounts.layer)),
       Layer.provide(VaultClient.layer),
       Layer.provideMerge(
         BotSecrets.layer.pipe(

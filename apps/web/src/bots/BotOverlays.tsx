@@ -1,5 +1,6 @@
 import { BotBridgePanel, useBridgeState } from "./BotBridgePanel";
 import { BotScreenPanel } from "./BotScreenPanel";
+import { BotAutomations } from "../automations/AutomationsScreen";
 import {
   BOTS_ENDPOINTS,
   type BotSummary,
@@ -7,33 +8,21 @@ import {
   type EnvironmentId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { Link, useParams } from "@tanstack/react-router";
+import { useParams } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
-import {
-  CheckIcon,
-  ChevronLeftIcon,
-  PencilIcon,
-  PinIcon,
-  PlayIcon,
-  PlusIcon,
-  XIcon,
-} from "lucide-react";
+import { CheckIcon, ChevronLeftIcon, PinIcon, PlusIcon, XIcon } from "lucide-react";
 import * as Option from "effect/Option";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../components/ui/collapsible";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../components/ui/menu";
 import { Sheet, SheetPopup } from "../components/ui/sheet";
-import { Switch } from "../components/ui/switch";
 import { Toggle, ToggleGroup } from "../components/ui/toggle-group";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { plural, t, uiLocales, type UiText } from "../i18n";
 import { Textarea } from "../components/ui/textarea";
 import { cn } from "../lib/utils";
 import { useThreadProjection } from "../state/entities";
-import { serverEnvironment } from "../state/server";
 import { usePreparedConnection } from "../state/session";
-import { useAtomCommand } from "../state/use-atom-command";
 import { botRequest } from "./http";
 import { readLocalApi } from "../localApi";
 import { useLongPress } from "./useLongPress";
@@ -53,14 +42,12 @@ import {
 import { BotDialog } from "./BotDialog";
 import { RecordingSteps, useBotRecordings } from "./BotRecordings";
 import {
-  botScheduleLabel,
   formatTokens,
   formatWakeIn,
   groupRepeatedRuns,
   runsRange,
   messageTimeLabel,
   noteMeta,
-  scheduleNamesItsNextRun,
   statusWord,
 } from "./presentation";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
@@ -76,7 +63,6 @@ import {
   type BotPanel,
 } from "./ui";
 import { nextWakeAt, useScheduledTasks } from "./useBotTasks";
-import { menuCollisionPadding } from "../safeArea";
 
 const clock = (at: number) =>
   new Date(at).toLocaleTimeString(uiLocales, { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -246,10 +232,6 @@ function SchedulePanel({ target }: { target: ScopedThreadRef }) {
   const tasks = useScheduledTasks(target.environmentId).filter(
     (task) => task.threadId === target.threadId,
   );
-  const setEnabled = useAtomCommand(serverEnvironment.setScheduledTaskEnabled, {
-    reportFailure: true,
-  });
-  const runNow = useAtomCommand(serverEnvironment.runScheduledTaskNow, { reportFailure: true });
   const next = nextWakeAt(tasks);
   return (
     <>
@@ -270,84 +252,7 @@ function SchedulePanel({ target }: { target: ScopedThreadRef }) {
           ) : null}
         </ul>
       ) : null}
-      <h3 className={SECTION_HEADER}>{t("Schedules")}</h3>
-      {tasks.length === 0 ? (
-        <p className={EMPTY_NOTE}>
-          {bot
-            ? t("No schedules. Ask {bot} to create one.", { bot: bot.name })
-            : t("No schedules. Ask the bot to create one.")}
-        </p>
-      ) : (
-        <ul className={SHEET_LIST}>
-          {tasks.map((task) => (
-            <li key={task.id} className="flex items-center gap-3 pe-4 max-md:pe-5">
-              {/* The row opens its actions; the switch stays separate. */}
-              <Menu>
-                <MenuTrigger
-                  aria-label={t("Actions for {name}", { name: task.title })}
-                  render={
-                    <button
-                      type="button"
-                      className="min-w-0 flex-1 py-2.5 ps-4 text-left outline-none hover:bg-accent max-md:ps-5 max-md:hover:bg-transparent"
-                    />
-                  }
-                >
-                  <div className={cn("truncate", ROW_TEXT)}>{task.title}</div>
-                  {/* Wraps instead of cutting: the next run is what the row is read for. */}
-                  <div className={cn("break-words", ROW_META)}>
-                    {botScheduleLabel(task.schedule)}
-                    {/* A rule that names one moment has already said when it runs next. */}
-                    {task.nextRunAt && !scheduleNamesItsNextRun(task.schedule)
-                      ? ` · ${t("next {time}", { time: formatWakeIn(task.nextRunAt) })}`
-                      : null}
-                    {task.lastRunAt
-                      ? ` · ${t("last {run}", {
-                          run: `${clock(Date.parse(task.lastRunAt))} ${statusWord(task.lastRunStatus)}`,
-                        })}`
-                      : null}
-                  </div>
-                </MenuTrigger>
-                <MenuPopup
-                  data-bot-surface
-                  data-bot-sheet
-                  align="start"
-                  collisionPadding={menuCollisionPadding()}
-                >
-                  <MenuItem
-                    onClick={() =>
-                      void runNow({ environmentId: target.environmentId, input: { id: task.id } })
-                    }
-                  >
-                    <PlayIcon />
-                    {t("Run now")}
-                  </MenuItem>
-                  <MenuItem
-                    render={
-                      <Link
-                        to="/settings/scheduled-tasks"
-                        search={{ environmentId: target.environmentId, taskId: task.id }}
-                      />
-                    }
-                  >
-                    <PencilIcon />
-                    {t("Edit")}
-                  </MenuItem>
-                </MenuPopup>
-              </Menu>
-              <Switch
-                aria-label={t("{name} enabled", { name: task.title })}
-                checked={task.enabled}
-                onCheckedChange={(enabled) =>
-                  void setEnabled({
-                    environmentId: target.environmentId,
-                    input: { id: task.id, enabled },
-                  })
-                }
-              />
-            </li>
-          ))}
-        </ul>
-      )}
+      <BotAutomations environmentId={target.environmentId} bot={bot} />
     </>
   );
 }

@@ -3,6 +3,7 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
+  CalendarClockIcon,
   ClockIcon,
   MessageSquareIcon,
   MonitorIcon,
@@ -388,6 +389,16 @@ function OpenCommandPaletteDialog(props: {
       icon: <UserIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
         await navigate({ to: "/connections" });
+      },
+    });
+    botItems.push({
+      kind: "action",
+      value: "action:automations",
+      searchTerms: ["automations", "schedules", "reminders", "watch", "wake"],
+      title: t("Automations"),
+      icon: <CalendarClockIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/automations" });
       },
     });
   }

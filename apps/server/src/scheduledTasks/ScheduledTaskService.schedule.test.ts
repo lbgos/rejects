@@ -690,3 +690,86 @@ it.effect(
       expect(morning?.nextRunAt).toBe(DateTime.formatIso(DateTime.toUtc(at(8, 0, 2))));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect("a task with an end stops running after it, and a form save keeps the end", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-30T09:00:00Z"));
+    let ticks: Effect.Effect<void> = Effect.void;
+    const launches = yield* Ref.make(0);
+    const dependencies = Layer.mergeAll(
+      NodeCrypto.layer,
+      Layer.succeed(Scheduler.Scheduler, {
+        register: <E, R>(name: string, tick: Effect.Effect<void, E, R>) =>
+          Effect.context<R>().pipe(
+            Effect.map((context) => {
+              if (name === "scheduled-tasks")
+                ticks = Effect.provideContext(tick, context).pipe(Effect.orDie);
+            }),
+          ),
+      }),
+      Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+        launch: () =>
+          Ref.update(launches, (count) => count + 1).pipe(
+            Effect.as({ threadId: "thread-ending", resumed: false } as never),
+          ),
+      }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: "/projects",
+        isScratchProject: () => Effect.succeed(false),
+      }),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+      ManagedPolicy.layerTest(),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { expiresAt: end, ...formInput } = yield* decodeUpsertInput({
+        title: "Hourly check",
+        prompt: "Check the build.",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 3_600_000 },
+        projectId: "project-ending",
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        expiresAt: "2026-11-30T12:30:00+02:00",
+      });
+      const created = (yield* service.upsert({ ...formInput, expiresAt: end })).task;
+      expect([created.nextRunAt, created.expiresAt]).toEqual([
+        "2026-11-30T10:00:00.000Z",
+        "2026-11-30T10:30:00.000Z",
+      ]);
+      // The developer form sends no end; its save keeps the stored one.
+      const edited = yield* service.upsert({ ...formInput, id: created.id, title: "Edited" });
+      expect(edited.task.expiresAt).toBe("2026-11-30T10:30:00.000Z");
+
+      // The 10:00 run is inside the end; 11:00 is not, so nothing is next.
+      yield* TestClock.setTime(Date.parse("2026-11-30T10:00:00Z"));
+      yield* ticks;
+      expect(yield* Ref.get(launches)).toBe(1);
+      expect((yield* service.list()).tasks[0]).toMatchObject({
+        runCount: 1,
+        lastRunStatus: "succeeded",
+        nextRunAt: null,
+      });
+
+      const past = yield* service
+        .upsert({ ...formInput, id: created.id, expiresAt: "2026-11-30T09:59:00Z" })
+        .pipe(Effect.flip);
+      expect(past.message).toBe("The end date has passed. Pick one in the future.");
+      const reopened = yield* service.upsert({ ...formInput, id: created.id, expiresAt: null });
+      expect([reopened.task.nextRunAt, reopened.task.expiresAt]).toEqual([
+        "2026-11-30T11:00:00.000Z",
+        null,
+      ]);
+
+      // The server is off from before the 11:00 run until after an 11:30 end: no run on boot.
+      yield* service.upsert({ ...formInput, id: created.id, expiresAt: "2026-11-30T11:30:00Z" });
+      yield* TestClock.setTime(Date.parse("2026-11-30T12:00:00Z"));
+      yield* ticks;
+      expect(yield* Ref.get(launches)).toBe(1);
+      expect((yield* service.list()).tasks[0]?.nextRunAt).toBeNull();
+    }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(dependencies))));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

@@ -489,7 +489,7 @@ it.effect("a policy without webhook tasks keeps existing ones but refuses saves 
   ),
 );
 
-it.effect("logs but does not run deliveries to a disabled task, and refuses run now", () =>
+it.effect("logs but does not run deliveries to a disabled or ended task, and refuses run now", () =>
   withService(({ service, launches }) =>
     Effect.gen(function* () {
       const { task } = yield* service.upsert(yield* webhookTaskInput({ enabled: false }));
@@ -497,6 +497,21 @@ it.effect("logs but does not run deliveries to a disabled task, and refuses run 
       assert.equal(yield* Queue.size(launches), 0);
       const runNow = yield* service.runNow({ id: task.id }).pipe(Effect.flip);
       assert.equal(runNow.message, "Webhook tasks run when their URL receives a request.");
+
+      const ending = yield* service.upsert(
+        yield* webhookTaskInput({ enabled: true, expiresAt: "1970-01-01T00:01:00Z" }),
+      );
+      yield* TestClock.adjust("2 minutes");
+      assert.equal((yield* service.triggerWebhook(requestFor(ending.task)))._tag, "disabled");
+      assert.equal(yield* Queue.size(launches), 0);
+      const { deliveries } = yield* service.listWebhookDeliveries({ id: ending.task.id });
+      assert.deepEqual(
+        deliveries.map((delivery) => [delivery.outcome, delivery.error]),
+        [
+          ["disabled", "The task's end date has passed."],
+          ["disabled", null],
+        ],
+      );
     }),
   ),
 );

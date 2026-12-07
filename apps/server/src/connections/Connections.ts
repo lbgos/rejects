@@ -2,6 +2,7 @@
 import {
   CONNECTION_KINDS,
   CONNECTION_LABEL,
+  CONNECTION_WATCH_EVERY_MS,
   type ConnectionAlert,
   ConnectionAuditEntry,
   type ConnectionKind,
@@ -16,6 +17,7 @@ import {
   isProviderAvailable,
   isProviderTextGenerationCapable,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -39,7 +41,7 @@ import * as Store from "./ConnectionStore.ts";
 import { alertNotice, type FeedItem, ruleVerdict, ruleWhy } from "./rules.ts";
 import * as Vault from "./VaultClient.ts";
 
-const WATCH_EVERY = Duration.minutes(5);
+const WATCH_ERROR_CHARS = 300;
 const MAX_CLASSIFIED = 20;
 const RESULT_CHARS = 20_000;
 
@@ -89,6 +91,12 @@ const feedItems = (value: unknown): ReadonlyArray<FeedItem> => {
 };
 
 const fence = (text: string) => text.replaceAll(/<<<|>>>/g, "");
+
+const watchFailure = (cause: Cause.Cause<unknown>) => {
+  const failure = Cause.squash(cause);
+  const message = failure instanceof Error ? failure.message : String(failure);
+  return message.slice(0, WATCH_ERROR_CHARS);
+};
 
 /** The classifier's prompt. Items are fenced data; the model has no tools to act on them. */
 const classifierPrompt = (items: ReadonlyArray<FeedItem>, preferences: ReadonlyArray<string>) =>
@@ -216,7 +224,12 @@ const make = Effect.gen(function* () {
     return {
       available: Option.isSome(remote),
       redirectUri: Option.isSome(remote) ? remote.value.redirectUri : null,
-      connections: views.map((view) => ({ ...view, ...file.settings[view.kind] })),
+      connections: views.map((view) => ({
+        ...view,
+        ...file.settings[view.kind],
+        watchedAt: file.watch[view.kind]?.checkedAt ?? null,
+        watchError: file.watch[view.kind]?.error ?? null,
+      })),
       accounts: (Option.isSome(remote) ? remote.value.accounts : []).map((account) => ({
         ...account,
         bots: file.accounts[account.site] ?? [],
@@ -343,11 +356,21 @@ const make = Effect.gen(function* () {
     for (const view of remote.value.connections) {
       const settings = yield* store.settings(view.kind);
       if (!settings.watch || settings.bots.length === 0 || view.status !== "connected") continue;
-      yield* watchOne(view.kind, settings).pipe(
-        Effect.catchCause((cause) =>
+      const polled = yield* watchOne(view.kind, settings).pipe(
+        Effect.tapCause((cause) =>
           Effect.logWarning("connection watch failed", { kind: view.kind, cause }),
         ),
+        Effect.exit,
       );
+      // Every poll leaves its time and outcome, so the Automations row can say whether it is live.
+      const error = polled._tag === "Success" ? null : watchFailure(polled.cause);
+      const checkedAt = yield* now;
+      yield* store
+        .mutate((file) => ({
+          ...file,
+          watch: { ...file.watch, [view.kind]: { checkedAt, error } },
+        }))
+        .pipe(Effect.ignore({ log: true }));
     }
   });
 
@@ -461,7 +484,7 @@ const make = Effect.gen(function* () {
             yield* tick().pipe(
               Effect.catchCause((cause) => Effect.logWarning("connection tick failed", { cause })),
             );
-            yield* Effect.sleep(WATCH_EVERY);
+            yield* Effect.sleep(Duration.millis(CONNECTION_WATCH_EVERY_MS));
           }
         }),
       ),

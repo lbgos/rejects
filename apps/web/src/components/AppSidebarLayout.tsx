@@ -315,10 +315,12 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
       const { pathname, searchStr } = resolvedLocation ?? location;
       if (isAppModalPage(pathname)) return "settings";
       if (pathname === "/connections") return searchStr === "" ? "you" : "you-detail";
+      if (pathname === "/automations") return searchStr === "" ? "automations" : "automation";
       return null;
     },
   });
-  const connectionsDetail = shown === "you-detail";
+  // Automations is pushed from You, and each automation from the list.
+  const connectionsDetail = shown === "you-detail" || shown === "automations";
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const { toggleSidebar, isMobile } = useSidebar();
   const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
@@ -390,9 +392,17 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
             variant="ghost"
             size="icon-pill"
             className="pointer-events-auto"
-            aria-label={connectionsDetail ? "Back to connections" : "Back to bots"}
+            aria-label={
+              shown === "automation"
+                ? "Back to automations"
+                : connectionsDetail
+                  ? "Back to connections"
+                  : "Back to bots"
+            }
             render={
-              connectionsDetail ? (
+              shown === "automation" ? (
+                <Link to="/automations" search={{}} viewTransition={{ types: ["bots-pop"] }} />
+              ) : connectionsDetail ? (
                 <Link to="/connections" viewTransition={{ types: ["bots-pop"] }} />
               ) : (
                 <Link

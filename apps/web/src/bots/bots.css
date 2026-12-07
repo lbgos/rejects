@@ -1254,19 +1254,20 @@ html[data-bots-app] body {
     [data-bots-page] > header,
     [data-bots-page] [data-pull-frame] > ul,
     [data-connections],
+    [data-automations],
     [data-app-modal],
     [data-bot-tab-pane]
   ),
 :root[data-bots-app]:has(
     [data-bot-tab-pane][data-active="true"],
-    :is([data-bots-page], [data-connections], [data-app-modal]):not(
+    :is([data-bots-page], [data-connections], [data-automations], [data-app-modal]):not(
       [data-bot-tab-pane][data-active="false"] *
     )
   )
   :is(body, [data-top-edge]),
 html[data-bots-app]:has(
     [data-bot-tab-pane][data-active="true"],
-    :is([data-bots-page], [data-connections], [data-app-modal]):not(
+    :is([data-bots-page], [data-connections], [data-automations], [data-app-modal]):not(
       [data-bot-tab-pane][data-active="false"] *
     )
   ) {
@@ -2217,8 +2218,8 @@ html[data-bots-app]:has(
 }
 
 /* You on desktop takes Settings' language: rounded groups under quiet titles in a centred
-   column. */
-:root[data-bots-app] [data-connections] .sheet-list {
+   column. Automations' groups follow it in both of its columns. */
+:root[data-bots-app] :is([data-connections], [data-automations]) .sheet-list {
   border-block: 0;
 }
 @media (min-width: 768px) {
@@ -2239,6 +2240,10 @@ html[data-bots-app]:has(
     padding: 0.5rem 1.5rem 2.5rem;
   }
   :root[data-bots-app] [data-connections] .sheet-list {
+    overflow: hidden;
+    border-radius: 0.75rem;
+  }
+  :root[data-bots-app] [data-automations] .sheet-list {
     overflow: hidden;
     border-radius: 0.75rem;
   }
@@ -2272,7 +2277,13 @@ html[data-bots-app]:has(
 @supports (animation-timeline: scroll()) {
   /* Each bar's nearest common ancestor with its scroller carries the timeline's name. */
   :root[data-bots-app]
-    :is([data-chat-column], [data-connections], [data-app-modal], [data-bot-tab-pane]) {
+    :is(
+      [data-chat-column],
+      [data-connections],
+      [data-automations],
+      [data-app-modal],
+      [data-bot-tab-pane]
+    ) {
     timeline-scope: --bots-bar;
   }
   :root[data-bots-app]
