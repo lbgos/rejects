@@ -4,6 +4,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { type TgLoginStep, type TgRole, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -95,6 +96,8 @@ const makeWorld = () => {
     typed: [] as Array<number>,
     sendCalls: 0,
     sendFaults: [] as Array<TgFault>,
+    /** Each listen takes the next fault, the way a reconnect fails while Telegram is out of reach. */
+    listenFaults: [] as Array<TgFault>,
     sends: [] as Array<{ chatId: number; text: string; replyTo: number | null }>,
     /** The sent message's own update arrives before sendText resolves. */
     echo: false,
@@ -203,6 +206,8 @@ const makeWorld = () => {
       return id;
     };
     listen: TgClient["listen"] = async (onUpdate, onFault) => {
+      const fault = world.listenFaults.shift();
+      if (fault !== undefined) throw fault;
       const text = NodeFS.readFileSync(this.file, "utf8");
       if (text.length === 0) throw tgFault("revoked", "Telegram ended this session.");
       const user = JSON.parse(text) as TgUser;
@@ -236,7 +241,7 @@ const setup = Effect.gen(function* () {
     appVersion: "test",
   });
   yield* tg.setApi(12345, "0123456789abcdef0123456789abcdef");
-  return { tg, world, store, fs, path };
+  return { tg, world, store, fs, path, factory };
 });
 type Setup = Effect.Success<typeof setup>;
 
@@ -708,11 +713,20 @@ const deskSetup = Effect.gen(function* () {
   return { ...env, mom, desk };
 });
 
+const START = 1_800_000_000_000 + 3_600_000;
+const DAY_MS = 86_400_000;
+const AUTOPILOT = {
+  until: null,
+  paused: false,
+  holding: "Дякуємо! Відповімо трохи згодом.",
+  fallbackMinutes: 180,
+};
+
 /** A send runs through its typing delay on the test clock. */
 const sendThrough = (
   tg: Setup["tg"],
   input: Omit<Parameters<Setup["tg"]["send"]>[0], "actor" | "delayMs"> & {
-    readonly actor?: "user" | "auto";
+    readonly actor?: "user" | "auto" | "hold";
   },
 ) =>
   Effect.gen(function* () {
@@ -774,8 +788,9 @@ it.layer(layer)("TelegramAccounts send", (it) => {
       ]);
       assert.deepStrictEqual([world.reads, world.typed], [[[PARENTS, 10]], [PARENTS]]);
       const oksana = { accountKey: desk, chatId: OKSANA, replyTo: 11, text: "Добре", key: "k2" };
-      // The first attempt is 2 s after the group reply, the account gap is 5 s.
-      assert.strictEqual((yield* sendThrough(tg, oksana)).retryAfter, 3);
+      // The first attempt is 2 s after the group reply, the account gap is 5 s: a spacing wait.
+      const spaced = yield* sendThrough(tg, oksana);
+      assert.deepStrictEqual([spaced.retryAfter, spaced.brief], [3, true]);
       yield* TestClock.adjust("3 seconds");
       assert.strictEqual((yield* sendThrough(tg, oksana)).messageId, 9002);
       assert.deepStrictEqual(world.sends[1], { chatId: OKSANA, text: "Добре", replyTo: null });
@@ -809,7 +824,8 @@ it.layer(layer)("TelegramAccounts send", (it) => {
         outcome: null,
       });
       yield* TestClock.adjust("23 hours");
-      assert.strictEqual((yield* sendThrough(tg, { ...reply, key: "k2" })).retryAfter, 3_600);
+      const blocked = yield* sendThrough(tg, { ...reply, key: "k2" });
+      assert.deepStrictEqual([blocked.retryAfter, blocked.peerFlood], [3_600, true]);
       assert.deepStrictEqual([world.sendCalls, world.sends], [2, []]);
     }),
   );
@@ -817,6 +833,7 @@ it.layer(layer)("TelegramAccounts send", (it) => {
   it.effect("the vault's own message reads as desk; the owner's keeps autopilot quiet", () =>
     Effect.gen(function* () {
       const { tg, world, desk } = yield* deskSetup;
+      yield* tg.setAutopilot({ ...AUTOPILOT, accountKey: desk, until: START + DAY_MS });
       yield* tg.setChat({ accountKey: desk, chatId: OKSANA, mode: "auto", botThreadId: BOT });
       const { stream, next } = yield* tg.wait(null, 0, 0);
       world.echo = true;
@@ -964,5 +981,125 @@ it.layer(layer)("TelegramAccounts send", (it) => {
       assert.strictEqual((yield* Fiber.join(moved)).message, "This chat moved or changed mode.");
       assert.deepStrictEqual(world.sends, []);
     }),
+  );
+
+  it.effect(
+    "autopilot sends only until its end, and Pause holds it; then its chats are Draft",
+    () =>
+      Effect.gen(function* () {
+        const { tg, world, desk } = yield* deskSetup;
+        const auto = { accountKey: desk, chatId: PARENTS, text: "Так", actor: "auto" as const };
+        assert.strictEqual(
+          yield* failure(
+            tg.setChat({ accountKey: desk, chatId: PARENTS, mode: "auto", botThreadId: BOT }),
+          ),
+          "Set when autopilot ends first.",
+        );
+        const until = START + 10 * 60_000;
+        yield* tg.setAutopilot({ ...AUTOPILOT, accountKey: desk, until });
+        yield* tg.setChat({ accountKey: desk, chatId: PARENTS, mode: "auto", botThreadId: BOT });
+        assert.strictEqual(
+          (yield* sendThrough(tg, { ...auto, replyTo: 10, key: "k1" })).messageId,
+          9001,
+        );
+        yield* tg.setAutopilot({ ...AUTOPILOT, accountKey: desk, until, paused: true });
+        world.messages.set(`${PARENTS}:20`, message(PARENTS, 20, { at: until - 60_000 }));
+        yield* TestClock.adjust("30 seconds");
+        assert.strictEqual(
+          yield* failure(sendThrough(tg, { ...auto, replyTo: 20, key: "k2" })),
+          "This chat is not on autopilot.",
+        );
+        yield* tg.setAutopilot({ ...AUTOPILOT, accountKey: desk, until });
+        yield* TestClock.setTime(until);
+        assert.strictEqual(
+          yield* failure(sendThrough(tg, { ...auto, replyTo: 20, key: "k3" })),
+          "This chat is not on autopilot.",
+        );
+        const state = yield* tg.state;
+        assert.deepStrictEqual(
+          [
+            state.chats.find((chat) => chat.chatId === PARENTS)?.mode,
+            state.accounts.find((account) => account.key === desk)?.autopilot?.until,
+          ],
+          ["draft", DateTime.formatIso(DateTime.makeUnsafe(until))],
+        );
+        // Her own tap still sends in the chat autopilot gave back.
+        assert.strictEqual(
+          (yield* sendThrough(tg, { ...auto, actor: "user", replyTo: 20, key: "k4" })).messageId,
+          9002,
+        );
+      }),
+  );
+
+  it.effect("after a restart, a send waits briefly until the account has connected again", () =>
+    Effect.gen(function* () {
+      const env = yield* deskSetup;
+      const { world, store, factory, desk } = env;
+      yield* env.tg.setAutopilot({ ...AUTOPILOT, accountKey: desk, until: START + DAY_MS });
+      yield* env.tg.setChat({ accountKey: desk, chatId: PARENTS, mode: "auto", botThreadId: BOT });
+      world.listenFaults.push(tgFault("failed", "Connection refused."));
+      const tg = yield* TelegramAccounts.make({
+        store,
+        loadFactory: async () => factory,
+        appVersion: "test",
+      });
+      yield* tg.start;
+      const hold = {
+        accountKey: desk,
+        chatId: PARENTS,
+        replyTo: 10,
+        actor: "hold" as const,
+        text: AUTOPILOT.holding,
+        key: "h1",
+      };
+      const waiting = yield* sendThrough(tg, hold);
+      assert.deepStrictEqual([waiting.messageId, waiting.brief], [null, true]);
+      yield* TestClock.adjust("1 minute");
+      yield* Effect.promise(() => world.listened(DESK.id));
+      assert.strictEqual((yield* sendThrough(tg, hold)).messageId, 9001);
+    }),
+  );
+
+  it.effect(
+    "the holding reply goes out as she wrote it, once a day per chat, and answers nothing",
+    () =>
+      Effect.gen(function* () {
+        const { tg, world, desk } = yield* deskSetup;
+        yield* tg.setAutopilot({ ...AUTOPILOT, accountKey: desk, until: START + 2 * DAY_MS });
+        yield* tg.setChat({ accountKey: desk, chatId: PARENTS, mode: "auto", botThreadId: BOT });
+        // Three hours after the parent wrote: past autopilot's 2 h, inside the card's window.
+        yield* TestClock.adjust("2 hours");
+        const hold = { accountKey: desk, chatId: PARENTS, replyTo: 10, actor: "hold" as const };
+        assert.strictEqual(
+          yield* failure(sendThrough(tg, { ...hold, text: "Оплата до п'ятниці", key: "h0" })),
+          "That is not the holding reply.",
+        );
+        assert.strictEqual(
+          (yield* sendThrough(tg, { ...hold, text: AUTOPILOT.holding, key: "h1" })).messageId,
+          9001,
+        );
+        yield* TestClock.adjust("30 seconds");
+        world.messages.set(`${PARENTS}:30`, message(PARENTS, 30, { at: START + 2 * 3_600_000 }));
+        assert.strictEqual(
+          yield* failure(
+            sendThrough(tg, { ...hold, replyTo: 30, text: AUTOPILOT.holding, key: "h2" }),
+          ),
+          "The holding reply already went out in this chat today.",
+        );
+        assert.strictEqual(
+          yield* failure(sendThrough(tg, { ...hold, actor: "auto", text: "Так", key: "a1" })),
+          "That message is too old to answer.",
+        );
+        // The holding reply answered nothing: her own reply to the parent still goes out.
+        assert.strictEqual(
+          (yield* sendThrough(tg, { ...hold, actor: "user", text: "Так, до 18:00", key: "u1" }))
+            .messageId,
+          9002,
+        );
+        assert.deepStrictEqual(
+          world.sends.map((sent) => sent.text),
+          [AUTOPILOT.holding, "Так, до 18:00"],
+        );
+      }),
   );
 });

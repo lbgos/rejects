@@ -1,17 +1,20 @@
 /**
- * Live messages from bound chats in read mode: bursts wait out a quiet spell, rules and the shadow
- * gate decide which reach the model, and the model's records are checked and stored. Once a day the
- * bot posts who is absent or late. Nothing here writes to Telegram.
+ * Live messages from bound chats: bursts wait out a quiet spell, rules and the wake gate decide
+ * which reach the model, and the model's records are checked and stored. In Draft and Auto chats a
+ * reply becomes a card; in an Auto chat autopilot may send it when `policy.ts` and the veto both
+ * pass. Once a day the bot posts who is absent or late and what autopilot did.
  */
 import { ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Memory from "../bots/BotMemoryStore.ts";
 import * as Notifications from "../bots/BotNotifications.ts";
@@ -31,7 +34,8 @@ import {
   InboundOutput,
   inboundPrompt,
 } from "./extract.ts";
-import { Replies } from "./Replies.ts";
+import { autopilotPolicy } from "./policy.ts";
+import { autopilotButton, autopilotDigest, type NewReply, Replies } from "./Replies.ts";
 import {
   type ChatRow,
   chatKey,
@@ -47,6 +51,14 @@ import {
   wakeShadowLine,
   wakeState,
 } from "./wake.ts";
+import {
+  DM_VETO_QUESTIONS,
+  GROUP_VETO_QUESTIONS,
+  VETO_TIMEOUT_MS,
+  type VetoAnswers,
+  vetoState,
+  vetoVerdict,
+} from "./veto.ts";
 
 const QUIET_MS = 60_000;
 const BURST_MAX_MS = 4 * 60_000;
@@ -54,6 +66,13 @@ const RECENT = 12;
 /** The morning digest goes out between 07:00 and noon in the user's zone, once a day. */
 const DIGEST_HOUR = 7;
 const DIGEST_UNTIL_HOUR = 12;
+
+/**
+ * `telegram-desk.json` in the state directory. `wakeGate` is `shadow` unless the owner sets it:
+ * `on` drops what the gate calls chatter, `off` asks the gate nothing.
+ */
+const DeskSettings = Schema.Struct({ wakeGate: Schema.Literals(["off", "shadow", "on"]) });
+const decodeDeskSettings = Schema.decodeUnknownEffect(Schema.fromJsonString(DeskSettings));
 
 interface Burst {
   readonly chat: ChatRow;
@@ -131,11 +150,61 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const fs = yield* FileSystem.FileSystem;
   const config = yield* ServerConfig.ServerConfig;
-  const shadowFile = (yield* Path.Path).join(config.stateDir, "system-one-shadow.jsonl");
+  const path = yield* Path.Path;
+  const shadowFile = path.join(config.stateDir, "system-one-shadow.jsonl");
+  const wakeGate = fs.readFileString(path.join(config.stateDir, "telegram-desk.json")).pipe(
+    Effect.flatMap(decodeDeskSettings),
+    Effect.map((settings) => settings.wakeGate),
+    Effect.orElseSucceed(() => "shadow" as const),
+  );
   const memory = yield* Effect.serviceOption(Memory.BotMemoryStore);
   const replies = yield* Effect.serviceOption(Replies);
   const bursts = new Map<string, Burst>();
   const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+
+  /** Null when autopilot may send: every rule passed and the veto answered and agreed. */
+  const autopilotHeld = Effect.fn("Inbound.autopilotHeld")(function* (input: {
+    readonly burst: Burst;
+    readonly output: InboundOutput;
+    readonly draft: string;
+    readonly notes: DraftNotes["notes"];
+    readonly messageAt: number;
+    readonly now: number;
+  }) {
+    const { burst, output } = input;
+    const facts = yield* Option.getOrThrow(replies).chatFacts(
+      burst.chat.botThreadId,
+      burst.chat.chatId,
+    );
+    const decision = autopilotPolicy({
+      topic: output.topic,
+      draft: input.draft,
+      basis: output.basis,
+      noteIds: input.notes.map((note) => note.id),
+      ...facts,
+      messageAt: input.messageAt,
+      now: input.now,
+    });
+    if (decision.act === "card") return decision.held;
+    const kind = burst.chat.kind === "group" ? "group" : "dm";
+    const ask = {
+      state: vetoState({
+        kind,
+        staff: burst.callNames,
+        notes: input.notes.filter((note) => output.basis.includes(note.id)),
+        burst: burst.messages,
+        reply: input.draft,
+      }),
+      operation: "telegram.veto",
+      timeout: Duration.millis(VETO_TIMEOUT_MS),
+    };
+    const answers: Option.Option<VetoAnswers> =
+      kind === "group"
+        ? yield* systemOne.decide({ ...ask, questions: GROUP_VETO_QUESTIONS })
+        : yield* systemOne.decide({ ...ask, questions: DM_VETO_QUESTIONS });
+    const verdict = vetoVerdict(answers, output.topic);
+    return verdict === "send" ? null : verdict;
+  });
 
   const extract = Effect.fn("Inbound.extract")(function* (
     burst: Burst,
@@ -193,29 +262,54 @@ const make = Effect.gen(function* () {
         notes: [notes.style ?? "", ...notes.notes.map((note) => note.text)],
         burst: [...texts, ...burst.messages.map((message) => message.senderName)],
       });
-      yield* Option.getOrThrow(replies)
-        .create({
-          botThreadId,
-          accountKey: burst.chat.accountKey,
-          chatId: burst.chat.chatId,
-          chatTitle: burst.chat.title,
-          chatKind: burst.chat.kind,
-          replyTo: answered.messageId,
-          excerpt: texts.join("\n"),
-          draft: checked.draft,
-          topic: output.topic,
-          why:
-            checked.dropped === undefined
-              ? output.why
-              : `No draft: ${checked.dropped}. Write the reply yourself.`,
-          at: answered.at,
-        })
-        .pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("telegram reply card failed", { error: error.message }),
-          ),
-        );
-      return "card";
+      const desk = Option.getOrThrow(replies);
+      const reply: NewReply = {
+        botThreadId,
+        accountKey: burst.chat.accountKey,
+        chatId: burst.chat.chatId,
+        chatTitle: burst.chat.title,
+        chatKind: burst.chat.kind,
+        replyTo: answered.messageId,
+        excerpt: texts.join("\n"),
+        draft: checked.draft,
+        topic: output.topic,
+        why:
+          checked.dropped === undefined
+            ? output.why
+            : `No draft: ${checked.dropped}. Write the reply yourself.`,
+        at: answered.at,
+      };
+      const pilot =
+        burst.chat.mode === "auto" ? yield* desk.autopilot(burst.chat.accountKey) : Option.none();
+      if (Option.isNone(pilot) || !pilot.value.on) {
+        yield* desk
+          .create(reply)
+          .pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("telegram reply card failed", { error: error.message }),
+            ),
+          );
+        return "card";
+      }
+      const held = yield* autopilotHeld({
+        burst,
+        output,
+        draft: checked.draft,
+        notes: notes.notes,
+        messageAt: Date.parse(answered.at),
+        now: Date.parse(now),
+      });
+      const fallbackAt = iso(Date.parse(now) + pilot.value.fallbackMinutes * 60_000);
+      yield* (
+        held === null
+          ? desk.auto({ ...reply, fallbackAt })
+          : desk.create({ ...reply, held, fallbackAt })
+      ).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("telegram autopilot reply failed", { error: error.message }),
+        ),
+      );
+      return held === null ? "auto" : "card";
     }
     return output.needsReply ? "reply" : stored > 0 ? "records" : "nothing";
   });
@@ -233,16 +327,17 @@ const make = Effect.gen(function* () {
       repliesToOwner: burst.messages.some((m) => m.replyTo !== null && ownIds.has(m.replyTo)),
       callNames: burst.callNames,
     });
-    const mode = rule === "gate" ? yield* systemOne.mode : "off";
+    const gate = rule === "gate" ? yield* wakeGate : "off";
+    const mode = gate === "off" ? "off" : yield* systemOne.mode;
     const answers: Option.Option<WakeAnswers> =
-      rule === "gate"
-        ? yield* systemOne.decide({
+      gate === "off"
+        ? Option.none()
+        : yield* systemOne.decide({
             state: wakeState(burst.chat.title, recent.slice(-6)),
             questions: wakeQuestions,
             operation: "telegram.wake",
-          })
-        : Option.none();
-    const outcome = wakeOutcome(rule, answers, "shadow");
+          });
+    const outcome = wakeOutcome(rule, answers, gate === "on" ? "on" : "shadow");
     const card = cardAllowed(burst.chat.kind, rule, answers);
     const model =
       outcome.act === "wake"
@@ -273,6 +368,33 @@ const make = Effect.gen(function* () {
         .pipe(Effect.ignore({ log: true }));
   });
 
+  /** What autopilot did on each of the bot's accounts in the last day, and a Pause per account. */
+  const autopilotLines = Effect.fn("Inbound.autopilotLines")(function* (
+    botThreadId: string,
+    at: number,
+    language: Parameters<typeof autopilotDigest>[1],
+  ) {
+    const lines: Array<string> = [];
+    const buttons: Array<ReturnType<typeof autopilotButton>> = [];
+    if (Option.isNone(replies)) return { lines, buttons };
+    const accounts = new Set(
+      (yield* store.chats)
+        .filter((row) => row.botThreadId === botThreadId)
+        .map((row) => row.accountKey),
+    );
+    for (const accountKey of accounts) {
+      const pilot = yield* replies.value.autopilot(accountKey);
+      if (Option.isNone(pilot)) continue;
+      const day = yield* replies.value
+        .autopilotDay(accountKey, iso(at - 86_400_000))
+        .pipe(Effect.orElseSucceed(() => ({ sent: 0, held: 0, offline: 0, heldCards: [] })));
+      if (!pilot.value.on && day.sent + day.held === 0) continue;
+      lines.push(autopilotDigest(day, language));
+      if (pilot.value.on) buttons.push(autopilotButton(accountKey, language));
+    }
+    return { lines, buttons };
+  });
+
   const digest = Effect.fn("Inbound.digest")(function* (at: number) {
     const zone = yield* bots.timeZone;
     const { day, hour } = localTime(at, zone);
@@ -292,12 +414,17 @@ const make = Effect.gen(function* () {
         ON CONFLICT (bot_thread_id) DO UPDATE SET digest_day = excluded.digest_day
       `;
       const id = ThreadId.make(botThreadId);
-      const text = Records.digestText(
+      const language = yield* chatLanguageOf(threads, id);
+      const absent = Records.digestText(
         yield* records.list(id, { from: day, to: day }),
         day,
-        yield* chatLanguageOf(threads, id),
+        language,
       );
-      if (text !== undefined) yield* notifications.notify(id, text);
+      const pilot = yield* autopilotLines(botThreadId, at, language);
+      const text = [absent, ...pilot.lines].filter((part) => part !== undefined).join("\n\n");
+      if (text !== "") yield* notifications.notify(id, text);
+      if (pilot.buttons.length > 0 && Option.isSome(replies))
+        yield* replies.value.notice(pilot.lines.join("\n\n"), pilot.buttons);
     }
   });
 

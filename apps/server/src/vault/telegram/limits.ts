@@ -86,8 +86,11 @@ export const takeSendCode = (
 export const phoneTail = (phone: string | null) =>
   phone === null || phone.length < 2 ? null : phone.slice(-2);
 
-/** Who asks for a send: the owner's tap on a card, or autopilot (PR 5). */
-export type TgActor = "user" | "auto";
+/**
+ * Who asks for a send: the owner's tap on a card, autopilot, or the holding reply the owner wrote
+ * for a parent kept waiting. Both automatic actors count as autopilot.
+ */
+export type TgActor = "user" | "auto" | "hold";
 
 const SEND_GAP_MS = 5_000;
 const CHAT_SEND_GAP_MS = 20_000;
@@ -98,7 +101,21 @@ const SEND_CHARS = 4_096;
 export const SENT_IDS_KEPT = 50;
 const HOUR_MS = 3_600_000;
 /** How old the message a send answers may be. */
-export const REPLY_AGE_MS: Record<TgActor, number> = { user: 48 * HOUR_MS, auto: 2 * HOUR_MS };
+export const REPLY_AGE_MS: Record<TgActor, number> = {
+  user: 48 * HOUR_MS,
+  auto: 2 * HOUR_MS,
+  hold: 48 * HOUR_MS,
+};
+/** The holding reply goes out at most once a day in a chat. */
+export const HOLD_EVERY_MS = 24 * HOUR_MS;
+/** Autopilot is set for at most this long at a time. */
+export const AUTOPILOT_MAX_MS = 60 * 24 * HOUR_MS;
+
+/** Autopilot answers while its end is ahead and nobody paused it. */
+export const autopilotOn = (
+  autopilot: { readonly until: number | null; readonly paused: boolean },
+  now: number,
+) => autopilot.until !== null && now < autopilot.until && !autopilot.paused;
 /** Autopilot stays quiet in a chat this long after the owner wrote there. */
 export const OWNER_QUIET_MS = 2 * HOUR_MS;
 /** `PEER_FLOOD`: Telegram thinks the account spams, so it sends nothing for a day. */
@@ -112,10 +129,18 @@ export interface SendDay {
   readonly chats: Readonly<Record<string, number>>;
 }
 export const NO_SENDS: SendDay = { date: "", total: 0, auto: 0, chats: {} };
+export const NO_AUTOPILOT = {
+  until: null,
+  paused: false,
+  holding: "",
+  fallbackMinutes: 180,
+  heldAt: {},
+} as const;
 
 /**
  * The send ceilings for one account: 5 s between sends, one per chat per 20 s, 20 a day in a
- * private chat and 10 in a group, 150 a day on the account with 100 of them autopilot.
+ * private chat and 10 in a group, 150 a day on the account with 100 of them autopilot. `gap`
+ * marks the two spacing waits, which pass on their own within seconds.
  */
 export const takeSend = (input: {
   readonly day: SendDay;
@@ -125,27 +150,27 @@ export const takeSend = (input: {
   readonly kind: "dm" | "group";
   readonly actor: TgActor;
   readonly now: number;
-}): Taken<SendDay> => {
+}): Taken<SendDay> & { readonly gap?: boolean } => {
   const { now } = input;
   if (input.lastAt !== null && now - input.lastAt < SEND_GAP_MS)
-    return { ok: false, retryAfterMs: SEND_GAP_MS - (now - input.lastAt) };
+    return { ok: false, retryAfterMs: SEND_GAP_MS - (now - input.lastAt), gap: true };
   if (input.chatLastAt !== null && now - input.chatLastAt < CHAT_SEND_GAP_MS)
-    return { ok: false, retryAfterMs: CHAT_SEND_GAP_MS - (now - input.chatLastAt) };
+    return { ok: false, retryAfterMs: CHAT_SEND_GAP_MS - (now - input.chatLastAt), gap: true };
   const date = dayOf(now);
   const day = input.day.date === date ? input.day : { ...NO_SENDS, date };
   const chat = day.chats[String(input.chatId)] ?? 0;
   if (
     chat >= SENDS_PER_DAY[input.kind] ||
     day.total >= ACCOUNT_SENDS_PER_DAY ||
-    (input.actor === "auto" && day.auto >= AUTO_SENDS_PER_DAY)
+    (input.actor !== "user" && day.auto >= AUTO_SENDS_PER_DAY)
   )
-    return { ok: false, retryAfterMs: nextMidnight(now) - now };
+    return { ok: false, retryAfterMs: nextMidnight(now) - now, gap: false };
   return {
     ok: true,
     state: {
       date,
       total: day.total + 1,
-      auto: day.auto + (input.actor === "auto" ? 1 : 0),
+      auto: day.auto + (input.actor === "user" ? 0 : 1),
       chats: { ...day.chats, [String(input.chatId)]: chat + 1 },
     },
   };
@@ -158,7 +183,7 @@ const MENTION = /(?<![\w@])@\w{3,}/u;
 export const sendTextRefusal = (text: string, actor: TgActor): string | undefined => {
   if (text.trim() === "") return "The reply is empty.";
   if (text.length > SEND_CHARS) return `A reply is at most ${SEND_CHARS} characters.`;
-  if (actor === "auto" && (LINK.test(text) || MENTION.test(text)))
+  if (actor !== "user" && (LINK.test(text) || MENTION.test(text)))
     return "Autopilot never sends a link or a mention.";
   return undefined;
 };

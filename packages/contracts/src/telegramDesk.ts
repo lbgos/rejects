@@ -26,6 +26,20 @@ export const TgCode = Schema.String.check(Schema.isPattern(/^\d{4,8}$/));
 export const TgPassword = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256));
 export const TgApiHash = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/));
 
+/**
+ * Autopilot on a desk account: its Auto chats answer routine messages on their own until `until`,
+ * then go back to Draft. `holding` is the owner's own reply for a parent kept waiting on a card,
+ * sent `fallbackMinutes` after it opened; "" sends nothing.
+ */
+export const TG_HOLDING_MAX_LENGTH = 500;
+export const TgAutopilot = Schema.Struct({
+  until: Schema.NullOr(Schema.String),
+  paused: Schema.Boolean,
+  holding: Schema.String,
+  fallbackMinutes: Schema.Int,
+});
+export type TgAutopilot = typeof TgAutopilot.Type;
+
 export const TgAccount = Schema.Struct({
   key: Schema.String,
   role: TgRole,
@@ -38,6 +52,8 @@ export const TgAccount = Schema.Struct({
   paused: Schema.Boolean,
   connectedAt: Schema.NullOr(Schema.String),
   botThreadId: ThreadId,
+  /** Desk accounts only; absent from a vault older than autopilot. */
+  autopilot: Schema.NullOr(TgAutopilot).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
 });
 export type TgAccount = typeof TgAccount.Type;
 
@@ -158,6 +174,25 @@ export const TgReplyStatus = Schema.Literals([
   "failed",
 ]);
 export type TgReplyStatus = typeof TgReplyStatus.Type;
+/**
+ * Why autopilot left a reply to the owner: no draft, a topic it never answers, no note behind it,
+ * a link, phone or amount, a first-time parent, her own recent answer, the chat's daily cap, an
+ * old message, the System One veto, the check not answering, or the vault's refusal.
+ */
+export const TgHeldReason = Schema.Literals([
+  "no_draft",
+  "topic",
+  "basis",
+  "contact",
+  "first",
+  "cooldown",
+  "chat_cap",
+  "old",
+  "veto",
+  "offline",
+  "limit",
+]);
+export type TgHeldReason = typeof TgHeldReason.Type;
 export const TG_REPLY_MAX_LENGTH = 4_096;
 export const TgReply = Schema.Struct({
   id: Schema.String,
@@ -179,6 +214,12 @@ export const TgReply = Schema.Struct({
   error: Schema.NullOr(Schema.String),
   /** A ceiling or Telegram's wait: Send works again after this time. */
   retryAt: Schema.NullOr(Schema.String),
+  /** In an Auto chat: why autopilot left it to the owner. */
+  held: Schema.NullOr(TgHeldReason),
+  /** Autopilot sent it. */
+  auto: Schema.Boolean,
+  /** When the owner's holding reply went to the parent for it. */
+  holdingAt: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
 });
 export type TgReply = typeof TgReply.Type;
@@ -271,6 +312,19 @@ export const TELEGRAM_DESK_ENDPOINTS = {
       from: Schema.String,
       to: Schema.String,
       chatIds: Schema.Array(TgChatId).check(Schema.isMinLength(1), Schema.isMaxLength(500)),
+    }),
+    success: Ok,
+    scope: AuthOrchestrationOperateScope,
+  },
+  /** `until` null ends autopilot now; its chats go back to Draft. */
+  autopilot: {
+    path: "/api/connections/tg/autopilot",
+    payload: Schema.Struct({
+      accountKey: Schema.String,
+      until: Schema.NullOr(Schema.String),
+      paused: Schema.Boolean,
+      holding: Schema.String.check(Schema.isMaxLength(TG_HOLDING_MAX_LENGTH)),
+      fallbackMinutes: Schema.Int.check(Schema.isBetween({ minimum: 30, maximum: 1_440 })),
     }),
     success: Ok,
     scope: AuthOrchestrationOperateScope,

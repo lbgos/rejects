@@ -43,6 +43,7 @@ import {
   automationChip,
   automationSummary,
   automationTitle,
+  deskCounts,
   groupAutomations,
   lastRunSummary,
   whenLabel,
@@ -284,9 +285,12 @@ function AutomationDetail({
     }) ?? Promise.resolve(false));
     if (confirmed) act(environmentId, automation, "delete").then(onDeleted, failed);
   };
-  // A watcher's settings live on its connection; a task no bot owns is edited in the full form.
+  // A watcher's settings live on its connection, autopilot's on its Telegram account; a task no
+  // bot owns is edited in the full form.
   const change = () => {
-    if (automation.connection !== null)
+    if (automation.kind === "desk")
+      void navigate({ to: "/connections", search: { tg: automation.id.slice("desk:".length) } });
+    else if (automation.connection !== null)
       void navigate({ to: "/connections", search: { connector: automation.connection } });
     else if (owner) openChat(owner.threadId, t('Change "{title}": ', { title: automation.title }));
     else
@@ -318,17 +322,25 @@ function AutomationDetail({
         <li className={DETAIL_ROW}>
           <span className={DETAIL_LABEL}>{t("Does")}</span>
           <span className="line-clamp-6 break-words whitespace-pre-wrap">
-            {automation.prompt ?? t("Tells you about important new messages.")}
+            {automation.prompt ??
+              (automation.kind === "desk"
+                ? t(
+                    "Answers routine parent messages from your notes. Everything else waits for you.",
+                  )
+                : t("Tells you about important new messages."))}
           </span>
         </li>
         <li className={DETAIL_ROW}>
           <span className={DETAIL_LABEL}>{t("Last run")}</span>
           <span className="flex min-w-0 flex-col gap-1">
-            <span
-              className={cn(automation.lastOutcome === "failed" && "text-destructive-foreground")}
-            >
-              {last ?? t("Not yet")}
-            </span>
+            {/* Autopilot's last output is the digest, which already opens with its counts. */}
+            {automation.kind === "desk" && automation.lastOutput ? null : (
+              <span
+                className={cn(automation.lastOutcome === "failed" && "text-destructive-foreground")}
+              >
+                {deskCounts(automation) ?? last ?? t("Not yet")}
+              </span>
+            )}
             {automation.lastOutcome === "failed" && automation.lastError ? (
               <span className="break-words text-muted-foreground">{automation.lastError}</span>
             ) : null}

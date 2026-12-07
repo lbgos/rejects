@@ -5,6 +5,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
@@ -261,6 +262,204 @@ it.effect(
         Records.layer.pipe(
           Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
           Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "inbound-cards" })),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "in an Auto chat only a routine reply both checks pass goes out on its own, to the chat that asked",
+  () =>
+    Effect.gen(function* () {
+      yield* Migration093;
+      yield* Migration094;
+      const chat: ChatRow = {
+        botThreadId: BOT,
+        chatId: 3003,
+        accountKey: "b",
+        kind: "dm",
+        title: "Оксана",
+        mode: "auto",
+        lastMessageId: 0,
+        backfillBefore: null,
+        backfillDone: 1,
+        reconcile: 0,
+        syncedAt: null,
+      };
+      const heardSoFar: Array<TgMessageRow> = [];
+      const calls = yield* Ref.make<ReadonlyArray<readonly [string, NewReply]>>([]);
+      const topics: Array<"schedule" | "payment"> = [];
+      const vetoes: Array<"clear" | "health" | "none"> = [];
+      let on = true;
+      const clear = {
+        topic: {
+          choice: "schedule",
+          probabilities: {
+            absence: 0,
+            schedule: 0.9,
+            logistics: 0.05,
+            thanks: 0,
+            payment: 0,
+            enrollment: 0,
+            health: 0,
+            complaint: 0,
+            other: 0.05,
+          },
+        },
+        money: 0.01,
+        health: 0.01,
+        complaint: 0.01,
+        pickup: 0.01,
+        instructs: 0.01,
+        grounded: 0.9,
+        answers: 0.9,
+      };
+      const record = (how: string) => (reply: NewReply) =>
+        Ref.update(calls, (all) => [...all, [how, reply] as const]).pipe(Effect.as({} as never));
+      const inbound = yield* Inbound.Inbound.pipe(
+        Effect.provide(
+          Inbound.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(TelegramDeskStore)({
+                  chats: Effect.succeed([chat]),
+                  recent: () => Effect.succeed(heardSoFar),
+                }),
+                Layer.mock(BotStore.BotStore)({
+                  timeZone: Effect.succeed("Europe/Kyiv"),
+                  get: () => Effect.undefined,
+                  mainBot: Effect.undefined,
+                }),
+                Layer.mock(Notifications.BotNotifications)({}),
+                Layer.mock(Threads.ThreadManagementService)({}),
+                Layer.mock(SystemOne.SystemOne)({
+                  mode: Effect.succeed("shadow"),
+                  decide: (input) => {
+                    const veto = vetoes.shift();
+                    if (
+                      input.operation !== "telegram.veto" ||
+                      veto === undefined ||
+                      veto === "none"
+                    )
+                      return Effect.succeedNone;
+                    return Effect.succeedSome(
+                      veto === "clear" ? clear : { ...clear, health: 0.8 },
+                    ) as never;
+                  },
+                }),
+                Layer.mock(TextGeneration.TextGeneration)({
+                  generateStructured: (input) =>
+                    // oxlint-disable-next-line t3code/no-inline-schema-compile -- the mock decodes with the schema each call passes
+                    Schema.decodeEffect(input.outputSchema)({
+                      topic: topics.shift() ?? "schedule",
+                      needsReply: true,
+                      reply: "Добрий день! До 18:00.",
+                      why: "Hours note",
+                      basis: ["n1"],
+                      records: [],
+                    }).pipe(Effect.orDie),
+                }),
+                Layer.mock(Replies)({
+                  create: record("card"),
+                  auto: record("auto"),
+                  autopilot: () =>
+                    Effect.sync(() =>
+                      Option.some({
+                        on,
+                        ended: !on,
+                        holding: "Відповімо згодом.",
+                        fallbackMinutes: 180,
+                      }),
+                    ),
+                  chatFacts: () =>
+                    Effect.succeed({ answeredBefore: true, ownerAt: null, autoToday: 0 }),
+                }),
+                Layer.mock(Memory.BotMemoryStore)({
+                  notes: () =>
+                    Effect.succeed([
+                      {
+                        id: "n1",
+                        text: "Садок працює з 7:30 до 18:00",
+                        status: "fresh",
+                        source: { by: "user", at: "2026-11-01T00:00:00.000Z" },
+                      },
+                    ]),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      let at = Date.parse("2026-11-12T15:00:00.000Z");
+      const burst = (id: number) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(at);
+          const message: TgMessageRow = {
+            chatId: 3003,
+            messageId: id,
+            at: DateTime.formatIso(DateTime.makeUnsafe(at)),
+            from: "them",
+            senderId: 7,
+            senderName: "Оксана",
+            text: "До котрої можна забрати Марічку?",
+            media: null,
+            replyTo: null,
+            mentioned: false,
+            edited: false,
+            forwarded: false,
+          };
+          heardSoFar.push(message);
+          yield* inbound.heard(chat, message, []);
+          at += 61_000;
+          yield* TestClock.setTime(at);
+          yield* inbound.tick;
+        });
+
+      vetoes.push("clear");
+      yield* burst(1);
+      topics.push("payment");
+      yield* burst(2);
+      vetoes.push("none");
+      yield* burst(3);
+      vetoes.push("health");
+      yield* burst(4);
+      // Past autopilot's end the chat is Draft: a plain card, and the veto is not asked.
+      on = false;
+      vetoes.push("clear");
+      yield* burst(5);
+      const made = yield* Ref.get(calls);
+      assert.deepStrictEqual(
+        made.map(([how, reply]) => [how, reply.replyTo, reply.held ?? null]),
+        [
+          ["auto", 1, null],
+          ["card", 2, "topic"],
+          ["card", 3, "offline"],
+          ["card", 4, "veto"],
+          ["card", 5, null],
+        ],
+      );
+      assert.deepStrictEqual(vetoes, ["clear"]);
+      // Every reply goes to the chat whose burst it answers, whatever the model wrote.
+      assert.isTrue(made.every(([, reply]) => reply.chatId === chat.chatId));
+      // A send the vault later refuses becomes a card with the same holding-reply time.
+      assert.strictEqual(
+        made[0]![1].fallbackAt,
+        DateTime.formatIso(
+          DateTime.makeUnsafe(Date.parse("2026-11-12T15:01:01.000Z") + 3 * 3_600_000),
+        ),
+      );
+      assert.strictEqual(
+        made[1]![1].fallbackAt,
+        DateTime.formatIso(
+          DateTime.makeUnsafe(Date.parse("2026-11-12T15:02:02.000Z") + 3 * 3_600_000),
+        ),
+      );
+    }).pipe(
+      Effect.provide(
+        Records.layer.pipe(
+          Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
+          Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "inbound-auto" })),
           Layer.provideMerge(NodeServices.layer),
         ),
       ),

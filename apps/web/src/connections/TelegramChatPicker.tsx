@@ -16,6 +16,7 @@ import { plural, t, uiLanguage } from "../i18n";
 import { cn } from "../lib/utils";
 import { ACTION_ROW, FIELD_ROW, failed, Row, Section } from "./rows";
 import { TG_ROLE_LABEL, tgAccountStatus } from "./TelegramAccounts";
+import { TelegramAutopilot } from "./TelegramAutopilot";
 import { useTelegramLogin, warnDeviceLeft } from "./TelegramLoginSheet";
 
 const reason = (cause: unknown) =>
@@ -26,6 +27,7 @@ const PICK = {
   off: { en: "Off", uk: "Не читати", ru: "Не читать" },
   read: { en: "Read", uk: "Читати", ru: "Читать" },
   draft: { en: "Draft", uk: "Чернетки", ru: "Черновики" },
+  auto: { en: "Auto", uk: "Авто", ru: "Авто" },
 } as const;
 type PickMode = keyof typeof PICK;
 
@@ -107,6 +109,9 @@ export function TelegramAccountPage({
           </Button>
         </li>
       </Section>
+      {broken || account.role !== "desk" ? null : (
+        <TelegramAutopilot environmentId={environmentId} account={account} onChanged={onChanged} />
+      )}
       {broken ? null : (
         <TelegramChatPicker
           environmentId={environmentId}
@@ -137,6 +142,7 @@ function TelegramChatPicker({
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
+  const [now] = useState(() => Date.now());
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the account's chat list from the vault
   useEffect(() => {
@@ -229,6 +235,7 @@ function TelegramChatPicker({
           holder={held.has(row.chatId) ? nameOf(held.get(row.chatId)?.accountKey ?? "") : null}
           busy={busy}
           drafts={account.role === "desk" && row.drafts}
+          auto={autopilot}
           onMode={(mode) => setMode(row, mode)}
         />
       ));
@@ -237,6 +244,9 @@ function TelegramChatPicker({
       {t("None")}
     </li>
   );
+  // Auto is offered while autopilot has an end ahead; the vault refuses it otherwise.
+  const until = account.autopilot?.until ?? null;
+  const autopilot = until !== null && Date.parse(until) > now;
   const groups = group("group");
   const channels = group("channel");
   const dms = group("dm");
@@ -325,6 +335,7 @@ function ChatRow({
   holder,
   busy,
   drafts,
+  auto,
   onMode,
 }: {
   row: TgDialog;
@@ -332,9 +343,10 @@ function ChatRow({
   holder: string | null;
   busy: boolean;
   drafts: boolean;
+  auto: boolean;
   onMode: (mode: PickMode) => void;
 }) {
-  const mode: PickMode = row.mode === "auto" ? "draft" : row.mode;
+  const mode: PickMode = row.mode;
   const on = row.mode !== "off";
   const messages =
     stored && on
@@ -375,13 +387,19 @@ function ChatRow({
         value={[mode]}
         onValueChange={(values) => {
           const next = values[0];
-          if ((next === "off" || next === "read" || next === "draft") && next !== mode)
+          if (
+            (next === "off" || next === "read" || next === "draft" || next === "auto") &&
+            next !== mode
+          )
             onMode(next);
         }}
       >
         <Toggle value="off">{PICK.off[uiLanguage]}</Toggle>
         <Toggle value="read">{PICK.read[uiLanguage]}</Toggle>
         {drafts ? <Toggle value="draft">{PICK.draft[uiLanguage]}</Toggle> : null}
+        {drafts && (auto || mode === "auto") ? (
+          <Toggle value="auto">{PICK.auto[uiLanguage]}</Toggle>
+        ) : null}
       </ToggleGroup>
     </li>
   );

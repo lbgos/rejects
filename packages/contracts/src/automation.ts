@@ -1,6 +1,7 @@
 /**
- * One list over what already runs on its own: bot schedules and connection watchers. Nothing here
- * is stored as an automation; each row is projected from its owner, and actions go back to it.
+ * One list over what already runs on its own: bot schedules, connection watchers and Telegram
+ * autopilot. Nothing here is stored as an automation; each row is projected from its owner, and
+ * actions go back to it.
  */
 import * as Schema from "effect/Schema";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
@@ -8,7 +9,7 @@ import { IsoDateTime, ThreadId } from "./baseSchemas.ts";
 import { ConnectionKind } from "./connections.ts";
 import { ScheduledTaskSchedule } from "./scheduledTask.ts";
 
-export const AutomationKind = Schema.Literals(["schedule", "watch"]);
+export const AutomationKind = Schema.Literals(["schedule", "watch", "desk"]);
 export type AutomationKind = typeof AutomationKind.Type;
 
 export const AutomationStatus = Schema.Literals(["active", "paused", "done"]);
@@ -21,7 +22,7 @@ export type AutomationPausedBy = typeof AutomationPausedBy.Type;
 export const AutomationOutcome = Schema.Literals(["ok", "failed", "missed"]);
 export type AutomationOutcome = typeof AutomationOutcome.Type;
 
-/** `task:<scheduledTaskId>` or `watch:<connectionKind>`. */
+/** `task:<scheduledTaskId>`, `watch:<connectionKind>` or `desk:<telegramAccountKey>`. */
 export const Automation = Schema.Struct({
   id: Schema.String,
   kind: AutomationKind,
@@ -44,6 +45,10 @@ export const Automation = Schema.Struct({
   lastThreadId: Schema.NullOr(ThreadId),
   expiresAt: Schema.NullOr(IsoDateTime),
   running: Schema.Boolean,
+  /** Telegram autopilot only: its replies over the last 24 hours. */
+  desk: Schema.optionalKey(
+    Schema.Struct({ sent: Schema.Int, held: Schema.Int, offline: Schema.Int }),
+  ),
 });
 export type Automation = typeof Automation.Type;
 

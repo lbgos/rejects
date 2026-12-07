@@ -2,6 +2,7 @@ import {
   type EnvironmentId,
   TELEGRAM_DESK_ENDPOINTS as TG,
   TG_REPLY_MAX_LENGTH,
+  type TgHeldReason,
   type TgReply,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -12,7 +13,7 @@ import { botRequest } from "../bots/http";
 import { Button } from "../components/ui/button";
 import { Textarea } from "../components/ui/textarea";
 import { useMediaQuery } from "../hooks/useMediaQuery";
-import { t, uiLocales } from "../i18n";
+import { t, uiLocales, type UiText } from "../i18n";
 import { usePreparedConnection } from "../state/session";
 import { failed } from "./rows";
 
@@ -38,18 +39,48 @@ const clock = (iso: string) =>
     minute: "2-digit",
   });
 
+/** Why autopilot left a reply in an Auto chat to the owner. */
+const HELD: Record<TgHeldReason, UiText> = {
+  no_draft: "Autopilot had no reply it could send.",
+  topic: "Autopilot never answers this topic.",
+  basis: "None of your notes covers this.",
+  contact: "The reply has a link, a phone number or an amount.",
+  first: "The first message in this chat.",
+  cooldown: "You wrote in this chat less than 2 hours ago.",
+  chat_cap: "Autopilot already answered 5 times here today.",
+  old: "The message is more than 2 hours old.",
+  veto: "The safety check stopped it.",
+  offline: "The safety check was offline.",
+  limit: "Telegram’s or the account’s limits held it.",
+};
+
+const waiting = (reply: TgReply): string | null => {
+  const why =
+    reply.error === null
+      ? reply.held === null
+        ? null
+        : t(HELD[reply.held])
+      : reply.retryAt === null
+        ? reply.error
+        : t("Held by Telegram’s limits until {time}", { time: clock(reply.retryAt) });
+  const holding =
+    reply.holdingAt === null
+      ? null
+      : t("Holding reply sent at {time}", { time: clock(reply.holdingAt) });
+  return [why, holding].filter((part) => part !== null).join(" · ") || null;
+};
+
 const outcome = (reply: TgReply): string | null => {
   switch (reply.status) {
     case "pending":
-      return reply.error === null
-        ? null
-        : reply.retryAt === null
-          ? reply.error
-          : t("Held by Telegram’s limits until {time}", { time: clock(reply.retryAt) });
+      return waiting(reply);
     case "sending":
       return t("Sending…");
     case "sent":
-      return reply.error ?? (reply.edited ? t("Sent as you wrote it") : t("Sent"));
+      return (
+        reply.error ??
+        (reply.auto ? t("Sent by autopilot") : reply.edited ? t("Sent as you wrote it") : t("Sent"))
+      );
     case "skipped":
       return t("Skipped");
     case "superseded":

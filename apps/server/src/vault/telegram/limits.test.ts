@@ -49,6 +49,11 @@ describe("takeSend", () => {
       wait: MIDNIGHT_S,
     },
     {
+      name: "a holding reply after 100 autopilot ones",
+      fields: { actor: "hold" as const, day: day({ total: 100, auto: 100 }) },
+      wait: MIDNIGHT_S,
+    },
+    {
       name: "a user send after 100 autopilot ones",
       fields: { day: day({ total: 100, auto: 100 }) },
       wait: null,
@@ -61,6 +66,15 @@ describe("takeSend", () => {
   ])("$name", ({ fields, wait }) => {
     const taken = send(fields);
     expect(taken.ok ? null : Math.ceil(taken.retryAfterMs / 1_000)).toBe(wait);
+  });
+
+  it("marks the two spacing waits, and only them, as a gap", () => {
+    const gap = (taken: ReturnType<typeof send>) => (taken.ok ? null : taken.gap);
+    expect([
+      gap(send({ lastAt: NOON - 1_000 })),
+      gap(send({ chatLastAt: NOON - 1_000 })),
+      gap(send({ day: day({ total: 150 }) })),
+    ]).toEqual([true, true, false]);
   });
 
   it("counts the send it allows", () => {
@@ -84,6 +98,7 @@ describe("sendTextRefusal", () => {
     { text: "Розклад тут: https://sadok.ua/plan", actor: "auto" as const, refused: /link/ },
     { text: "Напишіть @buhgalter_sadok", actor: "auto" as const, refused: /mention/ },
     { text: "Пишіть на sadok.com.ua", actor: "auto" as const, refused: /link/ },
+    { text: "Напишіть @buhgalter_sadok", actor: "hold" as const, refused: /mention/ },
   ])("$actor: $text", ({ text, actor, refused }) => {
     const result = sendTextRefusal(text, actor);
     if (refused === undefined) expect(result).toBeUndefined();

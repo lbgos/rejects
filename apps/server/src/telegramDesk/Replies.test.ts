@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId, type TgReply } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -11,8 +11,9 @@ import * as Vault from "../connections/VaultClient.ts";
 import Migration093 from "../persistence/Migrations/093_TelegramDesk.ts";
 import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import Migration095 from "../persistence/Migrations/095_TelegramReplies.ts";
+import Migration096 from "../persistence/Migrations/096_TelegramAutopilot.ts";
 import type { CardButton } from "../telegram/Telegram.ts";
-import { type NewReply, Replies, layer as RepliesLayer } from "./Replies.ts";
+import { autopilotDigest, type NewReply, Replies, layer as RepliesLayer } from "./Replies.ts";
 import * as Store from "./TelegramDeskStore.ts";
 
 const NOW = 1_800_000_000_000;
@@ -28,17 +29,29 @@ type SendAnswer =
       readonly peerFlood: boolean;
       readonly outcome?: "answered" | "unconfirmed" | "delivered" | null;
       readonly delivered?: string | null;
+      readonly brief?: boolean;
+      readonly gap?: boolean;
     }
-  | "unavailable";
+  | "unavailable"
+  | { readonly refused: string };
+
+const HOLDING = "Дякуємо! Відповімо трохи згодом.";
 
 /** The vault's `/tg/send`: every request, answered from a queue, else with a new message id. */
 const makeVault = () => {
   const sends: Array<Record<string, unknown>> = [];
   const answers: Array<SendAnswer> = [];
+  const autopilot = { until: iso(NOW + 86_400_000), paused: false, holding: HOLDING };
   const call = <S extends Schema.Top>(path: string, body: object, _success: S) =>
     Effect.gen(function* () {
       // Lets a second decide run while this one waits on the vault.
       yield* Effect.yieldNow;
+      if (path === "/tg/state")
+        return {
+          apiSetAt: null,
+          chats: [],
+          accounts: [{ key: "b", autopilot: { ...autopilot, fallbackMinutes: 180 } }],
+        } as S["Type"];
       sends.push({ path, ...body });
       const answer = answers.shift() ?? {
         messageId: 900 + sends.length,
@@ -47,11 +60,14 @@ const makeVault = () => {
       };
       if (answer === "unavailable")
         return yield* new Vault.VaultCallError({ message: "vault down", unavailable: true });
+      if ("refused" in answer)
+        return yield* new Vault.VaultCallError({ message: answer.refused, unavailable: false });
       return { outcome: null, ...answer } as S["Type"];
     });
   return {
     sends,
     answers,
+    autopilot,
     layer: Layer.succeed(Vault.VaultClient, Vault.VaultClient.of({ call })),
   };
 };
@@ -77,6 +93,7 @@ const setup = Effect.gen(function* () {
   yield* Migration093;
   yield* Migration094;
   yield* Migration095;
+  yield* Migration096;
   for (const [chatId, kind] of [
     [PARENTS, "group"],
     [OKSANA, "dm"],
@@ -322,6 +339,229 @@ describe("Replies", () => {
       assert.match(sent.error ?? "", /earlier version was already delivered/);
       const stored = yield* sql<{ readonly text: string }>`SELECT text FROM tg_messages`;
       assert.deepStrictEqual(stored, [{ text: "Добрий день! До 18:00." }]);
+    }));
+
+  test("autopilot sends once as auto; what the vault refuses it is a card for her", () =>
+    Effect.gen(function* () {
+      const { vault, replies } = yield* setup;
+      const sent = yield* replies.auto(card(OKSANA));
+      assert.deepStrictEqual([sent.status, sent.auto, sent.held], ["sent", true, null]);
+      assert.deepStrictEqual(
+        vault.sends.map((send) => [send.actor, send.key === sent.id, send.text]),
+        [["auto", true, "Добрий день! До 18:00."]],
+      );
+      vault.answers.push({ refused: "The owner wrote in this chat less than 2 hours ago." });
+      const held = yield* replies.auto(card(PARENTS, { replyTo: 41 }));
+      assert.deepStrictEqual(
+        [held.status, held.auto, held.held, held.error],
+        ["pending", false, "limit", "The owner wrote in this chat less than 2 hours ago."],
+      );
+      // Her tap on the held card sends as her.
+      yield* replies.decide({ id: held.id, action: "send" });
+      assert.deepStrictEqual(
+        vault.sends.map((send) => send.actor),
+        ["auto", "auto", "user"],
+      );
+      assert.deepStrictEqual(yield* replies.autopilotDay("b", iso(NOW - 60_000)), {
+        sent: 1,
+        held: 1,
+        offline: 0,
+        heldCards: [{ chatTitle: "Група Сонечко", held: "limit" }],
+      });
+    }));
+
+  it("the digest says what autopilot sent and left to her, and why, in her language", () => {
+    assert.strictEqual(
+      autopilotDigest(
+        {
+          sent: 4,
+          held: 2,
+          offline: 1,
+          heldCards: [
+            { chatTitle: "Оксана", held: "offline" },
+            { chatTitle: "Група Сонечко", held: "topic" },
+          ],
+        },
+        "uk",
+      ),
+      [
+        "Автопілот за добу: надіслано 4, залишено вам 2.",
+        "Із них через недоступну перевірку безпеки: 1.",
+        "• Оксана: Перевірка безпеки була недоступна.",
+        "• Група Сонечко: Автопілот не відповідає на цю тему.",
+      ].join("\n"),
+    );
+  });
+
+  test("her holding reply goes out once a card waits past its time, retried until the vault takes it, never after her answer", () =>
+    Effect.gen(function* () {
+      const { vault, replies } = yield* setup;
+      const fallbackAt = iso(NOW + 3 * 3_600_000);
+      const waiting = yield* replies.create(card(OKSANA, { held: "offline", fallbackAt }));
+      // She answered before its time: that parent gets no holding reply.
+      const answered = yield* replies.create(card(PARENTS, { held: "veto", fallbackAt }));
+      yield* replies.decide({ id: answered.id, action: "send" });
+      yield* replies.tick;
+      yield* TestClock.adjust("3 hours");
+      // Paused: nothing yet. Then a vault that is down, then still connecting, is tried again.
+      vault.autopilot.paused = true;
+      yield* replies.tick;
+      vault.autopilot.paused = false;
+      vault.answers.push("unavailable", {
+        messageId: null,
+        retryAfter: 5,
+        peerFlood: false,
+        brief: true,
+      });
+      yield* replies.tick;
+      yield* replies.tick;
+      yield* TestClock.adjust("5 seconds");
+      yield* replies.tick;
+      yield* replies.tick;
+      yield* replies.tick;
+      const holds = (key: string) =>
+        vault.sends.filter((send) => send.actor === "hold" && send.key === `hold:${key}`);
+      assert.deepStrictEqual(
+        holds(waiting.id).map((send) => [send.text, send.replyTo]),
+        [
+          [HOLDING, 40],
+          [HOLDING, 40],
+          [HOLDING, 40],
+        ],
+      );
+      assert.deepStrictEqual(holds(answered.id), []);
+      const shown = (yield* replies.list(BOT)).find((reply) => reply.id === waiting.id);
+      assert.deepStrictEqual(
+        [shown?.status, shown?.holdingAt],
+        ["pending", iso(NOW + 3 * 3_600_000 + 5_000)],
+      );
+      // A refusal that will not change is not asked again.
+      const refused = yield* replies.create(
+        card(PARENTS, { replyTo: 43, held: "veto", fallbackAt: iso(NOW) }),
+      );
+      vault.answers.push({ refused: "The holding reply already went out in this chat today." });
+      yield* replies.tick;
+      yield* TestClock.adjust("2 minutes");
+      yield* replies.tick;
+      assert.strictEqual(holds(refused.id).length, 1);
+    }));
+
+  test("a brief wait holds a send until it may go; for autopilot a wait past its 2 h makes a card", () =>
+    Effect.gen(function* () {
+      const { vault, replies } = yield* setup;
+      vault.answers.push({ messageId: null, retryAfter: 5, peerFlood: false, brief: true });
+      const spaced = yield* replies.auto(card(OKSANA));
+      assert.strictEqual(spaced.status, "sending");
+      yield* replies.tick;
+      yield* TestClock.adjust("5 seconds");
+      yield* replies.tick;
+      assert.strictEqual(
+        (yield* replies.list(BOT)).find((reply) => reply.id === spaced.id)?.status,
+        "sent",
+      );
+      assert.strictEqual(vault.sends.filter((send) => send.key === spaced.id).length, 2);
+      vault.answers.push({ messageId: null, retryAfter: 36_000, peerFlood: false });
+      const capped = yield* replies.auto(card(PARENTS, { replyTo: 41 }));
+      vault.answers.push({ messageId: null, retryAfter: 7_200, peerFlood: false, brief: true });
+      const late = yield* replies.auto(card(OKSANA, { replyTo: 42 }));
+      assert.deepStrictEqual(
+        [capped.status, capped.held, late.status, late.held],
+        ["pending", "limit", "pending", "limit"],
+      );
+      // Her own send waits out a brief wait too, such as the vault reconnecting after a restart.
+      const hers = yield* replies.create(card(PARENTS, { replyTo: 45 }));
+      vault.answers.push({ messageId: null, retryAfter: 15, peerFlood: false, brief: true });
+      assert.strictEqual(
+        (yield* replies.decide({ id: hers.id, action: "send" })).status,
+        "sending",
+      );
+      yield* TestClock.adjust("15 seconds");
+      yield* replies.tick;
+      assert.strictEqual(
+        (yield* replies.list(BOT)).find((reply) => reply.id === hers.id)?.status,
+        "sent",
+      );
+    }));
+
+  test("every vault answer: the holding reply and an autopilot send wait it out in their window, or stop", () =>
+    Effect.gen(function* () {
+      const { sql, vault, replies } = yield* setup;
+      const wait = (seconds: number) => ({
+        messageId: null,
+        retryAfter: seconds,
+        peerFlood: false,
+      });
+      // The parent wrote a minute ago: autopilot may answer for 2 h, the holding reply for 48 h.
+      const table: ReadonlyArray<
+        readonly [
+          string,
+          SendAnswer,
+          "again" | "stop" | number,
+          "again" | TgReply["status"] | number,
+        ]
+      > = [
+        ["the 5 s spacing or a vault still connecting", { ...wait(5), brief: true }, 5, 5],
+        ["an older vault's spacing", { ...wait(5), gap: true }, 5, 5],
+        ["slow mode or a flood wait", wait(60), 60, 60],
+        ["a day cap that resets within 2 h", wait(3_600), 3_600, 3_600],
+        ["a day cap that resets later that day", wait(36_000), 36_000, "pending"],
+        ["a day cap that resets past the window", wait(48 * 3_600), "stop", "pending"],
+        ["Telegram's day limit", { ...wait(86_400), peerFlood: true }, "stop", "pending"],
+        ["her answer", { ...wait(0), retryAfter: null, outcome: "answered" }, "stop", "superseded"],
+        [
+          "a send that may have landed",
+          { ...wait(0), retryAfter: null, outcome: "unconfirmed" },
+          60,
+          "pending",
+        ],
+        ["the vault down", "unavailable", "again", "again"],
+        ["Auto off in that chat", { refused: "This chat is not on autopilot." }, "stop", "pending"],
+      ];
+      const holding: Array<readonly [string, "again" | "stop" | number]> = [];
+      for (const [name, answer] of table) {
+        const reply = yield* replies.create(card(OKSANA, { held: "veto", fallbackAt: iso(NOW) }));
+        vault.answers.push(answer);
+        yield* replies.tick;
+        const [row] = yield* sql<{ readonly fallback_at: string | null }>`
+          SELECT fallback_at FROM bot_replies WHERE id = ${reply.id}
+        `;
+        const at = row?.fallback_at ?? null;
+        holding.push([
+          name,
+          at === null ? "stop" : at === iso(NOW) ? "again" : (Date.parse(at) - NOW) / 1000,
+        ]);
+      }
+      assert.deepStrictEqual(
+        holding,
+        table.map(([name, , hold]) => [name, hold]),
+      );
+      const auto: Array<readonly [string, "again" | TgReply["status"] | number]> = [];
+      for (const [name, answer] of table) {
+        vault.answers.push(answer);
+        const sent = yield* replies.auto(card(PARENTS));
+        auto.push([
+          name,
+          sent.status !== "sending"
+            ? sent.status
+            : sent.retryAt === null
+              ? "again"
+              : (Date.parse(sent.retryAt) - NOW) / 1000,
+        ]);
+        if (sent.status === "pending") assert.strictEqual(sent.held, "limit");
+      }
+      assert.deepStrictEqual(
+        auto,
+        table.map(([name, , , autopilot]) => [name, autopilot]),
+      );
+      // Autopilot ended: the holding reply is not asked for, and never will be.
+      vault.autopilot.until = iso(NOW - 1);
+      const ended = yield* replies.create(card(OKSANA, { held: "veto", fallbackAt: iso(NOW) }));
+      const asked = vault.sends.length;
+      yield* replies.tick;
+      const [row] = yield* sql<{ readonly fallback_at: string | null }>`
+        SELECT fallback_at FROM bot_replies WHERE id = ${ended.id}
+      `;
+      assert.deepStrictEqual([vault.sends.length - asked, row?.fallback_at], [0, null]);
     }));
 
   test("a card's why holds no link, mention or long number, whoever wrote it", () =>
