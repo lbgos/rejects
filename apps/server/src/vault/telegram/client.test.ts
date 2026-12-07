@@ -4,14 +4,18 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-/** PR 4 adds getMessages, readHistory, sendTyping and sendText here, and nowhere else. */
+/** Login and read, plus the four a reply needs: getMessages, readHistory, sendTyping, sendText. */
 const METHODS = [
   "checkPassword",
   "getHistory",
   "getMe",
+  "getMessages",
   "iterDialogs",
   "logOut",
+  "readHistory",
   "sendCode",
+  "sendText",
+  "sendTyping",
   "signIn",
   "signInQr",
 ];
@@ -25,7 +29,7 @@ const importsFrom = (source: string, specifier: string) =>
     .toSorted();
 
 it.layer(NodeServices.layer)("Telegram client boundary", (it) => {
-  it.effect("calls Telegram through eight login and read methods and nothing else", () =>
+  it.effect("calls Telegram through twelve login, read and reply methods and nothing else", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;

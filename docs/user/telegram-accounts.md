@@ -2,7 +2,8 @@
 
 A bot can read Telegram chats from a person's own Telegram account, such as family groups and
 channels. The account is logged in on the server's account vault; the bot receives the messages of
-the chats you turn on, and nothing else. In this version an account only reads.
+the chats you turn on, and nothing else. A desk account can also answer, but only with a reply you
+approve.
 
 Open **You → Telegram accounts**.
 
@@ -16,8 +17,8 @@ One app serves every account you connect.
 ## Connect an account
 
 1. Select **Add account**, pick the role and the bot that receives the chats, then **Log in to
-   Telegram**. **Read only** never writes to Telegram. **Desk** is for an account a bot will later
-   answer from; for now it reads too.
+   Telegram**. **Read only** never writes to Telegram. **Desk** reads too, and in chats set to
+   **Draft** it sends the replies you approve.
 2. On a computer, scan the QR code with the phone that has the account: in Telegram open
    **Settings → Devices → Link Desktop Device**. On a phone, or when nobody can scan, type the phone
    number and then the code Telegram sends to the account, and the two-step verification password
@@ -42,6 +43,29 @@ stays with the bot.
 **Disconnect** logs the session out and removes the account and its chat choices; what the bot
 already received stays. If Telegram does not answer the logout, a warning says so: end the session
 in Telegram under **Settings → Devices**.
+
+## Draft replies
+
+On a desk account, set a group or a private chat to **Draft**. When a parent asks the staff
+something, the bot drafts a reply from your own notes and shows it as a card at the end of its chat
+and in your Telegram chat with the bot. In a group it drafts only when a message mentions the
+account, replies to you, calls the bot by name, or is plainly a question for the staff.
+
+- **Send** sends exactly the text on the card from the desk account: as a quoted reply in a group,
+  as a plain message in a private chat. A second tap, or a tap on another device, sends nothing more.
+- **Edit** lets you change the text first. In Telegram, reply to the card with the new text; the
+  card shows it, and **Send** then sends that. Replies you edit count as your own answers for what
+  the bot learns.
+- **Skip** closes the card. Nothing reaches Telegram.
+
+A card closes by itself when you answer in the chat yourself, when a newer message arrives in that
+chat, when the chat moves to another account, or 48 hours after the parent's message. A draft never
+holds a link, an @mention or a long number that is not in your notes; when the bot would need one,
+the card has no draft and you write the reply. Telegram limits how often an account may write: a
+card held by those limits says until when, and **Send** works again after that. When Telegram does
+not confirm a send, the card stays open and says so; sending it again never posts a second copy. If
+the first version had landed after all, the card says so and shows the words that went out. A
+message you already answered in Telegram is never answered twice.
 
 ## What the bot learns
 

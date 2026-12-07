@@ -34,6 +34,7 @@ import {
   TgWaitResult,
 } from "../vault/telegram/wire.ts";
 import { Inbound } from "./Inbound.ts";
+import { Replies } from "./Replies.ts";
 import {
   type ChatRow,
   chatKey,
@@ -126,6 +127,7 @@ export const make = Effect.gen(function* () {
   const connections = yield* ConnectionStore;
   // Absent in tests of the pump alone; the server always provides it.
   const inbound = yield* Effect.serviceOption(Inbound);
+  const replies = yield* Effect.serviceOption(Replies);
   const fail = (error: { readonly message: string }) =>
     new TelegramDeskError({ message: error.message });
   const saved = Effect.mapError(() => fail({ message: "Could not save Telegram messages." }));
@@ -258,6 +260,7 @@ export const make = Effect.gen(function* () {
 
   const tick = Effect.gen(function* () {
     if (Option.isSome(inbound)) yield* inbound.value.tick;
+    if (Option.isSome(replies)) yield* replies.value.tick;
     const at = yield* now;
     lastSweep ??= at;
     lastPrune ??= at;
@@ -330,7 +333,7 @@ export const make = Effect.gen(function* () {
     const at = yield* now;
     const chats = yield* store.applyWait(result, previous, isoOf(at)).pipe(saved);
     for (const chat of chats) spoke.add(chatKey(chat.botThreadId, chat.chatId));
-    if (Option.isSome(inbound) && chats.length > 0) {
+    if (chats.length > 0) {
       const rows = yield* store.chats.pipe(saved);
       for (const event of result.events) {
         if (event.type !== "message") continue;
@@ -340,10 +343,36 @@ export const make = Effect.gen(function* () {
             row.chatId === event.chatId &&
             row.mode !== "off",
         );
-        if (chat !== undefined)
+        if (chat === undefined) continue;
+        // The owner answered in Telegram herself: the chat's open card is moot.
+        if (Option.isSome(replies) && event.from === "owner" && !event.edited)
+          yield* replies.value
+            .supersede(chat.botThreadId, [chat.chatId])
+            .pipe(Effect.ignore({ log: true }));
+        if (Option.isSome(inbound))
           yield* inbound.value.heard(chat, event, callNames.get(chat.botThreadId) ?? []);
       }
     }
+  });
+
+  /** A move hands the chats to another account: cards drafted for the old one never send. */
+  const move = Effect.fn("TelegramDesk.move")(function* (input: {
+    readonly from: string;
+    readonly to: string;
+    readonly chatIds: ReadonlyArray<number>;
+  }) {
+    const before = (yield* store.chats.pipe(saved)).filter(
+      (row) => row.accountKey === input.from && input.chatIds.includes(row.chatId),
+    );
+    yield* thenSync("/tg/move", input);
+    if (Option.isNone(replies)) return;
+    for (const botThreadId of new Set(before.map((row) => row.botThreadId)))
+      yield* replies.value
+        .supersede(
+          botThreadId,
+          before.filter((row) => row.botThreadId === botThreadId).map((row) => row.chatId),
+        )
+        .pipe(Effect.mapError(fail));
   });
 
   const passThrough = (path: string, body: object) => call(path, body, Ok).pipe(Effect.asVoid);
@@ -382,7 +411,7 @@ export const make = Effect.gen(function* () {
       return rows.map((row): TgDialog => ({ ...row, known: known.has(row.chatId) }));
     }),
     setChat: Effect.fn("TelegramDesk.setChat")((input) => thenSync("/tg/chat", input)),
-    move: Effect.fn("TelegramDesk.move")((input) => thenSync("/tg/move", input)),
+    move,
     pause: Effect.fn("TelegramDesk.pause")((input) => passThrough("/tg/pause", input)),
     disconnect: Effect.fn("TelegramDesk.disconnect")((accountKey) =>
       call("/tg/disconnect", { accountKey }, TgSessionEnd).pipe(Effect.tap(() => sync)),

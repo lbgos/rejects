@@ -25,7 +25,9 @@ const reason = (cause: unknown) =>
 const PICK = {
   off: { en: "Off", uk: "Не читати", ru: "Не читать" },
   read: { en: "Read", uk: "Читати", ru: "Читать" },
+  draft: { en: "Draft", uk: "Чернетки", ru: "Черновики" },
 } as const;
+type PickMode = keyof typeof PICK;
 
 export function TelegramAccountPage({
   environmentId,
@@ -205,7 +207,7 @@ function TelegramChatPicker({
       }, failed)
       .finally(() => setBusy(false));
   };
-  const setMode = (row: TgDialog, mode: "off" | "read") =>
+  const setMode = (row: TgDialog, mode: PickMode) =>
     run(
       botRequest(environmentId, TG.chat, {
         accountKey: account.key,
@@ -226,6 +228,7 @@ function TelegramChatPicker({
           stored={mine.get(row.chatId)}
           holder={held.has(row.chatId) ? nameOf(held.get(row.chatId)?.accountKey ?? "") : null}
           busy={busy}
+          drafts={account.role === "desk" && row.drafts}
           onMode={(mode) => setMode(row, mode)}
         />
       ));
@@ -321,14 +324,17 @@ function ChatRow({
   stored,
   holder,
   busy,
+  drafts,
   onMode,
 }: {
   row: TgDialog;
   stored: TgChat | undefined;
   holder: string | null;
   busy: boolean;
-  onMode: (mode: "off" | "read") => void;
+  drafts: boolean;
+  onMode: (mode: PickMode) => void;
 }) {
+  const mode: PickMode = row.mode === "auto" ? "draft" : row.mode;
   const on = row.mode !== "off";
   const messages =
     stored && on
@@ -366,14 +372,16 @@ function ChatRow({
         aria-label={row.title}
         className="shrink-0"
         disabled={busy || holder !== null}
-        value={[on ? "read" : "off"]}
+        value={[mode]}
         onValueChange={(values) => {
           const next = values[0];
-          if ((next === "off" || next === "read") && (next === "read") !== on) onMode(next);
+          if ((next === "off" || next === "read" || next === "draft") && next !== mode)
+            onMode(next);
         }}
       >
         <Toggle value="off">{PICK.off[uiLanguage]}</Toggle>
         <Toggle value="read">{PICK.read[uiLanguage]}</Toggle>
+        {drafts ? <Toggle value="draft">{PICK.draft[uiLanguage]}</Toggle> : null}
       </ToggleGroup>
     </li>
   );

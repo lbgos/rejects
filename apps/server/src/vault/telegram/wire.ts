@@ -89,5 +89,25 @@ export const TgVaultDialog = Schema.Struct({
   lastAt: Schema.NullOr(Schema.String),
   mode: TgMode,
   botThreadId: Schema.NullOr(ThreadId),
+  /** Absent from a vault older than reply drafts. */
+  drafts: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
 export type TgVaultDialog = typeof TgVaultDialog.Type;
+
+/** A send went out (`messageId`), or must wait `retryAfter` seconds; `peerFlood` started a day's block. */
+export const TgSendResult = Schema.Struct({
+  messageId: Schema.NullOr(Schema.Int),
+  retryAfter: Schema.NullOr(Schema.Int),
+  peerFlood: Schema.Boolean,
+  /**
+   * `answered`: the owner or the desk already wrote in the chat after `replyTo`, so nothing went
+   * out. `unconfirmed`: Telegram failed the send, which may still have landed. `delivered`: an
+   * earlier attempt with other words had landed and this text did not go out.
+   */
+  outcome: Schema.NullOr(Schema.Literals(["answered", "unconfirmed", "delivered"])).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /** With `delivered`: the words that went out, when the chat's history still shows them. */
+  delivered: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+export type TgSendResult = typeof TgSendResult.Type;
