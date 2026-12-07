@@ -184,7 +184,7 @@ const make = Effect.gen(function* () {
   const systemOne = yield* SystemOne.SystemOne;
   const fs = yield* FileSystem.FileSystem;
   const shadowFile = (yield* Path.Path).join(config.stateDir, "system-one-shadow.jsonl");
-  // Ids the classifier left unanswered on each kind's last poll; a restart only costs one retry.
+  // Ids the classifier left unanswered on each kind's last answered poll; a restart costs one retry.
   const unanswered = new Map<ConnectionKind, ReadonlySet<string>>();
 
   const fail = (message: string) => new ConnectionsError({ message });
