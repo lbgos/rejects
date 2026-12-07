@@ -190,6 +190,21 @@ describe("watcher branches", () => {
       retried: new Set(failed.unanswered),
     });
     assert.deepStrictEqual([second.seen, second.unanswered], [["drop", "none"], []]);
+    // A failed call marks nothing new, so the next answered skip is only the first.
+    const cold = settleBatch({
+      classified: rest,
+      dropped: [],
+      judged: Option.none(),
+      retried: new Set(),
+    });
+    assert.deepStrictEqual([cold.seen, cold.unanswered], [[], []]);
+    const afterFailure = settleBatch({
+      classified: rest,
+      dropped: [],
+      judged: judgedAll(["drop"]),
+      retried: new Set(cold.unanswered),
+    });
+    assert.deepStrictEqual([afterFailure.seen, afterFailure.unanswered], [["drop"], ["none"]]);
   });
 
   it("logs ids and numbers only", () => {
