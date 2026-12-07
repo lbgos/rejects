@@ -85,7 +85,7 @@ const live = (seq: number, chatId: number, messageId: number, accountKey = "a"):
 /** The vault as the server sees it: bindings, queued `/tg/wait` answers and a history source. */
 const makeVault = () => {
   const vault = {
-    accounts: [account("a", "Olena"), account("b", "Sadok")],
+    accounts: [account("a", "Anna"), account("b", "Sadok")],
     chats: [] as Array<TgVaultChat>,
     waits: [] as Array<TgWaitResult>,
     last: { stream: "s1", next: 0 },
@@ -380,14 +380,14 @@ describe("TelegramDesk accounts", () => {
       vault.history = () => ({ messages: [row(PARENTS, 11)], retryAfter: null });
       const desk = yield* setup(vaultLayer);
       yield* desk.state;
-      const olena = account("a", "Olena");
-      vault.accounts[0] = { ...olena, status: "error", error: "Telegram ended this session." };
+      const anna = account("a", "Anna");
+      vault.accounts[0] = { ...anna, status: "error", error: "Telegram ended this session." };
       yield* desk.tick;
-      vault.accounts[0] = { ...olena, paused: true };
+      vault.accounts[0] = { ...anna, paused: true };
       yield* TestClock.adjust("1 minute");
       yield* desk.tick;
       assert.deepStrictEqual(historyRequests(vault.requests), []);
-      vault.accounts[0] = olena;
+      vault.accounts[0] = anna;
       yield* TestClock.adjust("1 minute");
       yield* desk.tick;
       assert.strictEqual(historyRequests(vault.requests).length, 1);
