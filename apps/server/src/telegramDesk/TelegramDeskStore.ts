@@ -28,6 +28,17 @@ export interface ChatRow {
   readonly syncedAt: string | null;
 }
 
+export interface StoredMessage {
+  readonly messageId: number;
+  readonly at: string;
+  readonly from: TgMessageRow["from"];
+  readonly senderName: string;
+  readonly text: string;
+  readonly media: string | null;
+  readonly replyTo: number | null;
+  readonly mentioned: boolean;
+}
+
 export interface Cursor {
   readonly stream: string;
   readonly next: number;
@@ -73,6 +84,11 @@ export class TelegramDeskStore extends Context.Service<
     /** The newest message time this bot stored from the chat through other accounts. */
     readonly floorAt: (chat: ChatRow) => Effect.Effect<string | null, SqlError.SqlError>;
     readonly prune: (before: string) => Effect.Effect<void, SqlError.SqlError>;
+    /** The chat's newest messages for this bot, oldest first. */
+    readonly recent: (
+      chat: ChatRow,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<StoredMessage>, SqlError.SqlError>;
   }
 >()("t3/telegramDesk/TelegramDeskStore") {}
 
@@ -91,15 +107,16 @@ const make = Effect.gen(function* () {
   const upsertMessage = (chat: ChatRow, message: TgMessageRow) => sql`
     INSERT INTO tg_messages (
       account_key, chat_id, message_id, bot_thread_id, at, sender, sender_id, sender_name, text,
-      media, reply_to, mentioned
+      media, reply_to, mentioned, forwarded
     ) VALUES (
       ${chat.accountKey}, ${chat.chatId}, ${message.messageId}, ${chat.botThreadId}, ${message.at},
       ${message.from}, ${message.senderId}, ${message.senderName}, ${message.text},
-      ${message.media}, ${message.replyTo}, ${message.mentioned ? 1 : 0}
+      ${message.media}, ${message.replyTo}, ${message.mentioned ? 1 : 0},
+      ${message.forwarded ? 1 : 0}
     )
     ON CONFLICT (account_key, chat_id, message_id, bot_thread_id) DO UPDATE SET
       text = excluded.text, media = excluded.media, sender_name = excluded.sender_name,
-      mentioned = excluded.mentioned
+      mentioned = excluded.mentioned, forwarded = excluded.forwarded
   `;
 
   const advance = (chat: ChatRow, messageId: number, now: string) => sql`
@@ -151,6 +168,21 @@ const make = Effect.gen(function* () {
 
   return TelegramDeskStore.of({
     chats,
+    recent: Effect.fn("TelegramDeskStore.recent")((chat, limit) =>
+      sql<Omit<StoredMessage, "mentioned"> & { readonly mentioned: number }>`
+        SELECT message_id AS "messageId", at, sender AS "from", sender_name AS "senderName", text,
+          media, reply_to AS "replyTo", mentioned
+        FROM tg_messages
+        WHERE bot_thread_id = ${chat.botThreadId} AND chat_id = ${chat.chatId}
+          AND account_key = ${chat.accountKey} AND deleted = 0
+        ORDER BY at DESC, message_id DESC
+        LIMIT ${limit}
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({ ...row, mentioned: row.mentioned === 1 })).toReversed(),
+        ),
+      ),
+    ),
     syncChats: Effect.fn("TelegramDeskStore.syncChats")((bound, now) =>
       sql.withTransaction(
         Effect.gen(function* () {

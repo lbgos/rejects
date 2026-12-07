@@ -263,6 +263,10 @@ import * as Automations from "./automations/Automations.ts";
 import * as ConnectionsHttp from "./connections/http.ts";
 import * as VaultClient from "./connections/VaultClient.ts";
 import * as Scheduler from "./scheduling/Scheduler.ts";
+import * as Records from "./bots/Records.ts";
+import * as DeskTools from "./telegramDesk/DeskTools.ts";
+import * as Inbound from "./telegramDesk/Inbound.ts";
+import * as NoteProposals from "./telegramDesk/NoteProposals.ts";
 import * as TelegramDesk from "./telegramDesk/TelegramDesk.ts";
 import * as TelegramDeskHttp from "./telegramDesk/http.ts";
 import * as TelegramDeskStore from "./telegramDesk/TelegramDeskStore.ts";
@@ -944,7 +948,24 @@ const layerMakeRoutesBase = Layer.mergeAll(
 
 const layerMakeRoutesWithBots = layerMakeRoutesBase.pipe(
   Layer.provide(
-    TelegramDesk.layer.pipe(Layer.provide(Layer.merge(VaultClient.layer, TelegramDeskStore.layer))),
+    TelegramDesk.layer.pipe(
+      Layer.provide(
+        Inbound.layer.pipe(
+          Layer.provide(
+            SystemOne.layer.pipe(
+              Layer.provide(Layer.merge(ServerSecretStore.layer, FetchHttpClient.layer)),
+            ),
+          ),
+        ),
+      ),
+      Layer.provide(Layer.mergeAll(VaultClient.layer, TelegramDeskStore.layer, Records.layer)),
+    ),
+  ),
+  Layer.provide(
+    Layer.merge(
+      DeskTools.layer.pipe(Layer.provide(Layer.merge(TelegramDeskStore.layer, Records.layer))),
+      NoteProposals.layer,
+    ),
   ),
   Layer.provide(
     Automations.layer.pipe(
@@ -967,7 +988,9 @@ const layerMakeRoutesWithBots = layerMakeRoutesBase.pipe(
   Layer.provide(
     Layer.merge(MusicLibrary.layer.pipe(Layer.provide(FetchHttpClient.layer)), LabShell.layer),
   ),
-  Layer.provide(Layer.merge(BotService.layer, BotDreams.layer)),
+  Layer.provide(
+    Layer.merge(BotService.layer, BotDreams.layer.pipe(Layer.provide(NoteProposals.layer))),
+  ),
   Layer.provideMerge(
     Layer.merge(BotComputer.layer.pipe(Layer.provideMerge(BotSandbox.layer)), BotRecordings.layer),
   ),

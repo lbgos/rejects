@@ -65,6 +65,7 @@ const message = (chatId: number, messageId: number, extra: Partial<TgMessage> = 
   replyTo: null,
   mentioned: false,
   edited: false,
+  forwarded: false,
   ...extra,
 });
 

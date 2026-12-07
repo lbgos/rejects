@@ -7,8 +7,10 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import { ConnectionStore, parseConnectionsFile } from "../connections/ConnectionStore.ts";
 import * as Vault from "../connections/VaultClient.ts";
 import Migration093 from "../persistence/Migrations/093_TelegramDesk.ts";
+import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import type {
   TgEvent,
   TgHistoryPage,
@@ -66,6 +68,7 @@ const row = (chatId: number, messageId: number, at = NOW - MINUTE): TgMessageRow
   replyTo: null,
   mentioned: false,
   edited: false,
+  forwarded: false,
 });
 
 const live = (seq: number, chatId: number, messageId: number, accountKey = "a"): TgEvent => ({
@@ -87,6 +90,8 @@ const makeVault = () => {
       retryAfter: null,
     }),
     requests: [] as Array<{ readonly path: string; readonly body: Record<string, unknown> }>,
+    /** What the desk wrote to connections.json as the bots it seals. */
+    connections: parseConnectionsFile(""),
   };
   const answer = (path: string, body: Record<string, unknown>): unknown => {
     switch (path) {
@@ -124,17 +129,32 @@ const makeVault = () => {
         ),
       );
     });
-  return { vault, layer: Layer.succeed(Vault.VaultClient, Vault.VaultClient.of({ call })) };
+  const connections = Layer.mock(ConnectionStore)({
+    read: Effect.sync(() => vault.connections),
+    mutate: (change) =>
+      Effect.sync(() => {
+        vault.connections = change(vault.connections);
+        return vault.connections;
+      }),
+  });
+  return {
+    vault,
+    layer: Layer.merge(
+      Layer.succeed(Vault.VaultClient, Vault.VaultClient.of({ call })),
+      connections,
+    ),
+  };
 };
 
 /** A desk over the test's database; a second one on the same database is a server restart. */
-const makeDesk = (vaultLayer: Layer.Layer<Vault.VaultClient>) =>
+const makeDesk = (vaultLayer: Layer.Layer<Vault.VaultClient | ConnectionStore>) =>
   Desk.make.pipe(Effect.provide(vaultLayer));
 
-const setup = (vaultLayer: Layer.Layer<Vault.VaultClient>) =>
+const setup = (vaultLayer: Layer.Layer<Vault.VaultClient | ConnectionStore>) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW);
     yield* Migration093;
+    yield* Migration094;
     return yield* makeDesk(vaultLayer);
   });
 
@@ -388,6 +408,8 @@ describe("TelegramDesk bindings", () => {
       });
       const desk = yield* setup(vaultLayer);
       yield* desk.pumpOnce;
+      // A bot bound to a chat is sealed through connections.json from the first sync on.
+      assert.deepStrictEqual(vault.connections.desk, [BOT]);
       yield* desk.move({ from: "a", to: "b", chatIds: [OKSANA, PARENTS] });
       const dm = yield* chatRow(BOT, OKSANA);
       const group = yield* chatRow(BOT, PARENTS);

@@ -41,6 +41,8 @@ export const ConnectionsFile = Schema.Struct({
   alerts: Schema.Array(Schema.Unknown),
   /** The watcher's last poll per kind. */
   watch: Schema.optionalKey(Schema.Record(Schema.String, ConnectionWatchState)),
+  /** Bots bound to a Telegram chat; the Telegram desk keeps this list. */
+  desk: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 type StoredFile = typeof ConnectionsFile.Type;
 
@@ -54,6 +56,7 @@ export interface ConnectionsFileState {
   readonly seen: Readonly<Record<string, ReadonlyArray<string>>>;
   readonly alerts: ReadonlyArray<ConnectionAlert>;
   readonly watch: Readonly<Partial<Record<ConnectionKind, ConnectionWatchState>>>;
+  readonly desk: ReadonlyArray<string>;
 }
 export type ConnectionsFile = ConnectionsFileState;
 const isAlert = Schema.is(ConnectionAlert);
@@ -74,6 +77,7 @@ const emptyConnectionsFile: ConnectionsFile = {
   seen: {},
   alerts: [],
   watch: {},
+  desk: [],
 };
 
 const fromStored = (stored: StoredFile): ConnectionsFile => ({
@@ -92,6 +96,7 @@ const fromStored = (stored: StoredFile): ConnectionsFile => ({
   watch: Object.fromEntries(
     Object.entries(stored.watch ?? {}).filter(([kind]) => isConnectionKind(kind)),
   ),
+  desk: stored.desk ?? [],
 });
 
 const decodeFile = Schema.decodeUnknownOption(Schema.fromJsonString(ConnectionsFile));
@@ -127,10 +132,12 @@ export class ConnectionStore extends Context.Service<
       change: (current: ConnectionsFile) => ConnectionsFile,
     ) => Effect.Effect<ConnectionsFile, ConnectionStoreError>;
     /**
-     * Whether the bot reads any API connector. Such a bot runs without egress tools or native
-     * shell. Accounts do not count: a bot uses them through its web tools.
+     * Whether the bot reads any API connector or a bound Telegram chat. Such a bot runs without
+     * egress tools or native shell. Accounts do not count: a bot uses them through its web tools.
      */
     readonly held: (botThreadId: ThreadId) => Effect.Effect<boolean>;
+    /** Whether a Telegram chat is bound to the bot, which gives it the Telegram desk tools. */
+    readonly desk: (botThreadId: ThreadId) => Effect.Effect<boolean>;
     readonly grantsOf: (botThreadId: ThreadId) => Effect.Effect<ReadonlyArray<ConnectionKind>>;
   }
 >()("t3/connections/ConnectionStore") {}
@@ -172,7 +179,10 @@ const make = Effect.gen(function* () {
       ),
     ),
     held: Effect.fn("ConnectionStore.held")((botThreadId) =>
-      Effect.sync(() => grantsOf(botThreadId).length > 0),
+      Effect.sync(() => grantsOf(botThreadId).length > 0 || state.desk.includes(botThreadId)),
+    ),
+    desk: Effect.fn("ConnectionStore.desk")((botThreadId) =>
+      Effect.sync(() => state.desk.includes(botThreadId)),
     ),
     grantsOf: Effect.fn("ConnectionStore.grantsOf")((botThreadId) =>
       Effect.sync(() => grantsOf(botThreadId)),

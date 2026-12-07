@@ -60,6 +60,7 @@ export interface TgMessage {
   readonly replyTo: number | null;
   readonly mentioned: boolean;
   readonly edited: boolean;
+  readonly forwarded: boolean;
 }
 
 export type TgUpdate =
@@ -175,6 +176,7 @@ const messageOf = (message: Message, edited: boolean): TgMessage => ({
   replyTo: message.replyToMessage?.id ?? null,
   mentioned: message.isMention,
   edited,
+  forwarded: message.forward !== null,
 });
 
 const codeVia = (type: string): TgSentCode["via"] =>

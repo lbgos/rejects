@@ -229,6 +229,11 @@ export interface OrchestratorMcpServiceShape {
     { delivered: number; failed: number; chat: "posted" | "reply" | "failed" },
     OrchestratorMcpFailure
   >;
+  /**
+   * Marks the caller's run as one that read Telegram chats or records: other people's text. That
+   * run can no longer save memory or schedule tasks, so the text cannot become a standing order.
+   */
+  readonly sealRun: (scope: McpInvocationScope) => Effect.Effect<void, OrchestratorMcpFailure>;
   readonly updateMemory: (
     scope: McpInvocationScope,
     change: {
@@ -1403,6 +1408,21 @@ const make = Effect.gen(function* () {
   // In memory and capped: a run ends long before hundreds of later runs read across.
   const runsThatReadAcross = new Set<string>();
   const runKey = (threadId: ThreadId, runId: string) => `${threadId}\u0000${runId}`;
+  // Runs that read Telegram chats or records. A call outside a run keys on the thread alone.
+  const sealedRuns = new Set<string>();
+  const sealKey = (parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">) =>
+    runKey(parent.thread.id, ThreadManagementService.latestActiveRun(parent)?.id ?? "");
+  const refuseSealed = (
+    parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs"> | undefined,
+  ) =>
+    parent !== undefined && sealedRuns.has(sealKey(parent))
+      ? Effect.fail(
+          failure(
+            "invalid_request",
+            "This turn read Telegram chats or records, which other people wrote, so it cannot save memory or schedule tasks. Tell the user what you would save; they can ask for it in their own message.",
+          ),
+        )
+      : Effect.void;
 
   // `readAcross: "counts"` is for checks that do not speak for the user, such as the child cap.
   const startedByUser = Effect.fn("OrchestratorMcpService.startedByUser")(function* (
@@ -2377,8 +2397,14 @@ const make = Effect.gen(function* () {
             : ("failed" as const),
       };
     }),
+    sealRun: Effect.fn("OrchestratorMcpService.sealRun")(function* (scope) {
+      const { parent } = yield* loadThreadCaller(scope, "tg_read");
+      sealedRuns.add(sealKey(parent));
+      if (sealedRuns.size > 1000) sealedRuns.delete(sealedRuns.values().next().value!);
+    }),
     updateMemory: Effect.fn("OrchestratorMcpService.updateMemory")(function* (scope, change) {
       const { parent } = yield* loadThreadCaller(scope, "update_memory");
+      yield* refuseSealed(parent);
       const bot = Option.isSome(bots) ? yield* bots.value.botFor(parent.thread.id) : undefined;
       if (!bot || Option.isNone(memory))
         return yield* failure("invalid_request", "Only a bot's own thread has a memory.");
@@ -2553,6 +2579,7 @@ const make = Effect.gen(function* () {
     }),
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
+      yield* refuseSealed(parent);
       const bot =
         Option.isSome(bots) && parent ? yield* bots.value.owner(parent.thread.id) : undefined;
       if (bot && input.schedule.type === "interval" && input.schedule.everyMs < 300000)
@@ -2654,6 +2681,7 @@ const make = Effect.gen(function* () {
     updateScheduledTask: Effect.fn("OrchestratorMcpService.updateScheduledTask")(
       function* (scope, input) {
         const { parent, limits } = yield* loadCaller(scope, ["runs"]);
+        yield* refuseSealed(parent);
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         const bot =
           Option.isSome(bots) && parent ? yield* bots.value.owner(parent.thread.id) : undefined;

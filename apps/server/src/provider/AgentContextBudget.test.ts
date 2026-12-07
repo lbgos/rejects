@@ -42,6 +42,7 @@ import { RemoteDelegation } from "../peer/RemoteDelegation.ts";
 import { BotBridge } from "../bots/BotBridge.ts";
 import { Accounts } from "../connections/Accounts.ts";
 import { Connections } from "../connections/Connections.ts";
+import { DeskTools } from "../telegramDesk/DeskTools.ts";
 import { MailAccounts } from "../connections/MailAccounts.ts";
 import { MusicLibrary } from "../music/MusicLibrary.ts";
 import { LabShell } from "../lab/LabShell.ts";
@@ -104,6 +105,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(BotSetup)({}),
   Layer.mock(BotStore)({}),
   Layer.mock(Connections)({}),
+  Layer.mock(DeskTools)({}),
   Layer.mock(MailAccounts)({}),
   Layer.mock(Accounts)({}),
   Layer.mock(MusicLibrary)({}),
