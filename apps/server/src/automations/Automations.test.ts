@@ -9,6 +9,7 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -97,6 +98,16 @@ it.each([
     ["active", null, null],
   ],
   [
+    "a webhook task past its end",
+    task({
+      schedule: { type: "webhook", signature: null },
+      nextRunAt: null,
+      expiresAt: "2026-11-29T00:00:00.000Z",
+    }),
+    false,
+    ["done", null, null],
+  ],
+  [
     "a recurring task whose last run failed",
     task({ lastRunStatus: "failed", lastRunError: "Provider down." }),
     false,
@@ -109,7 +120,11 @@ it.each([
     ["active", null, "missed"],
   ],
 ] as const)("a schedule row: %s", (_name, scheduled, capped, expected) => {
-  const row = scheduleRow(scheduled, { botThreadId: bot, capped, lastThreadId: null });
+  const row = scheduleRow(
+    scheduled,
+    { botThreadId: bot, capped, lastThreadId: null },
+    DateTime.makeUnsafe("2026-12-01T00:00:00Z"),
+  );
   assert.deepEqual<ReadonlyArray<string | null>>(
     [row.status, row.pausedBy, row.lastOutcome],
     expected,

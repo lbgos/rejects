@@ -1016,6 +1016,11 @@ export const layer = Layer.effect(
         ) {
           return { task: active, threadId: null, dispatchFailed: false };
         }
+        // A slot that came due before the end can still be read after it, e.g. on boot.
+        if (trigger === "scheduled" && hasExpired(active.expiresAt, startedAt)) {
+          yield* rescheduleMissedRun(active, startedAt, "ended");
+          return { task: active, threadId: null, dispatchFailed: false };
+        }
         // A thread that stays busy would otherwise collect one copy of the
         // prompt per interval. A failed read falls through to the normal send.
         if (

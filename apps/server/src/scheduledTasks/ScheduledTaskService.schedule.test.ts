@@ -763,6 +763,13 @@ it.effect("a task with an end stops running after it, and a form save keeps the 
         "2026-11-30T11:00:00.000Z",
         null,
       ]);
+
+      // The server is off from before the 11:00 run until after an 11:30 end: no run on boot.
+      yield* service.upsert({ ...formInput, id: created.id, expiresAt: "2026-11-30T11:30:00Z" });
+      yield* TestClock.setTime(Date.parse("2026-11-30T12:00:00Z"));
+      yield* ticks;
+      expect(yield* Ref.get(launches)).toBe(1);
+      expect((yield* service.list()).tasks[0]?.nextRunAt).toBeNull();
     }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(dependencies))));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

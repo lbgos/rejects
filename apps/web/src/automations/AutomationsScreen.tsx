@@ -25,12 +25,14 @@ import {
 } from "../bots/panelStyles";
 import { formatWakeIn } from "../bots/presentation";
 import { useBots } from "../bots/state";
+import { closeBotPanel } from "../bots/ui";
 import { Button } from "../components/ui/button";
 import { useSidebar } from "../components/ui/sidebar";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { failed } from "../connections/rows";
 import { t, uiLocales } from "../i18n";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import { cn } from "../lib/utils";
 import { readLocalApi } from "../localApi";
 import { useEnvironmentQuery } from "../state/query";
@@ -94,7 +96,10 @@ const act = (environmentId: EnvironmentId, automation: Automation, action: Autom
 /** A bot makes and edits schedules from its chat: the composer opens with the request started. */
 function useOpenChat(environmentId: EnvironmentId) {
   const navigate = useNavigate();
+  const phone = useMediaQuery("max-md");
   return (threadId: ThreadId, text: string) => {
+    // On a phone the bot's panel is a sheet over that same chat; close it onto the composer.
+    if (phone) closeBotPanel();
     useComposerDraftStore.getState().setPrompt(scopeThreadRef(environmentId, threadId), text);
     void navigate({ to: "/$environmentId/$threadId", params: { environmentId, threadId } });
   };

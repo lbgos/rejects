@@ -13,11 +13,13 @@ import {
   scheduledTaskThreadMode,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as BotStore from "../bots/BotStore.ts";
 import * as Connections from "../connections/Connections.ts";
+import { hasExpired } from "../scheduledTasks/Schedule.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 
 export class AutomationsError extends Schema.TaggedError<AutomationsError>()("AutomationsError", {
@@ -29,12 +31,15 @@ export class AutomationsError extends Schema.TaggedError<AutomationsError>()("Au
  * stays active with its failure, and its next run tries again.
  */
 function scheduleStatus(
-  task: Pick<ScheduledTask, "blockedByPolicy" | "enabled" | "schedule" | "nextRunAt">,
+  task: Pick<ScheduledTask, "blockedByPolicy" | "enabled" | "schedule" | "nextRunAt" | "expiresAt">,
   capped: boolean,
+  now: DateTime.DateTime,
 ): Pick<Automation, "status" | "pausedBy"> {
   if (task.blockedByPolicy !== undefined) return { status: "paused", pausedBy: "policy" };
   if (!task.enabled) return { status: "paused", pausedBy: "user" };
   if (capped) return { status: "paused", pausedBy: "cap" };
+  // Webhook tasks never get a null next run, so their end has to be read directly.
+  if (hasExpired(task.expiresAt, now)) return { status: "done", pausedBy: null };
   if (task.schedule.type !== "webhook" && task.nextRunAt === null)
     return { status: "done", pausedBy: null };
   return { status: "active", pausedBy: null };
@@ -47,6 +52,7 @@ export function scheduleRow(
     readonly capped: boolean;
     readonly lastThreadId: ThreadId | null;
   },
+  now: DateTime.DateTime,
 ): Automation {
   return {
     id: `task:${task.id}`,
@@ -56,7 +62,7 @@ export function scheduleRow(
     prompt: task.prompt,
     schedule: task.schedule,
     connection: null,
-    ...scheduleStatus(task, owner.capped),
+    ...scheduleStatus(task, owner.capped, now),
     nextRunAt: task.nextRunAt,
     lastRunAt: task.lastRunAt,
     lastOutcome:
@@ -124,6 +130,7 @@ const make = Effect.gen(function* () {
     const listed = yield* tasks.list().pipe(Effect.mapError(fail));
     const summaries = yield* bots.list.pipe(Effect.orElseSucceed(() => []));
     const state = yield* connections.state;
+    const now = yield* DateTime.now;
     const schedules = yield* Effect.forEach(listed.tasks, (task) =>
       Effect.gen(function* () {
         const bot = summaries.find((summary) => summary.threadId === task.threadId);
@@ -133,11 +140,15 @@ const make = Effect.gen(function* () {
           : scheduledTaskThreadMode(task) === "new_thread"
             ? null
             : task.threadId;
-        return scheduleRow(task, {
-          botThreadId: bot?.threadId ?? null,
-          capped: bot !== undefined && bot.tokensToday >= bot.dailyTokenCap,
-          lastThreadId,
-        });
+        return scheduleRow(
+          task,
+          {
+            botThreadId: bot?.threadId ?? null,
+            capped: bot !== undefined && bot.tokensToday >= bot.dailyTokenCap,
+            lastThreadId,
+          },
+          now,
+        );
       }),
     );
     const watchers = state.connections.flatMap((view) => {
