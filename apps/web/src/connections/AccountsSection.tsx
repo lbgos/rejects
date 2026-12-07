@@ -5,6 +5,7 @@ import {
   type ConnectionView,
   type ConnectionsState,
   siteName,
+  type TgDeskState,
   siteOf,
 } from "@t3tools/contracts";
 import { type ReactNode, useState } from "react";
@@ -13,6 +14,7 @@ import { Input } from "../components/ui/input";
 import { plural, t, uiLanguage } from "../i18n";
 import { Row, Section, VaultDownNotice } from "./rows";
 import { SiteIcon } from "./SiteIcon";
+import { tgDeskValue } from "./TelegramAccounts";
 
 const GMAIL_SITE = "mail.google.com";
 
@@ -60,12 +62,16 @@ export function ConnectSection({
   onOpenConnector,
   onSignIn,
   onRetry,
+  tgDesk,
+  onOpenTg,
 }: {
   state: ConnectionsState;
   onOpenAccount: (site: string) => void;
   onOpenConnector: (kind: ConnectionView["kind"]) => void;
   onSignIn: (site: string) => void;
   onRetry: () => void;
+  tgDesk: TgDeskState | null;
+  onOpenTg: () => void;
 }) {
   const accountItem = (account: AccountView): Item => ({
     key: account.site,
@@ -93,6 +99,18 @@ export function ConnectSection({
       },
     ];
   });
+  const tgItems: Item[] = tgDesk
+    ? [
+        {
+          key: "telegram-accounts",
+          icon: <SiteIcon site="telegram.org" />,
+          title: t("Telegram accounts"),
+          value: tgDeskValue(tgDesk),
+          error: tgDesk.accounts.some((account) => account.status === "error"),
+          onClick: onOpenTg,
+        },
+      ]
+    : [];
   const siteItems = COMMON_SITES.filter((entry) => entry.site !== GMAIL_SITE).map((entry): Item => {
     const account = accountAt(entry.site);
     return account
@@ -122,7 +140,7 @@ export function ConnectSection({
   }
   return (
     <Section title={t("Connect")}>
-      {[...connectorItems, ...siteItems, ...otherItems].map((item) => (
+      {[...connectorItems, ...tgItems, ...siteItems, ...otherItems].map((item) => (
         <li key={item.key}>
           <Row
             icon={item.icon}

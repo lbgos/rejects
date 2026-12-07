@@ -42,6 +42,10 @@ describe("shouldBundleCliDependency", () => {
       "koffi",
       "@clerk/electron-passkeys",
       "node-addon-api",
+      "@mtcute/wasm",
+      "@mtcute/core/methods.js",
+      "@fuman/node",
+      "long",
     ]) {
       assert.strictEqual(shouldBundleCliDependency(id), false, id);
     }
@@ -107,10 +111,15 @@ it.layer(NodeServices.layer)("external package dependency closure", (it) => {
         const manifest = installed.get(name);
         if (!manifest) continue;
 
+        // An optional peer is never installed for the package, so it must cope without one.
         const declared = {
           ...manifest.dependencies,
           ...manifest.optionalDependencies,
-          ...manifest.peerDependencies,
+          ...Object.fromEntries(
+            Object.entries(manifest.peerDependencies ?? {}).filter(
+              ([peer]) => manifest.peerDependenciesMeta?.[peer]?.optional !== true,
+            ),
+          ),
         };
         for (const dependency of Object.keys(declared)) {
           if (!isRuntimeExternal(dependency)) {

@@ -1,0 +1,372 @@
+/**
+ * Telegram accounts from the server's side: owner routes pass through to the vault, a pump stores
+ * what the vault delivers, and the scheduler tick backfills and heals gaps from Telegram's history.
+ * The vault decides every mode; nothing here can send.
+ */
+import {
+  type TgChat,
+  type TgDeskState,
+  type TgDialog,
+  TgLoginWait,
+  type TgLoginMethod,
+  TgSessionEnd,
+  type TgMode,
+  type TgRole,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import * as Vault from "../connections/VaultClient.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
+import { forkParked } from "../serverActivation.ts";
+import {
+  TgHistoryPage,
+  TgVaultDialog,
+  TgVaultState,
+  TgWaitResult,
+} from "../vault/telegram/wire.ts";
+import {
+  type ChatRow,
+  chatKey,
+  RETENTION_DAYS,
+  sharedMessageIds,
+  TelegramDeskStore,
+} from "./TelegramDeskStore.ts";
+
+export class TelegramDeskError extends Schema.TaggedError<TelegramDeskError>()(
+  "TelegramDeskError",
+  { message: Schema.String },
+) {}
+
+const DAY_MS = 86_400_000;
+const PAGE = 100;
+/** Groups and private chats keep 2,000 messages or 90 days; channels 300 posts or 180 days. */
+const BACKFILL = {
+  group: { rows: 2_000, days: 90 },
+  channel: { rows: 300, days: 180 },
+} as const;
+const WAIT_MS = 25_000;
+const WAIT_TIMEOUT_MS = 35_000;
+const SWEEP_MS = 30 * 60_000;
+const PRUNE_MS = DAY_MS;
+const PARK_ON_ERROR_MS = 60_000;
+const Ok = Schema.Unknown;
+const LoginStarted = Schema.Struct({ loginId: Schema.String });
+
+const isoOf = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+
+export class TelegramDesk extends Context.Service<
+  TelegramDesk,
+  {
+    readonly state: Effect.Effect<TgDeskState>;
+    readonly setApi: (input: {
+      readonly apiId: number;
+      readonly apiHash: string;
+    }) => Effect.Effect<void, TelegramDeskError>;
+    readonly loginStart: (input: {
+      readonly role: TgRole;
+      readonly botThreadId: ThreadId;
+      readonly method: TgLoginMethod;
+      readonly phone?: string | undefined;
+    }) => Effect.Effect<{ readonly loginId: string }, TelegramDeskError>;
+    readonly loginWait: (input: {
+      readonly loginId: string;
+      readonly after: number;
+    }) => Effect.Effect<TgLoginWait, TelegramDeskError>;
+    readonly loginCode: (input: {
+      readonly loginId: string;
+      readonly code: string;
+    }) => Effect.Effect<void, TelegramDeskError>;
+    readonly loginPassword: (input: {
+      readonly loginId: string;
+      readonly password: string;
+    }) => Effect.Effect<void, TelegramDeskError>;
+    readonly loginConfirm: (loginId: string) => Effect.Effect<void, TelegramDeskError>;
+    readonly loginCancel: (loginId: string) => Effect.Effect<TgSessionEnd, TelegramDeskError>;
+    readonly dialogs: (input: {
+      readonly accountKey: string;
+      readonly people: boolean;
+    }) => Effect.Effect<ReadonlyArray<TgDialog>, TelegramDeskError>;
+    readonly setChat: (input: {
+      readonly accountKey: string;
+      readonly chatId: number;
+      readonly mode: TgMode;
+      readonly botThreadId: ThreadId;
+    }) => Effect.Effect<void, TelegramDeskError>;
+    readonly move: (input: {
+      readonly from: string;
+      readonly to: string;
+      readonly chatIds: ReadonlyArray<number>;
+    }) => Effect.Effect<void, TelegramDeskError>;
+    readonly pause: (input: {
+      readonly accountKey: string;
+      readonly paused: boolean;
+    }) => Effect.Effect<void, TelegramDeskError>;
+    readonly disconnect: (accountKey: string) => Effect.Effect<TgSessionEnd, TelegramDeskError>;
+    /** One `/tg/wait` round: the only caller of it. */
+    readonly pumpOnce: Effect.Effect<void, TelegramDeskError>;
+    /** One page per account: a gap first, else backfill; plus the sweep and the daily prune. */
+    readonly tick: Effect.Effect<void, TelegramDeskError>;
+    readonly start: () => Effect.Effect<void, never, Scope.Scope | Scheduler.Scheduler>;
+  }
+>()("t3/telegramDesk/TelegramDesk") {}
+
+export const make = Effect.gen(function* () {
+  const vault = yield* Vault.VaultClient;
+  const store = yield* TelegramDeskStore;
+  const fail = (error: { readonly message: string }) =>
+    new TelegramDeskError({ message: error.message });
+  const saved = Effect.mapError(() => fail({ message: "Could not save Telegram messages." }));
+  const call = <S extends Schema.Top>(path: string, body: object, success: S, timeoutMs?: number) =>
+    vault
+      .call(path, body, success, timeoutMs === undefined ? undefined : { timeoutMs })
+      .pipe(Effect.mapError(fail));
+  const now = Clock.currentTimeMillis;
+
+  /** Accounts waiting out a flood wait or an error, until the given time. */
+  const parked = new Map<string, number>();
+  /** Chats with a live message since the last sweep. */
+  const spoke = new Set<string>();
+  let lastSweep: number | undefined;
+  let lastPrune: number | undefined;
+
+  const sync = Effect.gen(function* () {
+    const remote = yield* call("/tg/state", {}, TgVaultState);
+    yield* store.syncChats(remote.chats, isoOf(yield* now)).pipe(saved);
+    return remote;
+  });
+
+  const state: Effect.Effect<TgDeskState> = Effect.gen(function* () {
+    const remote = yield* sync;
+    const rows = yield* store.chats.pipe(saved);
+    const stats = yield* store.stats.pipe(saved);
+    return {
+      available: true,
+      apiSetAt: remote.apiSetAt,
+      accounts: remote.accounts,
+      chats: remote.chats.map((chat): TgChat => {
+        const key = chatKey(chat.botThreadId, chat.chatId);
+        const row = rows.find((r) => chatKey(r.botThreadId, r.chatId) === key);
+        const stat = stats.get(key);
+        return {
+          ...chat,
+          stored: stat?.stored ?? 0,
+          oldestAt: stat?.oldestAt ?? null,
+          syncedAt: row?.syncedAt ?? null,
+          backfill: row?.backfillDone === 1 ? "done" : "running",
+        };
+      }),
+    };
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("telegram desk state unavailable", { error: error.message }).pipe(
+        Effect.as({ available: false, apiSetAt: null, accounts: [], chats: [] }),
+      ),
+    ),
+  );
+
+  const history = (chat: ChatRow, query: { readonly before?: number; readonly minId?: number }) =>
+    call(
+      "/tg/history",
+      { accountKey: chat.accountKey, chatId: chat.chatId, limit: PAGE, ...query },
+      TgHistoryPage,
+    );
+
+  const park = (accountKey: string, until: number) =>
+    Effect.sync(() => parked.set(accountKey, Math.max(parked.get(accountKey) ?? 0, until)));
+
+  /** Pages forward from the cursor until a page comes back empty. */
+  const reconcilePage = Effect.fn("TelegramDesk.reconcilePage")(function* (
+    chat: ChatRow,
+    at: number,
+  ) {
+    // No cursor yet: the backfill's first page starts at the newest message anyway.
+    if (chat.lastMessageId === 0) return yield* store.setReconcile([chat], false).pipe(saved);
+    const page = yield* history(chat, { minId: chat.lastMessageId });
+    if (page.retryAfter !== null) return yield* park(chat.accountKey, at + page.retryAfter * 1000);
+    if (page.messages.length === 0) return yield* store.setReconcile([chat], false).pipe(saved);
+    yield* store.storePage(chat, page.messages, isoOf(at)).pipe(saved);
+  });
+
+  /** Pages back from the oldest stored message until a bound is reached; the cursor survives a restart. */
+  const backfillPage = Effect.fn("TelegramDesk.backfillPage")(function* (
+    chat: ChatRow,
+    at: number,
+  ) {
+    const limit = chat.kind === "channel" ? BACKFILL.channel : BACKFILL.group;
+    const before = chat.backfillBefore === null ? undefined : Number(chat.backfillBefore);
+    const page = yield* history(chat, before === undefined ? {} : { before });
+    if (page.retryAfter !== null) return yield* park(chat.accountKey, at + page.retryAfter * 1000);
+    const cutoff = isoOf(at - limit.days * DAY_MS);
+    // After a move the old account already stored what came before.
+    const floor = yield* store.floorAt(chat).pipe(saved);
+    const kept = page.messages.filter(
+      (message) => message.at >= cutoff && (floor === null || message.at > floor),
+    );
+    yield* store.storePage(chat, kept, isoOf(at)).pipe(saved);
+    const oldest = page.messages.at(-1);
+    const stored = yield* store.count(chat).pipe(saved);
+    const done =
+      oldest === undefined ||
+      stored >= limit.rows ||
+      oldest.at < cutoff ||
+      (floor !== null && oldest.at <= floor);
+    yield* store.setBackfill(chat, oldest?.messageId ?? before ?? null, done).pipe(saved);
+  });
+
+  /** Telegram may skip pushing channel updates, so quiet supergroups and channels get a reconcile. */
+  const sweep = Effect.fn("TelegramDesk.sweep")(function* (rows: ReadonlyArray<ChatRow>) {
+    const quiet = rows.filter(
+      (row) =>
+        row.backfillDone === 1 &&
+        (row.kind === "channel" || sharedMessageIds(row.chatId)) &&
+        !spoke.has(chatKey(row.botThreadId, row.chatId)),
+    );
+    spoke.clear();
+    yield* store.setReconcile(quiet, true).pipe(saved);
+  });
+
+  const tick = Effect.gen(function* () {
+    const at = yield* now;
+    lastSweep ??= at;
+    lastPrune ??= at;
+    const bound = (yield* store.chats.pipe(saved)).filter((row) => row.mode !== "off");
+    if (at - lastSweep >= SWEEP_MS) {
+      lastSweep = at;
+      yield* sweep(bound);
+    }
+    if (at - lastPrune >= PRUNE_MS) {
+      lastPrune = at;
+      yield* store.prune(isoOf(at - RETENTION_DAYS * DAY_MS)).pipe(saved);
+    }
+    const rows = (yield* store.chats.pipe(saved)).filter((row) => row.mode !== "off");
+    const due = [
+      ...new Set(
+        rows
+          .filter((row) => row.reconcile === 1 || row.backfillDone === 0)
+          .map((row) => row.accountKey),
+      ),
+    ].filter((accountKey) => (parked.get(accountKey) ?? 0) <= at);
+    if (due.length === 0) return;
+    // A paused or errored account refuses reads; its chats keep their marks until it reads again.
+    const remote = yield* call("/tg/state", {}, TgVaultState).pipe(Effect.option);
+    if (Option.isNone(remote)) return;
+    const reading = new Set(
+      remote.value.accounts
+        .filter((account) => account.status === "connected" && !account.paused)
+        .map((account) => account.key),
+    );
+    yield* Effect.forEach(
+      due,
+      (accountKey) => {
+        if (!reading.has(accountKey)) return park(accountKey, at + PARK_ON_ERROR_MS);
+        const mine = rows.filter((row) => row.accountKey === accountKey);
+        const gap = mine.find((row) => row.reconcile === 1);
+        const behind = mine.find((row) => row.backfillDone === 0);
+        const page =
+          gap !== undefined
+            ? reconcilePage(gap, at)
+            : behind !== undefined
+              ? backfillPage(behind, at)
+              : Effect.void;
+        return page.pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("telegram history page failed", {
+              accountKey,
+              error: error.message,
+            }).pipe(Effect.andThen(park(accountKey, at + PARK_ON_ERROR_MS))),
+          ),
+        );
+      },
+      { discard: true },
+    );
+  });
+
+  const pumpOnce = Effect.gen(function* () {
+    const previous = yield* store.cursor.pipe(saved);
+    const result = yield* call(
+      "/tg/wait",
+      {
+        stream: Option.isSome(previous) ? previous.value.stream : null,
+        after: Option.isSome(previous) ? previous.value.next : 0,
+        waitMs: WAIT_MS,
+      },
+      TgWaitResult,
+      WAIT_TIMEOUT_MS,
+    );
+    // A restarted vault: take its bindings before storing what it says.
+    if (Option.isNone(previous) || previous.value.stream !== result.stream) yield* sync;
+    const at = yield* now;
+    const chats = yield* store.applyWait(result, previous, isoOf(at)).pipe(saved);
+    for (const chat of chats) spoke.add(chatKey(chat.botThreadId, chat.chatId));
+  });
+
+  const passThrough = (path: string, body: object) => call(path, body, Ok).pipe(Effect.asVoid);
+  /** Owner changes to bindings land in the vault first; the rows follow at once. */
+  const thenSync = (path: string, body: object) =>
+    passThrough(path, body).pipe(Effect.andThen(sync), Effect.asVoid);
+
+  return TelegramDesk.of({
+    state,
+    setApi: Effect.fn("TelegramDesk.setApi")((input) => passThrough("/tg/api", input)),
+    loginStart: Effect.fn("TelegramDesk.loginStart")((input) =>
+      call("/tg/login/start", input, LoginStarted),
+    ),
+    loginWait: Effect.fn("TelegramDesk.loginWait")(({ loginId, after }) =>
+      call("/tg/login/wait", { loginId, after, waitMs: WAIT_MS }, TgLoginWait, WAIT_TIMEOUT_MS),
+    ),
+    loginCode: Effect.fn("TelegramDesk.loginCode")((input) => passThrough("/tg/login/code", input)),
+    loginPassword: Effect.fn("TelegramDesk.loginPassword")((input) =>
+      passThrough("/tg/login/password", input),
+    ),
+    loginConfirm: Effect.fn("TelegramDesk.loginConfirm")((loginId) =>
+      passThrough("/tg/login/confirm", { loginId }),
+    ),
+    loginCancel: Effect.fn("TelegramDesk.loginCancel")((loginId) =>
+      call("/tg/login/cancel", { loginId }, TgSessionEnd),
+    ),
+    dialogs: Effect.fn("TelegramDesk.dialogs")(function* (input) {
+      const rows = yield* call("/tg/dialogs", input, Schema.Array(TgVaultDialog));
+      const remote = yield* sync;
+      const bot = remote.accounts.find((account) => account.key === input.accountKey)?.botThreadId;
+      const known = new Set(
+        (yield* store.chats.pipe(saved))
+          .filter((row) => row.botThreadId === bot)
+          .map((row) => row.chatId),
+      );
+      return rows.map((row): TgDialog => ({ ...row, known: known.has(row.chatId) }));
+    }),
+    setChat: Effect.fn("TelegramDesk.setChat")((input) => thenSync("/tg/chat", input)),
+    move: Effect.fn("TelegramDesk.move")((input) => thenSync("/tg/move", input)),
+    pause: Effect.fn("TelegramDesk.pause")((input) => passThrough("/tg/pause", input)),
+    disconnect: Effect.fn("TelegramDesk.disconnect")((accountKey) =>
+      call("/tg/disconnect", { accountKey }, TgSessionEnd).pipe(Effect.tap(() => sync)),
+    ),
+    pumpOnce,
+    tick,
+    start: Effect.fn("TelegramDesk.start")(function* () {
+      yield* forkParked(
+        Effect.forever(
+          pumpOnce.pipe(
+            Effect.catch((error) =>
+              Effect.logDebug("telegram pump waiting for the vault", { error: error.message }).pipe(
+                Effect.andThen(Effect.sleep(Duration.seconds(5))),
+              ),
+            ),
+          ),
+        ),
+      );
+      const scheduler = yield* Scheduler.Scheduler;
+      yield* scheduler.register("telegram-desk", tick);
+    }),
+  });
+});
+
+export const layer = Layer.effect(TelegramDesk, make);

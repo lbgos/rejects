@@ -94,5 +94,7 @@ export function VaultDownNotice({ onRetry }: { onRetry: () => void }) {
   );
 }
 
+export const ACTION_ROW = "flex flex-wrap gap-2 px-4 py-2.5 max-md:px-5";
+
 export const FIELD_ROW =
   "flex min-h-11 items-center justify-between gap-3 px-4 py-1.5 text-sm max-md:px-5 max-md:py-0 max-md:text-bot-body";

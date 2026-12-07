@@ -262,6 +262,10 @@ import * as SystemOne from "./systemOne/SystemOne.ts";
 import * as Automations from "./automations/Automations.ts";
 import * as ConnectionsHttp from "./connections/http.ts";
 import * as VaultClient from "./connections/VaultClient.ts";
+import * as Scheduler from "./scheduling/Scheduler.ts";
+import * as TelegramDesk from "./telegramDesk/TelegramDesk.ts";
+import * as TelegramDeskHttp from "./telegramDesk/http.ts";
+import * as TelegramDeskStore from "./telegramDesk/TelegramDeskStore.ts";
 import * as BotLinkGuard from "./bots/BotLinkGuard.ts";
 import * as BotService from "./bots/BotService.ts";
 import * as BotComputer from "./bots/BotComputer.ts";
@@ -895,6 +899,7 @@ const layerMakeRoutesBase = Layer.mergeAll(
     VoiceHttp.layer,
     FleetHandoff.routeLayer,
     ConnectionsHttp.layer,
+    TelegramDeskHttp.layer,
     LabHttp.layer,
     GuestHttp.layer,
     DeviceHubProxy.layer,
@@ -917,6 +922,9 @@ const layerMakeRoutesBase = Layer.mergeAll(
   Layer.effectDiscard(
     Connections.Connections.pipe(Effect.flatMap((connections) => connections.start())),
   ),
+  Layer.effectDiscard(TelegramDesk.TelegramDesk.pipe(Effect.flatMap((desk) => desk.start()))).pipe(
+    Layer.provide(Scheduler.layer),
+  ),
   Layer.effectDiscard(BotDreams.BotDreams.pipe(Effect.flatMap((dreams) => dreams.start()))),
   Layer.effectDiscard(BotSetup.BotSetup.pipe(Effect.flatMap((setup) => setup.start()))),
   layerExtensionRoutes,
@@ -935,6 +943,9 @@ const layerMakeRoutesBase = Layer.mergeAll(
 );
 
 const layerMakeRoutesWithBots = layerMakeRoutesBase.pipe(
+  Layer.provide(
+    TelegramDesk.layer.pipe(Layer.provide(Layer.merge(VaultClient.layer, TelegramDeskStore.layer))),
+  ),
   Layer.provide(
     Automations.layer.pipe(
       Layer.provideMerge(Layer.mergeAll(Connections.layer, Accounts.layer, MailAccounts.layer)),

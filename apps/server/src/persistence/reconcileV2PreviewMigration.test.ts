@@ -72,6 +72,7 @@ describe("V2 preview upgrade", () => {
         [90, "AuthConnectDevices"],
         [91, "AuthConnectDeniedRequests"],
         [92, "ScheduledTaskExpiryAndOutput"],
+        [93, "TelegramDesk"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -187,6 +188,7 @@ describe("V2 preview upgrade", () => {
         [90, "AuthConnectDevices"],
         [91, "AuthConnectDeniedRequests"],
         [92, "ScheduledTaskExpiryAndOutput"],
+        [93, "TelegramDesk"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

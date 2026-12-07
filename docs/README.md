@@ -13,6 +13,7 @@
 - [Visual replies](./user/html-renders.md)
 - [Use T3 Code as your default browser](./user/default-browser.md)
 - [Secrets](./user/secrets.md)
+- [Telegram accounts](./user/telegram-accounts.md)
 - [Product usage data](./user/telemetry.md)
 - [Remote access](./user/remote-access.md)
 - [Guest links](./user/guest-links.md)

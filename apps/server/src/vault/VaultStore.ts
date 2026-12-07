@@ -6,6 +6,11 @@ import {
   ConnectionAuditEntry,
   type ConnectionKind,
   MailAccount,
+  TgAccountStatus,
+  TgChatKind,
+  TgMode,
+  TgRole,
+  ThreadId,
   type VaultAccount,
   type VaultConnection,
 } from "@t3tools/contracts";
@@ -72,6 +77,47 @@ export const KeptLogin = Schema.Struct({
 export type KeptLogin = typeof KeptLogin.Type;
 const decodeLogin = Schema.decodeUnknownOption(Schema.fromJsonString(KeptLogin));
 const encodeLogin = Schema.encodeSync(Schema.fromJsonString(KeptLogin));
+/** A bound chat. Unbinding deletes the entry, so a title is kept only while a bot reads the chat. */
+const TelegramChat = Schema.Struct({
+  kind: TgChatKind,
+  title: Schema.String,
+  mode: TgMode,
+  botThreadId: ThreadId,
+});
+export type TelegramChat = typeof TelegramChat.Type;
+const TelegramAccount = Schema.Struct({
+  role: TgRole,
+  userId: Schema.Int,
+  name: Schema.String,
+  username: Schema.NullOr(Schema.String),
+  phoneTail: Schema.NullOr(Schema.String),
+  status: TgAccountStatus,
+  error: Schema.NullOr(Schema.String),
+  paused: Schema.Boolean,
+  connectedAt: Schema.NullOr(Schema.String),
+  botThreadId: ThreadId,
+  chats: Schema.Record(Schema.String, TelegramChat),
+  day: Schema.Struct({ date: Schema.String, historyPages: Schema.Int }),
+  floodUntil: Schema.NullOr(Schema.Number),
+});
+export type TelegramAccount = typeof TelegramAccount.Type;
+/** `owners` keeps every user id ever confirmed, so the owner's messages stay theirs after a disconnect. */
+const TelegramFile = Schema.Struct({
+  owners: Schema.Array(Schema.Int),
+  accounts: Schema.Record(Schema.String, TelegramAccount),
+});
+export type TelegramFile = typeof TelegramFile.Type;
+const decodeTelegram = Schema.decodeUnknownOption(Schema.fromJsonString(TelegramFile));
+const encodeTelegram = Schema.encodeSync(Schema.fromJsonString(TelegramFile));
+const TelegramApi = Schema.Struct({
+  apiId: Schema.Int,
+  apiHash: Schema.String,
+  setAt: Schema.String,
+});
+export type TelegramApi = typeof TelegramApi.Type;
+const decodeTelegramApi = Schema.decodeUnknownOption(Schema.fromJsonString(TelegramApi));
+const encodeTelegramApi = Schema.encodeSync(Schema.fromJsonString(TelegramApi));
+const TELEGRAM_API_SECRET = "telegram.api";
 const Config = Schema.Struct({ redirectUri: Schema.NullOr(Schema.String) });
 const decodeConfig = Schema.decodeUnknownOption(Schema.fromJsonString(Config));
 const decodeAudit = Schema.decodeUnknownOption(ConnectionAuditEntry);
@@ -118,6 +164,11 @@ export const make = Effect.fn("VaultStore.make")(function* (stateDir: string) {
   const accountsFile = path.join(stateDir, "accounts.json");
   const auditFile = path.join(stateDir, "audit.jsonl");
   const oauthAccountsFile = path.join(stateDir, "oauth-accounts.json");
+  const telegramFile = path.join(stateDir, "telegram.json");
+  /** One mtcute session database per Telegram account. */
+  const telegramDir = path.join(stateDir, "telegram");
+  yield* fs.makeDirectory(telegramDir, { recursive: true });
+  yield* fs.chmod(telegramDir, 0o700);
   const lock = yield* Semaphore.make(1);
   const crypto = yield* SecureRandom.SecureRandom;
   const fail = (message: string) => () => new VaultStoreError({ message });
@@ -150,6 +201,13 @@ export const make = Effect.fn("VaultStore.make")(function* (stateDir: string) {
   let oauthAccounts: Record<string, MailAccount> = yield* fs.readFileString(oauthAccountsFile).pipe(
     Effect.map((text) => Option.getOrElse(decodeOAuthAccounts(text), () => ({}))),
     Effect.orElseSucceed(() => ({})),
+  );
+
+  let telegram: TelegramFile = yield* fs.readFileString(telegramFile).pipe(
+    Effect.map((text) =>
+      Option.getOrElse(decodeTelegram(text), (): TelegramFile => ({ owners: [], accounts: {} })),
+    ),
+    Effect.orElseSucceed((): TelegramFile => ({ owners: [], accounts: {} })),
   );
 
   const update = (kind: ConnectionKind, change: (current: Meta) => Meta) =>
@@ -241,6 +299,26 @@ export const make = Effect.fn("VaultStore.make")(function* (stateDir: string) {
       secrets
         .remove(loginSecret(id))
         .pipe(Effect.mapError(fail("Could not delete a vault secret."))),
+    telegramDir,
+    telegram: (): TelegramFile => telegram,
+    saveTelegram: (next: TelegramFile) =>
+      lock
+        .withPermit(
+          writePrivate(telegramFile, encodeTelegram(next)).pipe(
+            Effect.tap(() => Effect.sync(() => (telegram = next))),
+          ),
+        )
+        .pipe(Effect.mapError(fail("Could not save the Telegram accounts."))),
+    getTelegramApi: secrets
+      .get(TELEGRAM_API_SECRET)
+      .pipe(
+        Effect.map(Option.flatMap((bytes) => decodeTelegramApi(new TextDecoder().decode(bytes)))),
+        Effect.mapError(fail("Could not read a vault secret.")),
+      ),
+    setTelegramApi: (api: TelegramApi) =>
+      secrets
+        .set(TELEGRAM_API_SECRET, new TextEncoder().encode(encodeTelegramApi(api)))
+        .pipe(Effect.mapError(fail("Could not save a vault secret."))),
     redirectUri: config.redirectUri,
     meta: current,
     update,
