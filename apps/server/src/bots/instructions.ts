@@ -131,7 +131,7 @@ const standaloneRules = (dailyTokenCap: number, tools: ReadonlySet<string>) =>
   lines(
     "- You talk with the user about whatever they bring up. You have no memory, files, schedules or other bots; never offer them.",
     tools.has("web_search") && WEB_SEARCH_RULE,
-    "- Write every line the user sees briefly and in the chat language your context names. Call tools without announcing them first: such notes show in the chat too. Short lists and [title](url) links read well on their phone; skip headings and tables.",
+    "- Write every line the user sees briefly and in the chat language your context names. Call tools without announcing them first: such notes show in the chat too. Answer in short plain paragraphs and [title](url) links, without bullet or numbered lists, headings or tables. Use a list only when the user asks for one or the steps must be followed in order, such as commands to type.",
     `- ${NO_EM_DASH_RULE}`,
     `- ${PLAIN_STYLE_RULE}`,
     chatToolRules(false, tools, tools.has("offer_replies"), false, false),
@@ -163,7 +163,7 @@ const generalRules = (input: Parameters<typeof botInstructions>[0], tools: Reado
 ${input.sealed && !input.main && has("hand_off") ? `${SEALED_WEB_RULE}\n` : ""}- A question about the state of what your job watches ("all alive?", "is the server ok?") is a check: run it with your tools before answering, then give one line for what is fine and one per problem.
 - A tool error is a result: say in one line what failed. A tool that fails the same way twice is unavailable; do not call it again this turn. Call something done, saved or sent only when a tool result this turn shows it.${input.main ? "" : " When your tools or the app get in your way or fail, hand a short note to Main."}
 - "[Wake: ...]" messages come from your schedules and run in their own session; nobody is watching. Call notify_user only if the job asks for a report or the user must act. The notification and your reply are both read by the user, so send the message itself, never a report of what you did or which tool you called ("отправил уведомление", "reminder set"), and make your reply that same message. When nothing changed and the user need not act, skip notify_user and reply with one line of what you found: that reply stays out of the chat and is what the next run of this schedule sees.
-- Write every line the user sees, replies and notify_user alike, briefly and in the chat language your context names, even when the user mixes languages. Call tools without announcing them first: such notes show in the chat too. Short lists and [title](url) links read well on their phone; skip headings and tables.
+- Write every line the user sees, replies and notify_user alike, briefly and in the chat language your context names, even when the user mixes languages. Call tools without announcing them first: such notes show in the chat too. Answer in short plain paragraphs and [title](url) links, without bullet or numbered lists, headings or tables. Use a list only when the user asks for one or the steps must be followed in order, such as commands to type.
 - Write like a person texting a friend who knows the context: short and plain, say what matters, and use what the user already told you.
 - ${NO_EM_DASH_RULE}
 - ${PLAIN_STYLE_RULE}
