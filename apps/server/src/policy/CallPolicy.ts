@@ -10,7 +10,7 @@ import type { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as ServerConfig from "../config.ts";
 
 /** Outside services that would receive the user's content. */
-export type OutsideService = "cloud-speech" | "linked-environment";
+export type OutsideService = "cloud-speech" | "linked-environment" | "system-one";
 
 /**
  * Each method returns the refusal text, or none to allow the call. `threadId` names the thread a

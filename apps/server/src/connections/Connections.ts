@@ -22,8 +22,10 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as BotBridge from "../bots/BotBridge.ts";
@@ -35,15 +37,26 @@ import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as BotSecrets from "../secrets/BotSecrets.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as SystemOne from "../systemOne/SystemOne.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { ConnectionsError } from "./ConnectionsError.ts";
 import * as Store from "./ConnectionStore.ts";
+import {
+  type GateAnswers,
+  gateQuestions,
+  gateState,
+  settleBatch,
+  shadowJsonl,
+  shadowLine,
+  toClassify,
+} from "./gate.ts";
 import { alertNotice, type FeedItem, ruleVerdict, ruleWhy } from "./rules.ts";
 import * as Vault from "./VaultClient.ts";
 
 const WATCH_ERROR_CHARS = 300;
 const MAX_CLASSIFIED = 20;
 const RESULT_CHARS = 20_000;
+const GATE_CONCURRENCY = 4;
 
 const VaultState = Schema.Struct({
   redirectUri: Schema.NullOr(Schema.String),
@@ -168,6 +181,11 @@ const make = Effect.gen(function* () {
   const textGeneration = yield* TextGeneration.TextGeneration;
   const providers = yield* ProviderRegistry.ProviderRegistry;
   const config = yield* ServerConfig.ServerConfig;
+  const systemOne = yield* SystemOne.SystemOne;
+  const fs = yield* FileSystem.FileSystem;
+  const shadowFile = (yield* Path.Path).join(config.stateDir, "system-one-shadow.jsonl");
+  // Ids the classifier left unanswered on each kind's last poll; a restart only costs one retry.
+  const unanswered = new Map<ConnectionKind, ReadonlySet<string>>();
 
   const fail = (message: string) => new ConnectionsError({ message });
   const asFailure = <A, R>(
@@ -253,18 +271,15 @@ const make = Effect.gen(function* () {
       })),
     ).pipe(Effect.asVoid);
 
+  /** None when no model answered, so the caller keeps the items for the next poll. */
   const classify = Effect.fn("Connections.classify")(function* (
     settings: ConnectionSettings,
     items: ReadonlyArray<FeedItem>,
-    holder: ThreadId,
+    preferences: ReadonlyArray<string>,
   ) {
     const model = settings.model ?? cheapestModel(yield* usableProviders);
-    if (model === null) return [];
-    const preferences = (yield* memory.notes(holder).pipe(Effect.orElseSucceed(() => [])))
-      .filter((note) => note.status === "fresh")
-      .map((note) => note.text);
-    const ids = new Set(items.map((item) => item.id));
-    const judged = yield* textGeneration
+    if (model === null) return Option.none();
+    return yield* textGeneration
       .generateStructured({
         modelSelection: model,
         prompt: classifierPrompt(items, preferences),
@@ -274,14 +289,27 @@ const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.timeout("2 minutes"),
+        Effect.map((judged) => Option.some(judged.items)),
         Effect.catchCause((cause) =>
           Effect.logWarning("connection classifier failed", { cause }).pipe(
-            Effect.as({ items: [] }),
+            Effect.as(Option.none()),
           ),
         ),
       );
-    return judged.items.filter((j) => j.important && ids.has(j.id));
   });
+
+  /** Up to `GATE_CONCURRENCY` gate calls at once; each answer is none on any failure. */
+  const gate = (batch: ReadonlyArray<FeedItem>, preferences: ReadonlyArray<string>) => {
+    const questions = gateQuestions(preferences);
+    return Effect.forEach(
+      batch,
+      (item) =>
+        systemOne
+          .decide({ state: gateState(item), questions, operation: "connections.gate" })
+          .pipe(Effect.map((answers) => [item.id, answers] as const)),
+      { concurrency: GATE_CONCURRENCY },
+    ).pipe(Effect.map((entries) => new Map(entries)));
+  };
 
   const watchOne = Effect.fn("Connections.watchOne")(function* (
     kind: ConnectionKind,
@@ -309,8 +337,10 @@ const make = Effect.gen(function* () {
     const at = yield* now;
     const alerts: Array<ConnectionAlert> = [];
     const undecided: Array<FeedItem> = [];
+    const decided: Array<string> = [];
     for (const item of fresh) {
       const verdict = ruleVerdict(item, settings.vip);
+      if (verdict.type !== "classify") decided.push(item.id);
       if (verdict.type === "notify")
         alerts.push({
           at,
@@ -324,23 +354,64 @@ const make = Effect.gen(function* () {
       if (verdict.type === "classify") undecided.push(item);
     }
     if (undecided.length > 0) {
-      const byId = new Map(undecided.map((item) => [item.id, item]));
-      for (const judged of yield* classify(settings, undecided.slice(0, MAX_CLASSIFIED), holder)) {
-        const item = byId.get(judged.id)!;
+      // The rest of a burst waits for the next poll.
+      const batch = undecided.slice(0, MAX_CLASSIFIED);
+      const byId = new Map(batch.map((item) => [item.id, item]));
+      const preferences = (yield* memory.notes(holder).pipe(Effect.orElseSucceed(() => [])))
+        .filter((note) => note.status === "fresh")
+        .map((note) => note.text);
+      const mode = yield* systemOne.mode;
+      const answers =
+        mode === "off"
+          ? new Map<string, Option.Option<GateAnswers>>()
+          : yield* gate(batch, preferences);
+      const classified = toClassify(mode, batch, answers);
+      const judged =
+        classified.length > 0
+          ? yield* classify(settings, classified, preferences)
+          : Option.some([]);
+      const settled = settleBatch({
+        classified,
+        dropped: batch.filter((item) => !classified.includes(item)),
+        judged,
+        retried: unanswered.get(kind) ?? new Set(),
+      });
+      unanswered.set(kind, new Set(settled.unanswered));
+      decided.push(...settled.seen);
+      for (const important of settled.important) {
+        const item = byId.get(important.id)!;
         alerts.push({
           at,
           kind,
           id: item.id,
           from: item.from,
           title: item.title,
-          why: judged.why,
+          why: important.why,
           reason: "model",
         });
       }
+      if (mode === "shadow")
+        yield* fs
+          .writeFileString(
+            shadowFile,
+            shadowJsonl(
+              batch.map((item) =>
+                shadowLine({
+                  time: at,
+                  kind,
+                  id: item.id,
+                  answers: answers.get(item.id) ?? Option.none(),
+                  judged,
+                }),
+              ),
+            ),
+            { flag: "a" },
+          )
+          .pipe(Effect.ignore({ log: true }));
     }
     yield* store.mutate((file) => ({
       ...file,
-      seen: { ...file.seen, [kind]: [...(file.seen[kind] ?? []), ...fresh.map((item) => item.id)] },
+      seen: { ...file.seen, [kind]: [...(file.seen[kind] ?? []), ...decided] },
       alerts: [...file.alerts, ...alerts],
     }));
     // One push and one chat item per poll, so a busy inbox does not fill the bot's chat.

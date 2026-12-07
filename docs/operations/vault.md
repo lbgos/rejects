@@ -71,6 +71,20 @@ The vault serves the Gmail and Slack ops in `READ_OPS` (`apps/server/src/vault/V
 
 A bot granted Gmail or Slack runs with `builtinTools: "none"` (only T3's MCP tools), loses web, shell, thread and Cortex-write tools, and only runs on Claude or OpenCode. A bot with a bridge grant cannot also be granted one. Account grants do not change a bot's tools.
 
+## Watcher gate
+
+A System One decision model can judge the mail and Slack items the watcher's rules leave undecided before the classifier model sees them. `<stateDir>/system-one.json` turns it on and is read on every call:
+
+```json
+{ "url": "http://<lan-address>:8000/v1/systemone", "model": "clef-flash", "mode": "shadow" }
+```
+
+- `off`, or no file or an invalid one: the classifier judges every undecided item.
+- `shadow`: the gate judges each item and appends one line per item to `<stateDir>/system-one-shadow.jsonl` (time, kind, id, the gate's numbers and the classifier's verdict, never a subject or text). Alerts still come from the classifier alone.
+- `on`: an item the gate calls confident bulk (`DROP_BELOW` in `apps/server/src/connections/gate.ts`) skips the classifier and is not alerted. Every other item, and every item the gate did not answer, goes to the classifier.
+
+An item stays unseen until something judges it, so a classifier failure retries it on the next poll. A URL whose host is a literal loopback or private address stays local. Any other URL counts as an outside service (`system-one`), which zero data retention refuses. The server secret `system-one-key`, when set, goes out as `Authorization: Bearer`. Rerun the gate benchmark before switching providers, because thresholds do not carry over between models.
+
 ## Bots' own OAuth accounts
 
 A bot granted Gmail also connects its own accounts, several per bot, with `gmail.modify` and `gmail.compose` through the same Google client and redirect URI. Services, endpoints and scopes are the registry in `apps/server/src/vault/services.ts`; account ops are `ACCOUNT_OPS` in `Vault.ts`.
