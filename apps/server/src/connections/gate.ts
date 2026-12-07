@@ -82,20 +82,27 @@ export const toClassify = (
 
 /**
  * Ids leave the queue once something decided them: a gate drop in `on`, or the classifier's answer.
- * A failed classifier leaves its items for the next poll.
+ * A failed classifier leaves its items for the next poll. An id the classifier still skips on its
+ * second poll (`retried` holds the last poll's `unanswered`) is marked seen, so it is not asked
+ * about every poll for days.
  */
 export const settleBatch = (input: {
   readonly classified: ReadonlyArray<FeedItem>;
   readonly dropped: ReadonlyArray<FeedItem>;
   readonly judged: Option.Option<ReadonlyArray<Judged>>;
+  readonly retried: ReadonlySet<string>;
 }) => {
   const asked = new Set(input.classified.map((item) => item.id));
   const answered = Option.getOrElse(input.judged, (): ReadonlyArray<Judged> => []).filter((j) =>
     asked.has(j.id),
   );
+  const answeredIds = new Set(answered.map((j) => j.id));
+  const skipped = [...asked].filter((id) => !answeredIds.has(id));
+  const givenUp = Option.isSome(input.judged) ? skipped.filter((id) => input.retried.has(id)) : [];
   return {
-    seen: [...input.dropped.map((item) => item.id), ...new Set(answered.map((j) => j.id))],
+    seen: [...input.dropped.map((item) => item.id), ...answeredIds, ...givenUp],
     important: answered.filter((j) => j.important),
+    unanswered: skipped.filter((id) => !givenUp.includes(id)),
   };
 };
 

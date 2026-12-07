@@ -157,6 +157,7 @@ describe("watcher branches", () => {
       classified: sent,
       dropped: BATCH.filter((i) => !sent.includes(i)),
       judged: classifierFails ? Option.none() : judgedAll(classified),
+      retried: new Set(),
     });
     assert.deepStrictEqual([...settled.seen].sort(), [...seen].sort());
     assert.deepStrictEqual(
@@ -165,9 +166,30 @@ describe("watcher branches", () => {
     );
   });
 
-  it("leaves an id the classifier skipped for the next poll", () => {
-    const settled = settleBatch({ classified: BATCH, dropped: [], judged: judgedAll(["keep"]) });
-    assert.deepStrictEqual(settled.seen, ["keep"]);
+  it("retries an id the classifier skipped once, then marks it seen", () => {
+    const first = settleBatch({
+      classified: BATCH,
+      dropped: [],
+      judged: judgedAll(["keep"]),
+      retried: new Set(),
+    });
+    assert.deepStrictEqual([first.seen, first.unanswered], [["keep"], ["drop", "none"]]);
+    const rest = [item("drop"), item("none")];
+    // A failed call gives nothing up: the classifier never looked.
+    const failed = settleBatch({
+      classified: rest,
+      dropped: [],
+      judged: Option.none(),
+      retried: new Set(first.unanswered),
+    });
+    assert.deepStrictEqual([failed.seen, failed.unanswered], [[], ["drop", "none"]]);
+    const second = settleBatch({
+      classified: rest,
+      dropped: [],
+      judged: judgedAll(["drop"]),
+      retried: new Set(failed.unanswered),
+    });
+    assert.deepStrictEqual([second.seen, second.unanswered], [["drop", "none"], []]);
   });
 
   it("logs ids and numbers only", () => {

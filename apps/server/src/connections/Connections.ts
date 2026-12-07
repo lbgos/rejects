@@ -184,6 +184,8 @@ const make = Effect.gen(function* () {
   const systemOne = yield* SystemOne.SystemOne;
   const fs = yield* FileSystem.FileSystem;
   const shadowFile = (yield* Path.Path).join(config.stateDir, "system-one-shadow.jsonl");
+  // Ids the classifier left unanswered on each kind's last poll; a restart only costs one retry.
+  const unanswered = new Map<ConnectionKind, ReadonlySet<string>>();
 
   const fail = (message: string) => new ConnectionsError({ message });
   const asFailure = <A, R>(
@@ -372,7 +374,9 @@ const make = Effect.gen(function* () {
         classified,
         dropped: batch.filter((item) => !classified.includes(item)),
         judged,
+        retried: unanswered.get(kind) ?? new Set(),
       });
+      unanswered.set(kind, new Set(settled.unanswered));
       decided.push(...settled.seen);
       for (const important of settled.important) {
         const item = byId.get(important.id)!;
