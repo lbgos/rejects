@@ -26,7 +26,7 @@ import * as TelegramAccounts from "./TelegramAccounts.ts";
 
 const BOT = ThreadId.make("kindergarten");
 const OTHER_BOT = ThreadId.make("homelab");
-const MOM: TgUser = { id: 1001, name: "Olena", username: "olena", phone: "380501234512" };
+const MOM: TgUser = { id: 1001, name: "Anna", username: "anna", phone: "380501234512" };
 const DESK: TgUser = { id: 2002, name: "Sadok", username: null, phone: "380679999934" };
 const PARENTS = -1_001_234_567_890;
 const NEWS = -1_009_876_543_210;
@@ -301,8 +301,8 @@ it.layer(layer)("TelegramAccounts login", (it) => {
       const confirm = yield* until("confirm");
       assert.deepStrictEqual(confirm, {
         step: "confirm",
-        name: "Olena",
-        username: "olena",
+        name: "Anna",
+        username: "anna",
         phoneTail: "12",
       });
       // Before Confirm the vault holds no account and listens to nothing.
@@ -564,7 +564,7 @@ it.layer(layer)("TelegramAccounts chats", (it) => {
           yield* failure(
             tg.setChat({ accountKey: desk, chatId: PARENTS, mode: "read", botThreadId: BOT }),
           ),
-          "Olena already reads this chat. Move it from there.",
+          "Anna already reads this chat. Move it from there.",
         );
         yield* tg.move(mom, desk, [PARENTS, OKSANA]);
         const accounts = store.telegram().accounts;

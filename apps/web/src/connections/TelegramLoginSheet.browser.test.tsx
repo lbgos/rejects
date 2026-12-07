@@ -88,9 +88,9 @@ it("walks the phone steps and empties the code and password after each submit", 
   await vi.waitFor(() => expect(sent("password")).toHaveLength(1));
   await expect.element(password).toHaveValue("");
 
-  await step({ step: "confirm", name: "Olena", username: "olena", phoneTail: "12" });
+  await step({ step: "confirm", name: "Anna", username: "anna", phoneTail: "12" });
   await expect
-    .element(page.getByText("Connect as Olena, @olena, number ending 12?"))
+    .element(page.getByText("Connect as Anna, @anna, number ending 12?"))
     .toBeInTheDocument();
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   await vi.waitFor(() => expect(sent("confirm")).toEqual([{ loginId: "login-2" }]));
