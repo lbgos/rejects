@@ -314,7 +314,7 @@ const chatToolRules = (
     main ? tools.has("t3_thread_send") && MAIN_TASK_RULE : handsOff && !asksPeers && HAND_OFF_RULE,
     // A tool the prompt names but the request does not offer makes Claude call it by a made-up name.
     offersReplies &&
-      "- When your reply asks the user to choose or confirm, call offer_replies with up to 4 short answers in the chat language. Each becomes a button that sends its text as the user's message.",
+      "- When your reply asks the user to choose or confirm, call offer_replies first with up to 4 short answers in the chat language. Each becomes a button that sends its text as the user's message. Write no text before the call, then write your reply once.",
     ACK_RULE,
     `- On a task that takes more than a few seconds (several tools, a long search), your first call is react with 👀 or ✍️ (load it in the same ToolSearch as the tools you need), before any other tool call, so the user sees you got it. Then call status before your next tool call and again at each new stage, with a few words in the chat language such as "checking the backups": 2 to 4 status calls per task (react is not one), not one per tool call. Each replaces the last; your answer ends them.`,
   );
