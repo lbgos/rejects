@@ -340,7 +340,7 @@ type ChatMarkdownAssetResource = Extract<
   }
 >;
 
-export function assetMediaActionsSource(input: {
+function assetMediaActionsSource(input: {
   readonly environmentId: EnvironmentId;
   readonly resource: ChatMarkdownAssetResource;
   readonly kind: "image" | "video";
