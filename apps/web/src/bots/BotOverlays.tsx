@@ -27,7 +27,7 @@ import { botRequest } from "./http";
 import { readLocalApi } from "../localApi";
 import { useLongPress } from "./useLongPress";
 import { resolveThreadRouteRef } from "../threadRoutes";
-import { saveNote, setNote } from "./actions";
+import { type NotesOwner, saveNote, setNote } from "./actions";
 import { NightlyCheck } from "./NightlyCheck";
 import {
   ACTION_ROW,
@@ -54,7 +54,7 @@ import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { Input } from "../components/ui/input";
 import { NOTES_PAGE, useNotes } from "./notes";
 import { decideProposal, useProposals } from "./proposals";
-import { useBot } from "./state";
+import { useBot, useBots } from "./state";
 import {
   botPanelOn,
   closeBotDialog,
@@ -269,17 +269,20 @@ function MemoryPanel({ target }: { target: ScopedThreadRef }) {
       </div>
       <NoteList
         environmentId={target.environmentId}
-        bot={null}
+        owner={null}
         title={t("You")}
         scope={t("All bots")}
         addLabel={t("Add to You")}
         empty={t("Every bot gets these notes about you, such as your language or units.")}
         query={query}
       />
+      {bot.sharedMemory === undefined ? null : (
+        <GroupNotes environmentId={target.environmentId} group={bot.sharedMemory} query={query} />
+      )}
       {query.trim() ? null : <TelegramProposals environmentId={target.environmentId} bot={bot} />}
       <NoteList
         environmentId={target.environmentId}
-        bot={bot}
+        owner={bot}
         title={bot.name}
         scope={t("This bot")}
         addLabel={t("Add to {bot}", { bot: bot.name })}
@@ -287,6 +290,33 @@ function MemoryPanel({ target }: { target: ScopedThreadRef }) {
         query={query}
       />
     </>
+  );
+}
+
+/** A memory group's notes: every bot in the group reads and writes them, no other bot sees them. */
+function GroupNotes({
+  environmentId,
+  group,
+  query,
+}: {
+  environmentId: EnvironmentId;
+  group: string;
+  query: string;
+}) {
+  const members = useBots(environmentId)
+    .filter((bot) => bot.sharedMemory === group)
+    .map((bot) => bot.name)
+    .join(", ");
+  return (
+    <NoteList
+      environmentId={environmentId}
+      owner={{ group }}
+      title={`${group} · ${members}`}
+      scope={t("These bots")}
+      addLabel={t("Add to {group}", { group })}
+      empty={t("Only {bots} see these notes.", { bots: members })}
+      query={query}
+    />
   );
 }
 
@@ -392,7 +422,7 @@ export function YouNotes({ environmentId }: { environmentId: EnvironmentId }) {
     <>
       <NoteList
         environmentId={environmentId}
-        bot={null}
+        owner={null}
         title={t("Notes")}
         scope={t("Removed")}
         addLabel={t("Add a note")}
@@ -410,7 +440,7 @@ const SEARCH_FROM = 12;
  */
 function NoteList({
   environmentId,
-  bot,
+  owner,
   title,
   scope,
   addLabel,
@@ -418,7 +448,7 @@ function NoteList({
   query: sharedQuery,
 }: {
   environmentId: EnvironmentId;
-  bot: BotSummary | null;
+  owner: NotesOwner;
   title: string;
   scope: string;
   addLabel: string;
@@ -432,7 +462,7 @@ function NoteList({
   const [more, setMore] = useState<{ query: string; limit: number }>({ query, limit: NOTES_PAGE });
   // A new search starts from its first page.
   const limit = more.query === query ? more.limit : NOTES_PAGE;
-  const page = useNotes(environmentId, bot?.threadId ?? null, { query, retired, limit });
+  const page = useNotes(environmentId, owner, { query, retired, limit });
   // A saved edit shows until the list read after it arrives.
   const [saved, setSaved] = useState<{ page: typeof page; id: string; text: string } | null>(null);
   const notes = (page?.notes ?? []).map((note) =>
@@ -443,7 +473,7 @@ function NoteList({
     if (!editing) return;
     setEditing(null);
     if (editing.id !== null) setSaved({ page, id: editing.id, text: editing.text });
-    void saveNote(environmentId, bot, editing.id, editing.text);
+    void saveNote(environmentId, owner, editing.id, editing.text);
   };
   const showRetired = (next: boolean) => {
     setRetired(next);
@@ -486,7 +516,7 @@ function NoteList({
             ) : (
               <NoteRow
                 environmentId={environmentId}
-                bot={bot}
+                owner={owner}
                 note={note}
                 retired={retired}
                 onEdit={() => setEditing({ id: note.id, text: note.text })}
@@ -538,18 +568,18 @@ type Note = NonNullable<ReturnType<typeof useNotes>>["notes"][number];
  */
 function NoteRow({
   environmentId,
-  bot,
+  owner,
   note,
   retired,
   onEdit,
 }: {
   environmentId: EnvironmentId;
-  bot: BotSummary | null;
+  owner: NotesOwner;
   note: Note;
   retired: boolean;
   onEdit: () => void;
 }) {
-  const togglePin = () => void setNote(environmentId, bot, note.id, { pinned: !note.pinned });
+  const togglePin = () => void setNote(environmentId, owner, note.id, { pinned: !note.pinned });
   const menu = async (point: { x: number; y: number }) => {
     const picked = await readLocalApi()?.contextMenu.show(
       [
@@ -563,7 +593,7 @@ function NoteRow({
       point,
     );
     if (picked === "pin") togglePin();
-    if (picked === "remove") void setNote(environmentId, bot, note.id, { retired: true });
+    if (picked === "remove") void setNote(environmentId, owner, note.id, { retired: true });
   };
   const { consumeClick, ...press } = useLongPress((point) => {
     if (!retired) void menu(point);
@@ -598,7 +628,7 @@ function NoteRow({
         <Button
           variant="ghost"
           size="xs"
-          onClick={() => void setNote(environmentId, bot, note.id, { retired: false })}
+          onClick={() => void setNote(environmentId, owner, note.id, { retired: false })}
         >
           {t("Restore")}
         </Button>
@@ -608,7 +638,7 @@ function NoteRow({
             <Button
               variant="ghost"
               size="xs"
-              onClick={() => void saveNote(environmentId, bot, note.id, note.text)}
+              onClick={() => void saveNote(environmentId, owner, note.id, note.text)}
             >
               {t("Still true")}
             </Button>

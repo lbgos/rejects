@@ -10,6 +10,7 @@ import {
   setReaction,
   type AuthEnvironmentScope,
   type BotDreamRun,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -94,6 +95,13 @@ export const route = <P extends Schema.Top, S extends Schema.Top, E extends Rout
   endpoint: Endpoint<P, S>,
   handle: (payload: P["Type"]) => Effect.Effect<S["Type"], E>,
 ) => routeWithScopes(endpoint, (payload) => handle(payload));
+
+/** A note request names the user's notes (no thread), a bot's own, or a memory group's. */
+const noteScope = (
+  threadId: ThreadId | null,
+  group: string | undefined,
+): BotMemoryStore.MemoryScope =>
+  group === undefined ? (threadId ?? "you") : BotMemoryStore.groupScope(group);
 
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -189,8 +197,8 @@ export const layer = Layer.unwrap(
         setup.release(proposalId).pipe(Effect.as({})),
       ),
       route(BOTS_ENDPOINTS.update, bots.update),
-      route(BOTS_ENDPOINTS.notes, ({ threadId, ...request }) =>
-        memory.page(threadId ?? "you", request),
+      route(BOTS_ENDPOINTS.notes, ({ threadId, group, ...request }) =>
+        memory.page(noteScope(threadId, group), request),
       ),
       route(BOTS_ENDPOINTS.setLocalNetwork, ({ threadId, localNetwork }) =>
         bots.setLocalNetwork(threadId, localNetwork),
@@ -200,13 +208,13 @@ export const layer = Layer.unwrap(
           sharedMemory === null ? current : { ...current, sharedMemory },
         ),
       ),
-      route(BOTS_ENDPOINTS.editNote, ({ threadId, id, text }) =>
+      route(BOTS_ENDPOINTS.editNote, ({ threadId, group, id, text }) =>
         Effect.gen(function* () {
-          const scope = threadId ?? "you";
-          if (threadId !== null && !(yield* botStore.get(threadId)))
+          const scope = noteScope(threadId, group);
+          if (group === undefined && threadId !== null && !(yield* botStore.get(threadId)))
             return yield* new BotStore.BotStoreError({ operation: "missing" });
           const at = DateTime.formatIso(yield* DateTime.now);
-          const max = threadId === null ? MEMORY_NOTES_MAX : BOT_MEMORY_NOTES_MAX;
+          const max = scope === "you" ? MEMORY_NOTES_MAX : BOT_MEMORY_NOTES_MAX;
           // Forgetting a note is the user's word: it is deleted, not retired.
           yield* memory.edit(scope, (notes) => editNote(notes, id, text, at, max), {
             remove: "delete",
@@ -214,8 +222,8 @@ export const layer = Layer.unwrap(
           return {};
         }),
       ),
-      route(BOTS_ENDPOINTS.setNote, ({ threadId, id, pinned, retired }) =>
-        memory.setNote(threadId ?? "you", id, { pinned, retired }).pipe(Effect.as({})),
+      route(BOTS_ENDPOINTS.setNote, ({ threadId, group, id, pinned, retired }) =>
+        memory.setNote(noteScope(threadId, group), id, { pinned, retired }).pipe(Effect.as({})),
       ),
       route(BOTS_ENDPOINTS.dreams, () => dreams.state),
       route(BOTS_ENDPOINTS.setDreams, (change) => dreams.set(change)),

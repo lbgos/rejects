@@ -129,21 +129,34 @@ export function failure(title: string, error: unknown) {
   );
 }
 
+/** Whose notes a list holds: the user's (`null`), a bot's own, or a memory group's. */
+export type NotesOwner = BotSummary | { readonly group: string } | null;
+
+export const notesTarget = (owner: NotesOwner) =>
+  owner === null
+    ? { threadId: null }
+    : "group" in owner
+      ? { threadId: null, group: owner.group }
+      : { threadId: owner.threadId };
+
+const ownBot = (owner: NotesOwner) => (owner === null || "group" in owner ? null : owner);
+
 export async function saveNote(
   environmentId: EnvironmentId,
-  bot: BotSummary | null,
+  owner: NotesOwner,
   id: string | null,
   text: string,
 ) {
+  const bot = ownBot(owner);
   try {
-    await botRequest(environmentId, BOTS_ENDPOINTS.editNote, {
-      threadId: bot?.threadId ?? null,
-      id,
-      text,
-    });
+    await botRequest(environmentId, BOTS_ENDPOINTS.editNote, { ...notesTarget(owner), id, text });
   } catch (error) {
     failure(
-      bot ? t("Could not save {bot}’s memory", { bot: bot.name }) : t("Could not save your notes"),
+      bot
+        ? t("Could not save {bot}’s memory", { bot: bot.name })
+        : owner !== null && "group" in owner
+          ? t("Could not save the {group} notes", { group: owner.group })
+          : t("Could not save your notes"),
       error,
     );
   }
@@ -153,13 +166,13 @@ export async function saveNote(
 
 export async function setNote(
   environmentId: EnvironmentId,
-  bot: BotSummary | null,
+  owner: NotesOwner,
   id: string,
   change: { readonly pinned?: boolean; readonly retired?: boolean },
 ) {
   try {
     await botRequest(environmentId, BOTS_ENDPOINTS.setNote, {
-      threadId: bot?.threadId ?? null,
+      ...notesTarget(owner),
       id,
       ...change,
     });
@@ -167,7 +180,8 @@ export async function setNote(
     failure(t("Could not change the note"), error);
   }
   notesChanged(environmentId);
-  if (bot && change.retired !== undefined) void refreshBots(environmentId).catch(() => undefined);
+  if (ownBot(owner) && change.retired !== undefined)
+    void refreshBots(environmentId).catch(() => undefined);
 }
 
 export async function reactToMessage(

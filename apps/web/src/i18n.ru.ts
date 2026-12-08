@@ -236,6 +236,10 @@ export const RU = {
   "approval required": "требуется одобрение",
 
   "All bots": "Все боты",
+  "These bots": "Эти боты",
+  "Add to {group}": "Добавить в {group}",
+  "Only {bots} see these notes.": "Эти заметки видят только {bots}.",
+  "Could not save the {group} notes": "Не удалось сохранить заметки {group}",
   "Add to You": "Добавить заметку о вас",
   "Every bot gets these notes about you, such as your language or units.":
     "Каждый бот получает эти заметки о вас, например ваш язык или единицы измерения.",

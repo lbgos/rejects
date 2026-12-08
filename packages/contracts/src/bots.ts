@@ -612,6 +612,7 @@ export const BOTS_ENDPOINTS = {
     path: "/api/bots/memory/notes",
     payload: Schema.Struct({
       threadId: Schema.NullOr(ThreadId),
+      group: Schema.optional(SharedMemoryName),
       query: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
       retired: Schema.optional(Schema.Boolean),
       offset: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -641,6 +642,7 @@ export const BOTS_ENDPOINTS = {
     path: "/api/bots/memory/edit",
     payload: Schema.Struct({
       threadId: Schema.NullOr(ThreadId),
+      group: Schema.optional(SharedMemoryName),
       id: Schema.NullOr(Schema.String),
       text: Schema.String.check(Schema.isMaxLength(MEMORY_NOTE_MAX_LENGTH)),
     }),
@@ -651,6 +653,7 @@ export const BOTS_ENDPOINTS = {
     path: "/api/bots/memory/set",
     payload: Schema.Struct({
       threadId: Schema.NullOr(ThreadId),
+      group: Schema.optional(SharedMemoryName),
       id: Schema.String,
       pinned: Schema.optional(Schema.Boolean),
       retired: Schema.optional(Schema.Boolean),

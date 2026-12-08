@@ -234,6 +234,10 @@ export const UK = {
   "approval required": "потрібне схвалення",
 
   "All bots": "Усі боти",
+  "These bots": "Ці боти",
+  "Add to {group}": "Додати до {group}",
+  "Only {bots} see these notes.": "Ці нотатки бачать лише {bots}.",
+  "Could not save the {group} notes": "Не вдалося зберегти нотатки {group}",
   "Add to You": "Додати нотатку про вас",
   "Every bot gets these notes about you, such as your language or units.":
     "Кожен бот отримує ці нотатки про вас, як-от вашу мову чи одиниці виміру.",
