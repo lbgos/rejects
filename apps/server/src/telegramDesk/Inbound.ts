@@ -4,7 +4,7 @@
  * reply becomes a card; in an Auto chat autopilot may send it when `policy.ts` and the veto both
  * pass. Once a day the bot posts who is absent or late and what autopilot did.
  */
-import { ThreadId } from "@t3tools/contracts";
+import { type BotRecord, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -121,17 +121,24 @@ export const answeredSince = (recent: ReadonlyArray<StoredMessage>, messageId: n
       (message.from === "desk" && message.replyTo === messageId),
   );
 
-/** The owner's own notes, the only source a draft may take a link, mention or number from. */
+/**
+ * The owner's notes in the bot's and its group's memory, the only source a draft may take a link,
+ * mention or number from.
+ */
 export const ownerNotes = Effect.fn("Inbound.ownerNotes")(function* (
   memory: Option.Option<Memory.BotMemoryStore["Service"]>,
-  botThreadId: ThreadId,
+  bot: Pick<BotRecord, "threadId" | "sharedMemory">,
 ) {
   if (Option.isNone(memory)) return { style: null, notes: [] } satisfies DraftNotes;
-  const notes = (yield* memory.value
-    .notes(botThreadId)
-    .pipe(Effect.orElseSucceed(() => []))).filter(
-    (note) => note.status === "fresh" && note.source.by === "user",
-  );
+  const scopes = [
+    bot.threadId,
+    ...(bot.sharedMemory === undefined ? [] : [Memory.groupScope(bot.sharedMemory)]),
+  ];
+  const notes = (yield* Effect.forEach(scopes, (scope) =>
+    memory.value.notes(scope).pipe(Effect.orElseSucceed(() => [])),
+  ))
+    .flat()
+    .filter((note) => note.status === "fresh" && note.source.by === "user");
   const style = notes.find((note) => note.pinned === "user");
   return {
     style: style?.text ?? null,
@@ -217,7 +224,9 @@ const make = Effect.gen(function* () {
     const botThreadId = ThreadId.make(burst.chat.botThreadId);
     const drafting =
       card && Option.isSome(replies) && (burst.chat.mode === "draft" || burst.chat.mode === "auto");
-    const notes = drafting ? yield* ownerNotes(memory, botThreadId) : undefined;
+    const notes = drafting
+      ? yield* ownerNotes(memory, (yield* bots.get(botThreadId)) ?? { threadId: botThreadId })
+      : undefined;
     const output = yield* textGeneration.generateStructured({
       modelSelection: (yield* BotStore.standingBot(bots))?.modelSelection ?? STEWARD_MODEL,
       prompt: inboundPrompt({ title: burst.chat.title, today, recent, fresh, draft: notes }),

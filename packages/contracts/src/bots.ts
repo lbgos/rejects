@@ -372,10 +372,19 @@ export const LOCAL_NETWORK_MAX_ENTRIES = 32;
 export const BotStandalone = Schema.optional(Schema.Literal(true));
 export const BotCreateInput = Schema.Struct({ ...BotInput.fields, standalone: BotStandalone });
 export type BotCreateInput = typeof BotCreateInput.Type;
+/**
+ * Bots whose records name the same group share one set of notes that no other bot sees. Only the
+ * user's own call sets it (`setSharedMemory`); no bot tool joins a bot to a group.
+ */
+export const SharedMemoryName = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9]+(-[a-z0-9]+)*$/),
+  Schema.isMaxLength(40),
+);
 export const BotRecord = Schema.Struct({
   ...BotInput.fields,
   standalone: BotStandalone,
   localNetwork: Schema.optional(Schema.Array(Schema.String)),
+  sharedMemory: Schema.optional(SharedMemoryName),
   memory: Schema.optional(BotMemory),
   muted: Schema.optional(Schema.Boolean),
   reactions: Schema.optional(BotReactions),
@@ -603,6 +612,7 @@ export const BOTS_ENDPOINTS = {
     path: "/api/bots/memory/notes",
     payload: Schema.Struct({
       threadId: Schema.NullOr(ThreadId),
+      group: Schema.optional(SharedMemoryName),
       query: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
       retired: Schema.optional(Schema.Boolean),
       offset: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -622,10 +632,17 @@ export const BOTS_ENDPOINTS = {
     success: BotRecord,
     scope: AuthSettingsWriteScope,
   },
+  setSharedMemory: {
+    path: "/api/bots/shared-memory",
+    payload: Schema.Struct({ threadId: ThreadId, sharedMemory: Schema.NullOr(SharedMemoryName) }),
+    success: BotRecord,
+    scope: AuthSettingsWriteScope,
+  },
   editNote: {
     path: "/api/bots/memory/edit",
     payload: Schema.Struct({
       threadId: Schema.NullOr(ThreadId),
+      group: Schema.optional(SharedMemoryName),
       id: Schema.NullOr(Schema.String),
       text: Schema.String.check(Schema.isMaxLength(MEMORY_NOTE_MAX_LENGTH)),
     }),
@@ -636,6 +653,7 @@ export const BOTS_ENDPOINTS = {
     path: "/api/bots/memory/set",
     payload: Schema.Struct({
       threadId: Schema.NullOr(ThreadId),
+      group: Schema.optional(SharedMemoryName),
       id: Schema.String,
       pinned: Schema.optional(Schema.Boolean),
       retired: Schema.optional(Schema.Boolean),

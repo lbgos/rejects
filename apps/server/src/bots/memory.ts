@@ -401,7 +401,7 @@ export function rankNotes<T extends { readonly note: MemoryNote }>(
 export function memorySearchResult(
   ranked: ReadonlyArray<
     Ranked<{
-      readonly scope: ScopeKind;
+      readonly scope: ScopeKind | "group";
       readonly bot?: string | undefined;
       readonly note: MemoryNote;
     }>
