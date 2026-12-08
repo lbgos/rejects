@@ -6,6 +6,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  type BotRecord,
   CommandId,
   ContextTransferId,
   EnvironmentId,
@@ -3401,7 +3402,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     );
 
     it.effect(
-      "a bot hands off only to another bot, writes shared notes only from the user's own words, and only the main bot reads other bots' notes",
+      "a bot hands off only to another bot, writes shared notes only from the user's own words, only the main bot reads other bots' notes, and only a group's bots reach its notes",
       () =>
         Effect.gen(function* () {
           const shell = liveThreadShell(boundThreadId);
@@ -3420,6 +3421,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const self = record(boundThreadId, "Ops");
           const music = record(ThreadId.make("music"), "Music");
           const fable = { ...record(ThreadId.make("fable"), "Fable"), standalone: true as const };
+          const caller = yield* Ref.make<BotRecord>(self);
           const main = yield* Ref.make<ThreadId | undefined>(undefined);
           const said = (id: string, text: string, createdBy: "user" | "agent") => ({
             id: MessageId.make(id),
@@ -3455,7 +3457,10 @@ describe("OrchestratorMcpService provider resolution", () => {
                     Layer.mock(RemoteDelegation.RemoteDelegation)({}),
                     Layer.mock(BotStore.BotStore)({
                       mainBot: Ref.get(main),
-                      botFor: (id) => Effect.succeed(id === boundThreadId ? self : undefined),
+                      botFor: (id) =>
+                        Effect.map(Ref.get(caller), (bot) =>
+                          id === boundThreadId ? bot : undefined,
+                        ),
                       named: (name) =>
                         Effect.succeed(
                           [self, music, fable].find(
@@ -3609,6 +3614,34 @@ describe("OrchestratorMcpService provider resolution", () => {
             ),
             [["Music", "Prefers vinyl rips in FLAC."]],
           );
+
+          const outside = yield* mcp
+            .updateMemory(scope, { scope: "group", add: ["Wants to run a marathon in May."] })
+            .pipe(Effect.flip);
+          assert.equal(outside.code, "invalid_request");
+          yield* Ref.set(caller, { ...self, sharedMemory: "life" });
+          yield* mcp.updateMemory(scope, {
+            scope: "group",
+            add: ["Wants to run a marathon in May."],
+          });
+          assert.deepEqual(
+            (yield* memory.notes(BotMemoryStore.groupScope("life"))).map((note) => note.text),
+            ["Wants to run a marathon in May."],
+          );
+          const marathon = (searchScope: "group" | "all" | "bots") =>
+            mcp
+              .searchMemory(scope, { query: "marathon", scope: searchScope })
+              .pipe(
+                Effect.map(({ notes }) =>
+                  notes.filter((note) => note.text.includes("marathon")).map((note) => note.scope),
+                ),
+              );
+          assert.deepEqual(yield* marathon("group"), ["group"]);
+          assert.deepEqual(yield* marathon("all"), ["group"]);
+          // The main bot's "bots" scope reads each bot's own notes, never a group it is not in.
+          yield* Ref.set(caller, self);
+          assert.deepEqual(yield* marathon("all"), []);
+          assert.deepEqual(yield* marathon("bots"), []);
 
           // A turn that read Telegram chats or records saves no memory and schedules nothing.
           yield* mcp.sealRun(scope);

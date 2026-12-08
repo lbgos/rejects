@@ -266,6 +266,7 @@ const botTurns = (
   messages: ReadonlyArray<OrchestrationV2ConversationMessage>,
   broken: Partial<Context.Service.Shape<typeof Memory.BotMemoryStore>> = {},
   bot: BotRecord = homelab,
+  others: ReadonlyArray<BotRecord> = [],
 ) =>
   Effect.gen(function* () {
     const memory = yield* Memory.BotMemoryStore;
@@ -277,6 +278,15 @@ const botTurns = (
               Layer.succeed(Memory.BotMemoryStore, { ...memory, ...broken }),
               Layer.mock(Store.BotStore)({
                 botFor: () => Effect.succeed(bot),
+                list: Effect.succeed(
+                  [bot, ...others].map((b) => ({
+                    ...b,
+                    tokensToday: 0,
+                    usage: [],
+                    stopped: false,
+                    resumesAt: null,
+                  })),
+                ),
                 previousWake: () => Effect.undefined,
                 timeZone: Effect.succeed("Europe/Kyiv"),
               }),
@@ -339,6 +349,34 @@ it.effect.each([
     assert.include(turnContext, "Now: ");
     for (const absent of ["Metric units.", "rack B.", "shared by all bots", "Memory ("])
       assert.notInclude(turnContext, absent);
+  }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect.each([
+  { who: "a bot in the group", inGroup: true },
+  { who: "a bot outside it", inGroup: false },
+])("a memory group's notes reach $who only when it is in the group", ({ inGroup }) =>
+  Effect.gen(function* () {
+    const memory = yield* Memory.BotMemoryStore;
+    yield* memory.edit(Memory.groupScope("life"), () => [
+      legacyNote("Wants to run a marathon in May.", "2026-11-01T00:00:00Z"),
+    ]);
+    const deep = { ...homelab, threadId: ThreadId.make("deep"), name: "Deep" };
+    const turns = yield* botTurns(
+      [typed("How is the marathon plan?")],
+      {},
+      inGroup ? { ...homelab, sharedMemory: "life" } : homelab,
+      [{ ...deep, sharedMemory: "life" }],
+    );
+    const turnContext = (yield* turns.forTurn({
+      run: run(chat, 2),
+      providerThreadId: context,
+      message: "How is the marathon plan?",
+    }))!;
+    if (inGroup) {
+      assert.include(turnContext, "Group notes, shared with Deep alone");
+      assert.include(turnContext, "- Wants to run a marathon in May.");
+    } else assert.notInclude(turnContext, "marathon in May");
   }).pipe(Effect.provide(layerMemory)),
 );
 

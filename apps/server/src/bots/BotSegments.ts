@@ -7,6 +7,7 @@ import {
   isTelegramMessage,
   MessageId,
   type OrchestrationV2ProviderThread,
+  type BotRecord,
   type OrchestrationV2Run,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -117,19 +118,33 @@ export const turnsLayer = Layer.effect(
     };
 
     const notesForTurn = Effect.fn("BotTurns.notesForTurn")(function* (input: {
-      readonly botThreadId: ThreadId;
+      readonly bot: Pick<BotRecord, "threadId" | "sharedMemory">;
       readonly providerThreadId: string;
       readonly queries: ReadonlyArray<string>;
     }) {
       const now = yield* Clock.currentTimeMillis;
       const at = DateTime.formatIso(DateTime.makeUnsafe(now));
-      const scopes = ["you", input.botThreadId] as const;
+      const { threadId, sharedMemory } = input.bot;
+      const group = sharedMemory === undefined ? undefined : Memory.groupScope(sharedMemory);
+      const scopes: ReadonlyArray<Memory.MemoryScope> =
+        group === undefined ? ["you", threadId] : ["you", threadId, group];
       const you = yield* memory.core("you", at);
-      const own = yield* memory.core(input.botThreadId, at);
+      const own = yield* memory.core(threadId, at);
+      const shared =
+        group === undefined ? undefined : { scope: group, ...(yield* memory.core(group, at)) };
+      const partners =
+        group === undefined
+          ? []
+          : (yield* bots.list)
+              .filter(
+                (b) => b.sharedMemory === sharedMemory && b.threadId !== threadId && !b.standalone,
+              )
+              .map((b) => b.name);
       const seen = seenIn(input.providerThreadId);
       const exclude = new Set([
         ...you.shown.map((note) => note.id),
         ...own.shown.map((note) => note.id),
+        ...(shared?.shown ?? []).map((note) => note.id),
         ...[...seen.recalled]
           .filter(([, turn]) => seen.turn - turn < RECALL_REPEAT_TURNS)
           .map(([id]) => id),
@@ -155,7 +170,10 @@ export const turnsLayer = Layer.effect(
           ? []
           : [
               ...you.shown.map((note) => ({ scope: "you" as const, id: note.id })),
-              ...own.shown.map((note) => ({ scope: input.botThreadId, id: note.id })),
+              ...own.shown.map((note) => ({ scope: threadId, id: note.id })),
+              ...(shared === undefined
+                ? []
+                : shared.shown.map((note) => ({ scope: shared.scope, id: note.id }))),
             ]),
         ...recalled.map(({ scope, note }) => ({ scope, id: note.id })),
       ];
@@ -166,6 +184,10 @@ export const turnsLayer = Layer.effect(
       return {
         you: memoryIndex(you.shown, you.total),
         memory: memoryIndex(own.shown, own.total),
+        group:
+          shared === undefined
+            ? undefined
+            : { with: partners, notes: memoryIndex(shared.shown, shared.total) },
         recalled: recalled.map(({ note }) => recalledLine(note)),
       };
     });
@@ -197,7 +219,7 @@ export const turnsLayer = Layer.effect(
             ...(bot.standalone
               ? {}
               : yield* notes({
-                  botThreadId: bot.threadId,
+                  bot,
                   providerThreadId,
                   queries: recallQueries(message, jobLine(bot)),
                 })),
@@ -230,7 +252,7 @@ export const turnsLayer = Layer.effect(
           ...(bot.standalone
             ? {}
             : yield* notes({
-                botThreadId: bot.threadId,
+                bot,
                 providerThreadId,
                 queries: recallQueries(message, lastReply),
               })),

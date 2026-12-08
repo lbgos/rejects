@@ -372,10 +372,19 @@ export const LOCAL_NETWORK_MAX_ENTRIES = 32;
 export const BotStandalone = Schema.optional(Schema.Literal(true));
 export const BotCreateInput = Schema.Struct({ ...BotInput.fields, standalone: BotStandalone });
 export type BotCreateInput = typeof BotCreateInput.Type;
+/**
+ * Bots whose records name the same group share one set of notes that no other bot sees. Only the
+ * user's own call sets it (`setSharedMemory`); no bot tool joins a bot to a group.
+ */
+export const SharedMemoryName = Schema.String.check(
+  Schema.isPattern(/^[a-z0-9]+(-[a-z0-9]+)*$/),
+  Schema.isMaxLength(40),
+);
 export const BotRecord = Schema.Struct({
   ...BotInput.fields,
   standalone: BotStandalone,
   localNetwork: Schema.optional(Schema.Array(Schema.String)),
+  sharedMemory: Schema.optional(SharedMemoryName),
   memory: Schema.optional(BotMemory),
   muted: Schema.optional(Schema.Boolean),
   reactions: Schema.optional(BotReactions),
@@ -619,6 +628,12 @@ export const BOTS_ENDPOINTS = {
         Schema.isMaxLength(LOCAL_NETWORK_MAX_ENTRIES),
       ),
     }),
+    success: BotRecord,
+    scope: AuthSettingsWriteScope,
+  },
+  setSharedMemory: {
+    path: "/api/bots/shared-memory",
+    payload: Schema.Struct({ threadId: ThreadId, sharedMemory: Schema.NullOr(SharedMemoryName) }),
     success: BotRecord,
     scope: AuthSettingsWriteScope,
   },

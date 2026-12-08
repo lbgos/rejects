@@ -40,7 +40,11 @@ import {
   searchText,
 } from "./memory.ts";
 
-export type MemoryScope = "you" | ThreadId;
+/** The notes of a memory group (`BotRecord.sharedMemory`): its member bots read and write them. */
+export type GroupScope = `group:${string}`;
+export type MemoryScope = "you" | ThreadId | GroupScope;
+export const groupScope = (group: string): GroupScope => `group:${group}`;
+const isGroupScope = (scope: string): scope is GroupScope => scope.startsWith("group:");
 export const scopeKind = (scope: MemoryScope): ScopeKind => (scope === "you" ? "you" : "bot");
 const scopeMax = (scope: MemoryScope) =>
   scope === "you" ? MEMORY_NOTES_MAX : BOT_MEMORY_NOTES_MAX;
@@ -203,7 +207,8 @@ const content = (note: MemoryNote): MemoryNote => {
 
 const fingerprint = Schema.encodeSync(Schema.fromJsonString(MemoryNote));
 
-const toScope = (scope: string): MemoryScope => (scope === "you" ? "you" : ThreadId.make(scope));
+const toScope = (scope: string): MemoryScope =>
+  scope === "you" || isGroupScope(scope) ? scope : ThreadId.make(scope);
 
 const toVector = (blob: Uint8Array) => new Float32Array(Uint8Array.from(blob).buffer);
 

@@ -239,7 +239,7 @@ export interface OrchestratorMcpServiceShape {
     change: {
       readonly add?: string | ReadonlyArray<string> | undefined;
       readonly remove?: string | ReadonlyArray<string> | undefined;
-      readonly scope?: "bot" | "you" | undefined;
+      readonly scope?: "bot" | "you" | "group" | undefined;
       readonly quote?: string | undefined;
       readonly until?: string | undefined;
     },
@@ -261,7 +261,7 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: {
       readonly query: string;
-      readonly scope?: "you" | "bot" | "all" | "bots" | undefined;
+      readonly scope?: "you" | "bot" | "group" | "all" | "bots" | undefined;
       readonly limit?: number | undefined;
       readonly since?: string | undefined;
       readonly retired?: boolean | undefined;
@@ -270,7 +270,7 @@ export interface OrchestratorMcpServiceShape {
     {
       readonly notes: ReadonlyArray<{
         readonly id: string;
-        readonly scope: "you" | "bot";
+        readonly scope: "you" | "bot" | "group";
         readonly bot?: string;
         readonly text: string;
         readonly status: MemoryNoteStatus;
@@ -2409,7 +2409,17 @@ const make = Effect.gen(function* () {
       if (!bot || Option.isNone(memory))
         return yield* failure("invalid_request", "Only a bot's own thread has a memory.");
       const shared = change.scope === "you";
-      const target: BotMemoryStore.MemoryScope = shared ? "you" : bot.threadId;
+      const group = change.scope === "group" ? bot.sharedMemory : undefined;
+      if (change.scope === "group" && group === undefined)
+        return yield* failure(
+          "invalid_request",
+          'This bot is in no memory group. Use scope "bot".',
+        );
+      const target: BotMemoryStore.MemoryScope = shared
+        ? "you"
+        : group === undefined
+          ? bot.threadId
+          : BotMemoryStore.groupScope(group);
       const sourced = memorySource({
         bot,
         shared,
@@ -2499,12 +2509,26 @@ const make = Effect.gen(function* () {
             )
           : [];
       const names = new Map<string, string>(others.map((other) => [other.threadId, other.name]));
+      const group =
+        bot.sharedMemory === undefined ? undefined : BotMemoryStore.groupScope(bot.sharedMemory);
+      if (input.scope === "group" && group === undefined)
+        return yield* failure(
+          "invalid_request",
+          'This bot is in no memory group. Use scope "all".',
+        );
       const scopes: ReadonlyArray<BotMemoryStore.MemoryScope> =
         input.scope === "you"
           ? ["you"]
           : input.scope === "bot"
             ? [bot.threadId]
-            : ["you", bot.threadId, ...others.map((other) => other.threadId)];
+            : input.scope === "group" && group !== undefined
+              ? [group]
+              : [
+                  "you",
+                  bot.threadId,
+                  ...(group === undefined ? [] : [group]),
+                  ...others.map((other) => other.threadId),
+                ];
       const now = yield* Clock.currentTimeMillis;
       const ranked = yield* memory.value
         .search(scopes, input.query, {
@@ -2526,7 +2550,12 @@ const make = Effect.gen(function* () {
         ranked.map((found) => ({
           ...found,
           entry: {
-            scope: found.entry.scope === "you" ? ("you" as const) : ("bot" as const),
+            scope:
+              found.entry.scope === "you"
+                ? ("you" as const)
+                : found.entry.scope === group
+                  ? ("group" as const)
+                  : ("bot" as const),
             bot: names.get(found.entry.scope),
             note: found.entry.note,
           },

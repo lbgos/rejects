@@ -195,6 +195,11 @@ export const layer = Layer.unwrap(
       route(BOTS_ENDPOINTS.setLocalNetwork, ({ threadId, localNetwork }) =>
         bots.setLocalNetwork(threadId, localNetwork),
       ),
+      route(BOTS_ENDPOINTS.setSharedMemory, ({ threadId, sharedMemory }) =>
+        botStore.edit(threadId, ({ sharedMemory: _previous, ...current }) =>
+          sharedMemory === null ? current : { ...current, sharedMemory },
+        ),
+      ),
       route(BOTS_ENDPOINTS.editNote, ({ threadId, id, text }) =>
         Effect.gen(function* () {
           const scope = threadId ?? "you";
