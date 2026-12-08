@@ -65,7 +65,7 @@ const history: Record<number, ReadonlyArray<StoredMessage>> = {
 };
 
 it.effect(
-  "tg_draft opens a card only in a bound Draft chat, from her notes, for an unanswered message",
+  "tg_draft opens a card only in a bound Draft chat, from her and her group's notes, for an unanswered message",
   () =>
     Effect.gen(function* () {
       const cards: Array<NewReply> = [];
@@ -75,7 +75,7 @@ it.effect(
             Layer.provide(
               Layer.mergeAll(
                 Layer.mock(BotStore.BotStore)({
-                  owner: () => Effect.succeed({ threadId: BOT } as never),
+                  owner: () => Effect.succeed({ threadId: BOT, sharedMemory: "staff" } as never),
                 }),
                 Layer.mock(ConnectionStore)({ desk: () => Effect.succeed(true) }),
                 Layer.mock(TelegramDeskStore)({
@@ -95,11 +95,14 @@ it.effect(
                     ),
                 }),
                 Layer.mock(Memory.BotMemoryStore)({
-                  notes: () =>
+                  notes: (scope) =>
                     Effect.succeed([
                       {
-                        id: "n1",
-                        text: "Садок працює до 18:00",
+                        id: scope,
+                        text:
+                          scope === BOT
+                            ? "Садок працює до 18:00"
+                            : "Оплата: https://pay.example/staff",
                         status: "fresh",
                         source: { by: "user", at: "2026-11-01T00:00:00.000Z" },
                       },
@@ -121,11 +124,13 @@ it.effect(
       assert.match(yield* draft(3003, "До 18:00"), /already answered/);
       assert.strictEqual(yield* draft(-100, "Добрий день! До 18:00."), "card");
       assert.strictEqual(yield* draft(-400, "Добрий день! До 18:00."), "card");
+      assert.strictEqual(yield* draft(-100, "Оплата тут: https://pay.example/staff"), "card");
       assert.deepStrictEqual(
         cards.map((card) => [card.chatId, card.accountKey, card.replyTo, card.draft]),
         [
           [-100, "b", 1, "Добрий день! До 18:00."],
           [-400, "b", 2, "Добрий день! До 18:00."],
+          [-100, "b", 1, "Оплата тут: https://pay.example/staff"],
         ],
       );
     }),

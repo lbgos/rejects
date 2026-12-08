@@ -180,7 +180,7 @@ const make = Effect.gen(function* () {
         return yield* refuse("Nobody in that chat is waiting for a reply.");
       if (answeredSince(recent, answered.messageId))
         return yield* refuse("The user already answered that message in the chat.");
-      const notes = yield* ownerNotes(memory, ThreadId.make(bot.threadId));
+      const notes = yield* ownerNotes(memory, bot);
       const checked = checkDraft({
         reply: input.text,
         notes: [notes.style ?? "", ...notes.notes.map((note) => note.text)],
