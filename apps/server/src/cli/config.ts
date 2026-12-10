@@ -148,6 +148,10 @@ const EnvServerConfig = Config.all({
     Config.withDefault(""),
     Config.map(splitCommaList),
   ),
+  trustedProxySecretFile: Config.String("T3CODE_TRUSTED_PROXY_SECRET_FILE").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
   trustedProxyCidrs: Config.String("T3CODE_TRUSTED_PROXY_CIDRS").pipe(
     Config.withDefault(""),
     Config.map(splitCommaList),
@@ -272,6 +276,24 @@ const loadPersistedObservabilitySettings = Effect.fn(function* (settingsPath: st
   return parsePersistedServerObservabilitySettings(raw);
 });
 
+const readTrustedProxySecret = Effect.fn("config.readTrustedProxySecret")(function* (file: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const secret = (yield* fs.readFileString(file).pipe(
+    Effect.mapError(
+      () =>
+        new CliError.UserError({
+          cause: `Cannot read T3CODE_TRUSTED_PROXY_SECRET_FILE ${file}.`,
+        }),
+    ),
+  )).trim();
+  if (secret.length < 32) {
+    return yield* new CliError.UserError({
+      cause: "T3CODE_TRUSTED_PROXY_SECRET_FILE must hold a secret of at least 32 characters.",
+    });
+  }
+  return Redacted.make(secret);
+});
+
 export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(function* (
   flags: CliServerFlags,
   cliLogLevel: Option.Option<LogLevel.LogLevel>,
@@ -342,6 +364,10 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   );
   const devAuthToken =
     mode === "web" && devUrl !== undefined ? yield* DevAuthTokenConfig : undefined;
+  const trustedProxySecret =
+    env.trustedProxySecretFile === undefined
+      ? undefined
+      : yield* readTrustedProxySecret(env.trustedProxySecretFile);
   const explicitBaseDir = resolveOptionPrecedence(
     normalizedFlags.baseDir,
     Option.fromUndefinedOr(env.t3Home),
@@ -522,10 +548,11 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     devUrl,
     ...(devAuthToken === undefined ? {} : { devAuthToken }),
     devAllowedOrigins: env.devAllowedOrigins,
-    ...(env.trustedProxyCidrs.length === 0
+    ...(trustedProxySecret === undefined
       ? {}
       : {
           trustedProxyAuth: {
+            secret: trustedProxySecret,
             cidrs: env.trustedProxyCidrs,
             userHeader: env.trustedProxyUserHeader,
             allowedUsers: env.trustedProxyUsers,

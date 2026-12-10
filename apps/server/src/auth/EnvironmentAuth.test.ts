@@ -1,5 +1,6 @@
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeEvents from "node:events";
 import {
   authScopeResponse,
   AuthStandardClientScopes,
@@ -16,12 +17,14 @@ import { makeDpopKey } from "./dpop.testkit.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
+import { installTrustedProxyGate } from "./TrustedProxyAuth.ts";
 
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 const TEST_SERVER_PORT = 13_773;
+const PROXY_SECRET = "proxy-secret-".padEnd(64, "0");
 
 const layerServerConfig = (overrides?: Partial<ServerConfig.ServerConfig["Service"]>) =>
   Layer.effect(
@@ -740,30 +743,64 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
     );
 
     it.effect.each([
-      { name: "a trusted proxy naming an allowed user", peer: "10.0.0.5", user: "owner" },
-      { name: "an untrusted peer", peer: "10.0.0.6", user: "owner", rejected: true },
+      { name: "the proxy with its secret", peer: "10.0.0.5", secret: PROXY_SECRET, user: "owner" },
       {
-        name: "an untrusted peer with a forged forwarded-for",
-        peer: "10.0.0.6",
+        name: "a wrong secret",
+        peer: "10.0.0.5",
+        secret: "x".repeat(64),
         user: "owner",
-        forwardedFor: "10.0.0.5",
         rejected: true,
       },
-      { name: "a trusted proxy without the header", peer: "10.0.0.5", rejected: true },
+      { name: "no secret", peer: "10.0.0.5", user: "owner", rejected: true },
       {
-        name: "a trusted proxy naming another user",
+        name: "a LAN client forging the user",
+        peer: "192.168.1.40",
+        user: "owner",
+        rejected: true,
+      },
+      {
+        name: "a tailnet client forging the user",
+        peer: "100.64.0.9",
+        user: "owner",
+        rejected: true,
+      },
+      {
+        name: "the secret without the user header",
         peer: "10.0.0.5",
+        secret: PROXY_SECRET,
+        rejected: true,
+      },
+      {
+        name: "the secret naming another user",
+        peer: "10.0.0.5",
+        secret: PROXY_SECRET,
         user: "mom",
         rejected: true,
       },
       {
-        name: "a trusted proxy and a revoked cookie",
-        peer: "::ffff:10.0.0.5",
+        name: "the secret from outside the proxy CIDR",
+        peer: "10.0.0.6",
+        secret: PROXY_SECRET,
         user: "owner",
+        cidrs: ["10.0.0.5/32"],
+        rejected: true,
+      },
+      {
+        name: "the proxy with its secret and a revoked cookie",
+        peer: "::ffff:10.0.0.5",
+        secret: PROXY_SECRET,
+        user: "owner",
+        cidrs: ["10.0.0.5/32"],
         revokedCookie: true,
       },
-    ])("signs in a socket upgrade from $name only when trusted", (row) =>
-      Effect.gen(function* () {
+    ])("signs in a socket upgrade from $name only when the proxy proves itself", (row) => {
+      const trustedProxyAuth = {
+        secret: Redacted.make(PROXY_SECRET),
+        cidrs: row.cidrs ?? [],
+        userHeader: "Remote-User",
+        allowedUsers: ["owner"],
+      };
+      return Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
         const sessions = yield* SessionStore.SessionStore;
         const cookies: Record<string, string> = {};
@@ -777,19 +814,26 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           yield* sessions.revoke((yield* sessions.verify(exchanged.sessionToken)).sessionId);
           cookies[sessions.cookieName] = exchanged.sessionToken;
         }
+        const headers: Record<string, string> = {
+          host: "bots.example.test",
+          origin: "https://bots.example.test",
+          ...(row.user ? { "remote-user": row.user } : {}),
+          ...(row.secret ? { "x-proxy-secret": row.secret } : {}),
+        };
+        const raw = {
+          headers,
+          rawHeaders: Object.entries(headers).flat(),
+          socket: { remoteAddress: row.peer },
+        };
+        const server = new NodeEvents.EventEmitter();
+        installTrustedProxyGate(server as never, trustedProxyAuth);
+        server.emit("upgrade", raw);
+        expect(Object.keys(raw.headers)).toEqual(["host", "origin"]);
+        expect(raw.rawHeaders.map((value) => value.toLowerCase())).not.toContain("x-proxy-secret");
+
         const result = yield* Effect.result(
           serverAuth.authenticateWebSocketUpgrade(
-            {
-              url: "/ws",
-              cookies,
-              source: { socket: { remoteAddress: row.peer } },
-              headers: {
-                host: "bots.example.test",
-                origin: "https://bots.example.test",
-                ...(row.user ? { "remote-user": row.user } : {}),
-                ...(row.forwardedFor ? { "x-forwarded-for": row.forwardedFor } : {}),
-              },
-            } as never,
+            { url: "/ws", cookies, source: raw, headers: raw.headers } as never,
             "rpc",
           ),
         );
@@ -807,19 +851,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         });
         const active = yield* sessions.listActive();
         expect(active.map((session) => session.sessionId)).toContain(result.success.sessionId);
-      }).pipe(
-        Effect.provide(
-          layerEnvironmentAuth({
-            mode: "web",
-            trustedProxyAuth: {
-              cidrs: ["10.0.0.5/32"],
-              userHeader: "Remote-User",
-              allowedUsers: ["owner"],
-            },
-          }),
-        ),
-      ),
-    );
+      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", trustedProxyAuth })));
+    });
 
     it.effect("accepts cookie sessions on HTTP requests only from the app's own origins", () =>
       Effect.gen(function* () {

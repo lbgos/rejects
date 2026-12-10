@@ -45,7 +45,7 @@ import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
-import { resolveTrustedProxyAuth } from "./TrustedProxyAuth.ts";
+import { trustedProxyUser } from "./TrustedProxyAuth.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { verifyRequestDpopProof } from "./dpop.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
@@ -804,7 +804,6 @@ export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
   const devAuth = resolveReusableDevAuth(config);
-  const trustedProxyUser = resolveTrustedProxyAuth(config);
 
   const authenticateToken = (
     token: string,
@@ -911,7 +910,7 @@ export const make = Effect.gen(function* () {
 
   const issueTrustedProxySession: EnvironmentAuth["Service"]["issueTrustedProxySession"] =
     Effect.fn("EnvironmentAuth.issueTrustedProxySession")(function* (request) {
-      const user = trustedProxyUser?.(request);
+      const user = config.trustedProxyAuth ? trustedProxyUser(request.source) : undefined;
       if (user === undefined || !isBrowserOriginAllowed(request, trustedBrowserOrigins)) {
         return Option.none();
       }

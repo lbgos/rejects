@@ -211,20 +211,23 @@ scheme uses HTTP, so include `https://` when your server uses HTTPS.
 ### Behind a sign-in proxy
 
 If a reverse proxy such as Authelia or oauth2-proxy already signs users in, the
-server can trust it and skip pairing for browsers that come through it. Set these
-in `service.env`:
+server can trust it and skip pairing for browsers that come through it. The proxy
+proves itself with a shared secret. Create one in a file only the server's user can
+read, for example `openssl rand -hex 32 > proxy-secret && chmod 600 proxy-secret`,
+then set these in `service.env`:
 
 ```dotenv
-T3CODE_TRUSTED_PROXY_CIDRS=192.168.1.10/32
-T3CODE_TRUSTED_PROXY_USER_HEADER=Remote-User
+T3CODE_TRUSTED_PROXY_SECRET_FILE=/path/to/proxy-secret
 T3CODE_TRUSTED_PROXY_USERS=alice
 ```
 
-A request from a listed proxy address that carries the user header gets a full
-browser session, as if paired. `T3CODE_TRUSTED_PROXY_USERS` limits which users
-get in; leave it empty to accept any user the proxy names. The header defaults to
-`Remote-User`. The proxy must replace any user header the client sends, and
-nothing else that can reach the server's port may share the proxy's address.
+Configure the proxy to send the secret in `X-Proxy-Secret` and the signed-in user
+in `Remote-User` (change the name with `T3CODE_TRUSTED_PROXY_USER_HEADER`), both
+replacing any value the client sent. A request with the right secret and an allowed
+user gets a full browser session, as if paired; any other request is handled as
+usual. The server removes both headers before handling the request. Leave
+`T3CODE_TRUSTED_PROXY_USERS` empty to accept any user the proxy names, and set
+`T3CODE_TRUSTED_PROXY_CIDRS` to also limit which addresses may present the secret.
 Sessions made this way show in Settings like any other and can be revoked; the
 next request through the proxy gets a new one.
 

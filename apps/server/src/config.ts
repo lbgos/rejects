@@ -97,7 +97,9 @@ export class ServerConfig extends Context.Service<
     /** Signs in browsers that a reverse proxy such as Authelia has already authenticated. */
     readonly trustedProxyAuth?:
       | {
-          /** Proxy CIDRs whose identity header is believed, e.g. `10.0.0.5/32`. */
+          /** The proxy proves itself by sending this in `X-Proxy-Secret`. */
+          readonly secret: Redacted.Redacted<string>;
+          /** Optional extra narrowing: peers allowed to present the secret. Empty allows any. */
           readonly cidrs: ReadonlyArray<string>;
           readonly userHeader: string;
           /** Empty accepts every user the proxy names. */
