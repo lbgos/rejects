@@ -416,6 +416,16 @@ export class SessionStore extends Context.Service<
     readonly verifyWebSocketToken: (
       token: string,
     ) => Effect.Effect<VerifiedWebSocketTicket, SessionCredentialError>;
+    /**
+     * Slides a verified browser cookie session: with less than half its lifetime left, it
+     * gets a full one and a re-signed token to set as the cookie. None for every other
+     * session, a session with time to spare, and a revoked or expired one. Never fails.
+     */
+    readonly renewBrowserSession: (
+      token: string,
+    ) => Effect.Effect<
+      Option.Option<{ readonly token: string; readonly expiresAt: DateTime.DateTime }>
+    >;
     readonly listActive: () => Effect.Effect<
       ReadonlyArray<AuthClientSession>,
       SessionCredentialInternalError
@@ -869,6 +879,48 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const renewBrowserSession: SessionStore["Service"]["renewBrowserSession"] = Effect.fn(
+    "SessionStore.renewBrowserSession",
+  )(
+    function* (token) {
+      const [encodedPayload, signature] = token.split(".");
+      if (!encodedPayload || !signature || devAuth?.matches(token)) return Option.none();
+      if (!(yield* signer.verify(encodedPayload, signature))) return Option.none();
+      const claims = yield* decodeSessionClaims(base64UrlDecodeUtf8(encodedPayload));
+      if (claims.method !== "browser-session-cookie" || claims.jkt !== undefined) {
+        return Option.none();
+      }
+      const now = yield* DateTime.now;
+      const halfTtlMs = Duration.toMillis(DEFAULT_SESSION_TTL) / 2;
+      if (claims.exp <= now.epochMilliseconds || claims.exp - now.epochMilliseconds >= halfTtlMs) {
+        return Option.none();
+      }
+      const expiresAt = DateTime.add(now, { milliseconds: Duration.toMillis(DEFAULT_SESSION_TTL) });
+      const renewed = yield* authSessions.renew({
+        sessionId: claims.sid,
+        now,
+        expiresAt,
+        renewBefore: DateTime.add(now, { milliseconds: halfTtlMs }),
+      });
+      if (!renewed) return Option.none();
+      const renewedPayload = base64UrlEncode(
+        yield* encodeClaims({ ...claims, exp: expiresAt.epochMilliseconds }),
+      );
+      const loaded = yield* loadActiveSession(claims.sid);
+      if (Option.isSome(loaded)) yield* emitUpsert(loaded.value);
+      return Option.some({
+        token: `${renewedPayload}.${yield* signer.sign(renewedPayload)}`,
+        expiresAt,
+      });
+    },
+    Effect.catchCause((cause) =>
+      Effect.logError("Failed to renew browser session.").pipe(
+        Effect.annotateLogs({ cause }),
+        Effect.as(Option.none()),
+      ),
+    ),
+  );
+
   const encodeWsClaims = Schema.encodeEffect(Schema.fromJsonString(WebSocketClaims));
   const issueWebSocketToken: SessionStore["Service"]["issueWebSocketToken"] = Effect.fn(
     "SessionStore.issueWebSocketToken",
@@ -1112,7 +1164,13 @@ const make = Effect.gen(function* () {
         let current = original.value;
         while (true) {
           const rows = yield* Effect.forEach(chain, readRow);
-          if (rows.some((row) => Option.isNone(row) || row.value.revokedAt !== null)) return;
+          const live = rows.flatMap((row) =>
+            Option.isSome(row) && row.value.revokedAt === null ? [row.value] : [],
+          );
+          const latest = live.at(-1);
+          if (latest === undefined || live.length < chain.length) return;
+          // A browser session renewal moves expiresAt on the row; the deadline follows it.
+          current = latest;
           const now = yield* DateTime.now;
           const remaining = current.expiresAt.epochMilliseconds - now.epochMilliseconds;
           if (remaining > 0) {
@@ -1145,6 +1203,7 @@ const make = Effect.gen(function* () {
     legacyCookieName,
     issue,
     verify,
+    renewBrowserSession,
     issueWebSocketToken,
     verifyWebSocketToken,
     listActive,
