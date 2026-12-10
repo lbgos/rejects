@@ -774,7 +774,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         name: "the secret naming another user",
         peer: "10.0.0.5",
         secret: PROXY_SECRET,
-        user: "mom",
+        user: "guest",
         rejected: true,
       },
       {
@@ -784,6 +784,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         user: "owner",
         cidrs: ["10.0.0.5/32"],
         rejected: true,
+      },
+      {
+        name: "the proxy with its secret on an Expect: 100-continue request",
+        peer: "10.0.0.5",
+        secret: PROXY_SECRET,
+        user: "owner",
+        event: "checkContinue",
       },
       {
         name: "the proxy with its secret and a revoked cookie",
@@ -827,7 +834,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         };
         const server = new NodeEvents.EventEmitter();
         installTrustedProxyGate(server as never, trustedProxyAuth);
-        server.emit("upgrade", raw);
+        server.emit(row.event ?? "upgrade", raw);
         expect(Object.keys(raw.headers)).toEqual(["host", "origin"]);
         expect(raw.rawHeaders.map((value) => value.toLowerCase())).not.toContain("x-proxy-secret");
 

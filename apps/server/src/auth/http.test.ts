@@ -28,6 +28,7 @@ import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as AuthHttp from "./http.ts";
+import { markTrustedProxy } from "./TrustedProxyAuth.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 const DEV_TOKEN = "reusable-dev-auth-token-that-is-long-enough";
@@ -42,6 +43,12 @@ const layerConfig = Layer.effect(
       mode: "web",
       devUrl: new URL("http://127.0.0.1:5173"),
       devAuthToken: Redacted.make(DEV_TOKEN),
+      trustedProxyAuth: {
+        secret: Redacted.make("proxy-secret-that-is-at-least-32-chars"),
+        cidrs: [],
+        userHeader: "Remote-User",
+        allowedUsers: [],
+      },
     } satisfies ServerConfig.ServerConfig["Service"];
   }),
 ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-auth-http-test-" })));
@@ -155,6 +162,24 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
           expect(restrictedCookies).toHaveLength(1);
           expect(restrictedCookies[0]).toMatch(/^t3_session_/);
           expect(restrictedCookies[0]).not.toContain("t3_dev_session_");
+
+          // A request the proxy gate vouched for signs in with a fresh 30-day browser cookie.
+          const unvouched = await environmentA.handler(
+            new Request("http://127.0.0.1/api/auth/session"),
+            requestContext,
+          );
+          expect(await unvouched.json()).toMatchObject({ authenticated: false });
+          expect(unvouched.headers.getSetCookie()).toHaveLength(0);
+          const vouchedRequest = new Request("http://127.0.0.1/api/auth/session");
+          markTrustedProxy(vouchedRequest, "owner");
+          const vouched = await environmentA.handler(vouchedRequest, requestContext);
+          expect(await vouched.json()).toMatchObject({ authenticated: true });
+          const vouchedCookies = vouched.headers.getSetCookie();
+          expect(vouchedCookies).toHaveLength(1);
+          expect(vouchedCookies[0]).toMatch(/^t3_session_[^=]*=[^;]+;/);
+          expect(vouchedCookies[0]).toMatch(/Max-Age=(2592000|2591999)(;|$)/);
+          expect(vouchedCookies[0]).toContain("HttpOnly");
+          expect(vouchedCookies[0]).toContain("Expires=");
         }),
       ([environmentA, environmentB]) =>
         Effect.promise(() => Promise.all([environmentA.dispose(), environmentB.dispose()])),

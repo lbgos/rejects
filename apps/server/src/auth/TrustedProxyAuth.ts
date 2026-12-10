@@ -76,12 +76,19 @@ export function installTrustedProxyGate<T extends NodeHttp.Server>(
   const gate = makeTrustedProxyGate(options);
   const admit = (request: NodeHttp.IncomingMessage) => {
     const user = gate(request);
-    if (user !== undefined) verifiedUsers.set(request, user);
+    if (user !== undefined) markTrustedProxy(request, user);
   };
   server.on("request", admit);
+  // Node emits `checkContinue` instead of `request` for `Expect: 100-continue`.
+  server.on("checkContinue", admit);
   server.on("upgrade", admit);
   return server;
 }
+
+/** Records the user the gate verified for a raw request (`HttpServerRequest.source`). */
+export const markTrustedProxy = (source: object, user: string) => {
+  verifiedUsers.set(source, user);
+};
 
 /** The user the gate verified for this raw request (`HttpServerRequest.source`). */
 export const trustedProxyUser = (source: unknown): string | undefined =>
