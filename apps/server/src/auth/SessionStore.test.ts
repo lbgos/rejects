@@ -542,6 +542,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
       const issued = yield* sessions.issue({ subject: "owner" });
+      const closed = yield* Deferred.make<void>();
+      const socket = yield* sessions
+        .awaitInvalidation(issued.sessionId)
+        .pipe(
+          Effect.andThen(Deferred.succeed(closed, undefined)),
+          Effect.forkScoped({ startImmediately: true }),
+        );
       yield* TestClock.adjust(Duration.days(elapsedDays));
       if ("revoke" in rest) yield* sessions.revoke(issued.sessionId);
 
@@ -567,7 +574,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
       expect(listed?.expiresAt.epochMilliseconds).toBe(renewed.value.expiresAt.epochMilliseconds);
       // The window moved with the session, so a second request writes nothing.
       expect(Option.isNone(yield* sessions.renewBrowserSession(renewed.value.token))).toBe(true);
-    }).pipe(Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
+      // A socket opened before the renewal stays open past the old deadline, until the new one.
+      yield* TestClock.adjust(Duration.days(10));
+      expect(yield* Deferred.isDone(closed)).toBe(false);
+      yield* TestClock.adjust(Duration.days(20));
+      yield* Fiber.join(socket);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
   );
 
   it.effect("keeps other session kinds on their own deadline", () =>

@@ -1164,7 +1164,13 @@ const make = Effect.gen(function* () {
         let current = original.value;
         while (true) {
           const rows = yield* Effect.forEach(chain, readRow);
-          if (rows.some((row) => Option.isNone(row) || row.value.revokedAt !== null)) return;
+          const live = rows.flatMap((row) =>
+            Option.isSome(row) && row.value.revokedAt === null ? [row.value] : [],
+          );
+          const latest = live.at(-1);
+          if (latest === undefined || live.length < chain.length) return;
+          // A browser session renewal moves expiresAt on the row; the deadline follows it.
+          current = latest;
           const now = yield* DateTime.now;
           const remaining = current.expiresAt.epochMilliseconds - now.epochMilliseconds;
           if (remaining > 0) {
