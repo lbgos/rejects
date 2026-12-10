@@ -100,6 +100,12 @@ export const traceMaxFilesConfig = Config.Int("T3CODE_TRACE_MAX_FILES").pipe(
   Config.withDefault(10),
 );
 
+const splitCommaList = (value: string) =>
+  value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+
 const EnvServerConfig = Config.all({
   logLevel: Config.LogLevel("T3CODE_LOG_LEVEL").pipe(Config.withDefault("Info")),
   traceMinLevel: Config.LogLevel("T3CODE_TRACE_MIN_LEVEL").pipe(Config.withDefault("Info")),
@@ -140,12 +146,22 @@ const EnvServerConfig = Config.all({
   devUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
   devAllowedOrigins: Config.String("T3CODE_DEV_ALLOWED_ORIGINS").pipe(
     Config.withDefault(""),
-    Config.map((value) =>
-      value
-        .split(",")
-        .map((entry) => entry.trim())
-        .filter((entry) => entry.length > 0),
-    ),
+    Config.map(splitCommaList),
+  ),
+  trustedProxySecretFile: Config.String("T3CODE_TRUSTED_PROXY_SECRET_FILE").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  trustedProxyCidrs: Config.String("T3CODE_TRUSTED_PROXY_CIDRS").pipe(
+    Config.withDefault(""),
+    Config.map(splitCommaList),
+  ),
+  trustedProxyUserHeader: Config.String("T3CODE_TRUSTED_PROXY_USER_HEADER").pipe(
+    Config.withDefault("Remote-User"),
+  ),
+  trustedProxyUsers: Config.String("T3CODE_TRUSTED_PROXY_USERS").pipe(
+    Config.withDefault(""),
+    Config.map(splitCommaList),
   ),
   noBrowser: Config.Boolean("T3CODE_NO_BROWSER").pipe(
     Config.option,
@@ -260,6 +276,24 @@ const loadPersistedObservabilitySettings = Effect.fn(function* (settingsPath: st
   return parsePersistedServerObservabilitySettings(raw);
 });
 
+const readTrustedProxySecret = Effect.fn("config.readTrustedProxySecret")(function* (file: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const secret = (yield* fs.readFileString(file).pipe(
+    Effect.mapError(
+      () =>
+        new CliError.UserError({
+          cause: `Cannot read T3CODE_TRUSTED_PROXY_SECRET_FILE ${file}.`,
+        }),
+    ),
+  )).trim();
+  if (secret.length < 32) {
+    return yield* new CliError.UserError({
+      cause: "T3CODE_TRUSTED_PROXY_SECRET_FILE must hold a secret of at least 32 characters.",
+    });
+  }
+  return Redacted.make(secret);
+});
+
 export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(function* (
   flags: CliServerFlags,
   cliLogLevel: Option.Option<LogLevel.LogLevel>,
@@ -330,6 +364,10 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
   );
   const devAuthToken =
     mode === "web" && devUrl !== undefined ? yield* DevAuthTokenConfig : undefined;
+  const trustedProxySecret =
+    env.trustedProxySecretFile === undefined
+      ? undefined
+      : yield* readTrustedProxySecret(env.trustedProxySecretFile);
   const explicitBaseDir = resolveOptionPrecedence(
     normalizedFlags.baseDir,
     Option.fromUndefinedOr(env.t3Home),
@@ -510,6 +548,16 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     devUrl,
     ...(devAuthToken === undefined ? {} : { devAuthToken }),
     devAllowedOrigins: env.devAllowedOrigins,
+    ...(trustedProxySecret === undefined
+      ? {}
+      : {
+          trustedProxyAuth: {
+            secret: trustedProxySecret,
+            cidrs: env.trustedProxyCidrs,
+            userHeader: env.trustedProxyUserHeader,
+            allowedUsers: env.trustedProxyUsers,
+          },
+        }),
     noBrowser,
     startupPresentation,
     desktopBootstrapToken,

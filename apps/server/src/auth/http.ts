@@ -1,5 +1,6 @@
 import {
   authScopeRequiredResponse,
+  authScopeResponse,
   AuthAccessWriteScope,
   AuthStandardClientScopes,
   AuthGrantScope,
@@ -268,6 +269,41 @@ const renewBrowserSessionCookie = Effect.fn("environment.auth.renewBrowserSessio
   },
 );
 
+/** Signs in a request a trusted reverse proxy vouches for and sets its browser cookie. */
+const signInTrustedProxy = Effect.fn("environment.auth.signInTrustedProxy")(function* (
+  serverAuth: EnvironmentAuth.EnvironmentAuth["Service"],
+  sessions: SessionStore.SessionStore["Service"],
+  request: HttpServerRequest.HttpServerRequest,
+) {
+  const issued = yield* serverAuth.issueTrustedProxySession(request);
+  if (Option.isNone(issued)) return Option.none<EnvironmentAuth.AuthenticatedSession>();
+  yield* appendSessionCookie(
+    sessions.cookieName,
+    issued.value.sessionToken,
+    issued.value.expiresAt,
+  );
+  yield* appendCredentialResponseHeaders;
+  return Option.some(issued.value.session);
+});
+
+const authenticateHttpRequestOrTrustedProxy = (
+  serverAuth: EnvironmentAuth.EnvironmentAuth["Service"],
+  sessions: SessionStore.SessionStore["Service"],
+  request: HttpServerRequest.HttpServerRequest,
+) =>
+  serverAuth.authenticateHttpRequest(request).pipe(
+    Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+      signInTrustedProxy(serverAuth, sessions, request).pipe(
+        Effect.flatMap(
+          Option.match({
+            onNone: () => Effect.fail(error),
+            onSome: Effect.succeed,
+          }),
+        ),
+      ),
+    ),
+  );
+
 export const requireEnvironmentScope = Effect.fn("environment.auth.requireScope")(function* (
   scope: AuthEnvironmentScope,
 ) {
@@ -287,7 +323,11 @@ export const layerAuthenticatedAuth = Layer.effect(
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
         const startTime = yield* Clock.currentTimeNanos;
-        const session = yield* serverAuth.authenticateHttpRequest(request).pipe(
+        const session = yield* authenticateHttpRequestOrTrustedProxy(
+          serverAuth,
+          sessions,
+          request,
+        ).pipe(
           Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
             failEnvironmentAuthInvalid(
               EnvironmentAuth.serverAuthCredentialReason(error),
@@ -349,6 +389,22 @@ export const layer = HttpApiBuilder.group(
             ) {
               yield* appendSessionCookie(sessions.cookieName, credential.token, result.expiresAt);
               yield* appendCredentialResponseHeaders;
+            }
+            if (!result.authenticated) {
+              const trusted = yield* signInTrustedProxy(serverAuth, sessions, request).pipe(
+                Effect.catch((error) => failEnvironmentInternal("internal_error", error)),
+              );
+              if (Option.isSome(trusted)) {
+                return {
+                  ...result,
+                  authenticated: true as const,
+                  ...authScopeResponse(trusted.value.scopes),
+                  sessionMethod: trusted.value.method,
+                  ...(trusted.value.expiresAt
+                    ? { expiresAt: DateTime.toUtc(trusted.value.expiresAt) }
+                    : {}),
+                };
+              }
             }
             // rejects: a loopback-only server signs in its own local browser without pairing.
             if (

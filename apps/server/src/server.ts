@@ -40,6 +40,7 @@ import {
   keepIdleConnections,
   rejectRequestsUntilServing,
 } from "./httpResponseErrorGuard.ts";
+import { installTrustedProxyGate } from "./auth/TrustedProxyAuth.ts";
 import { resolveLauncherPath } from "./cloud/pinnedRuntime.ts";
 import { fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
@@ -400,7 +401,10 @@ const layerHttpServer = Layer.unwrap(
     return NodeHttpServer.layer(
       () => {
         const server = rejectRequestsUntilServing(
-          keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
+          installTrustedProxyGate(
+            keepIdleConnections(guardHttpResponseWriteErrors(NodeHttp.createServer())),
+            config.trustedProxyAuth,
+          ),
         );
         if (config.privateNetworkOnly) {
           server.on("connection", (socket) => {
