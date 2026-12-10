@@ -75,6 +75,15 @@ export const ListActiveAuthSessionsInput = Schema.Struct({
 });
 export type ListActiveAuthSessionsInput = typeof ListActiveAuthSessionsInput.Type;
 
+export const RenewAuthSessionInput = Schema.Struct({
+  sessionId: AuthSessionId,
+  now: Schema.DateTimeUtcFromString,
+  expiresAt: Schema.DateTimeUtcFromString,
+  /** Only a row expiring before this moves, so one renewal window writes once. */
+  renewBefore: Schema.DateTimeUtcFromString,
+});
+export type RenewAuthSessionInput = typeof RenewAuthSessionInput.Type;
+
 export const RevokeAuthSessionInput = Schema.Struct({
   sessionId: AuthSessionId,
   revokedAt: Schema.DateTimeUtcFromString,
@@ -117,6 +126,10 @@ export class AuthSessionRepository extends Context.Service<
     readonly listActive: (
       input: ListActiveAuthSessionsInput,
     ) => Effect.Effect<ReadonlyArray<AuthSessionRecord>, AuthSessionRepositoryError>;
+    /** Moves the expiry of a live session. Resolves false for a revoked, expired or already renewed one. */
+    readonly renew: (
+      input: RenewAuthSessionInput,
+    ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
     readonly revoke: (
       input: RevokeAuthSessionInput,
     ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
@@ -336,6 +349,21 @@ export const make = Effect.gen(function* () {
       `,
   });
 
+  const renewSessionRows = SqlSchema.findAll({
+    Request: RenewAuthSessionInput,
+    Result: Schema.Struct({ sessionId: AuthSessionId }),
+    execute: ({ sessionId, now, expiresAt, renewBefore }) =>
+      sql`
+        UPDATE auth_sessions
+        SET expires_at = ${expiresAt}
+        WHERE session_id = ${sessionId}
+          AND revoked_at IS NULL
+          AND expires_at > ${now}
+          AND expires_at < ${renewBefore}
+        RETURNING session_id AS "sessionId"
+      `,
+  });
+
   const revokeSessionRows = SqlSchema.findAll({
     Request: RevokeAuthSessionInput,
     Result: Schema.Struct({ sessionId: AuthSessionId }),
@@ -485,6 +513,18 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  const renew: AuthSessionRepository["Service"]["renew"] = (input) =>
+    renewSessionRows(input).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "AuthSessionRepository.renew:query",
+          "AuthSessionRepository.renew:decodeRows",
+          { sessionId: input.sessionId },
+        ),
+      ),
+      Effect.map((rows) => rows.length > 0),
+    );
+
   const revoke: AuthSessionRepository["Service"]["revoke"] = (input) =>
     revokeSessionRows(input).pipe(
       Effect.mapError(
@@ -552,6 +592,7 @@ export const make = Effect.gen(function* () {
     createIfAbsent,
     getById,
     listActive,
+    renew,
     revoke,
     revokeAllExcept,
     setLastConnectedAt,

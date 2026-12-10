@@ -7,6 +7,7 @@ import {
   EnvironmentHttpApi,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -159,6 +160,79 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
         Effect.promise(() => Promise.all([environmentA.dispose(), environmentB.dispose()])),
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+// Live clock: the handler reads Date.now, which the test moves forward.
+it.live.each([
+  { daysUsed: 20, renews: true },
+  { daysUsed: 10, renews: false },
+])(
+  "sets the session cookie again after $daysUsed days only when it renews",
+  ({ daysUsed, renews }) =>
+    Effect.gen(function* () {
+      const random = yield* SecureRandom.SecureRandom;
+      const unusedSecretStore = ServerSecretStore.ServerSecretStore.of({
+        get: () => Effect.succeedNone,
+        set: () => Effect.void,
+        create: () => Effect.void,
+        getOrCreateRandom: () => Effect.die("Not used by these routes."),
+        remove: () => Effect.void,
+      });
+      const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
+        Context.add(ServerSecretStore.ServerSecretStore, unusedSecretStore),
+      );
+      const issuedAtMs = (yield* DateTime.now).epochMilliseconds;
+      return yield* Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
+        (environment) =>
+          Effect.promise(async () => {
+            const dev = await environment.handler(
+              postJson("/api/auth/browser-session", { credential: DEV_TOKEN }),
+              requestContext,
+            );
+            const devCookieHeader =
+              dev.headers
+                .getSetCookie()
+                .find((cookie) => cookie.startsWith("t3_dev_session_"))
+                ?.split(";", 1)[0] ?? "";
+            const pairing = (await (
+              await environment.handler(
+                postJson(
+                  "/api/auth/pairing-token",
+                  { scopes: ["orchestration:read"] },
+                  { cookie: devCookieHeader },
+                ),
+                requestContext,
+              )
+            ).json()) as { credential: string };
+            const paired = await environment.handler(
+              postJson("/api/auth/browser-session", { credential: pairing.credential }),
+              requestContext,
+            );
+            const sessionCookie = paired.headers.getSetCookie()[0] ?? "";
+            expect(sessionCookie).toMatch(/^t3_session_/);
+
+            using _now = vi.spyOn(Date, "now").mockReturnValue(issuedAtMs + daysUsed * 86_400_000);
+            const used = await environment.handler(
+              new Request("http://127.0.0.1/api/auth/session", {
+                headers: { cookie: sessionCookie.split(";", 1)[0] ?? "" },
+              }),
+              requestContext,
+            );
+            expect(used.status).toBe(200);
+            const reissued = used.headers.getSetCookie();
+            if (!renews) {
+              expect(reissued).toHaveLength(0);
+              return;
+            }
+            expect(reissued).toHaveLength(1);
+            expect(reissued[0]).toMatch(/^t3_session_[^=]*=[^;]+;/);
+            expect(reissued[0]).not.toBe(sessionCookie);
+            expect(reissued[0]).toContain(`Max-Age=${30 * 86_400}`);
+          }),
+        (environment) => Effect.promise(() => environment.dispose()),
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect.each(["DPoP", "dpop"])("challenges a refused %s request with DPoP", (scheme) =>

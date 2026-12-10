@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentId } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -529,6 +530,52 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
           error.expiresAt.epochMilliseconds,
         );
       }
+    }).pipe(Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
+  );
+
+  it.effect.each([
+    { name: "10 days left is extended", elapsedDays: 20, renews: true },
+    { name: "20 days left is unchanged", elapsedDays: 10, renews: false },
+    { name: "an expired session is not revived", elapsedDays: 31, renews: false },
+    { name: "a revoked session is not revived", elapsedDays: 20, renews: false, revoke: true },
+  ] as const)("renews a browser session: $name", ({ elapsedDays, renews, ...rest }) =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const issued = yield* sessions.issue({ subject: "owner" });
+      yield* TestClock.adjust(Duration.days(elapsedDays));
+      if ("revoke" in rest) yield* sessions.revoke(issued.sessionId);
+
+      const renewed = yield* sessions.renewBrowserSession(issued.token);
+
+      if (!renews) {
+        expect(Option.isNone(renewed)).toBe(true);
+        const [listed] = yield* sessions.listActive();
+        expect(listed?.expiresAt.epochMilliseconds ?? issued.expiresAt.epochMilliseconds).toBe(
+          issued.expiresAt.epochMilliseconds,
+        );
+        return;
+      }
+      if (Option.isNone(renewed)) return expect.unreachable("expected a renewed session");
+      const now = yield* DateTime.now;
+      expect(renewed.value.expiresAt.epochMilliseconds).toBe(
+        now.epochMilliseconds + Duration.toMillis(Duration.days(30)),
+      );
+      const verified = yield* sessions.verify(renewed.value.token);
+      expect(verified.sessionId).toBe(issued.sessionId);
+      expect(verified.expiresAt?.epochMilliseconds).toBe(renewed.value.expiresAt.epochMilliseconds);
+      const [listed] = yield* sessions.listActive();
+      expect(listed?.expiresAt.epochMilliseconds).toBe(renewed.value.expiresAt.epochMilliseconds);
+      // The window moved with the session, so a second request writes nothing.
+      expect(Option.isNone(yield* sessions.renewBrowserSession(renewed.value.token))).toBe(true);
+    }).pipe(Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
+  );
+
+  it.effect("keeps other session kinds on their own deadline", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const bearer = yield* sessions.issue({ method: "bearer-access-token" });
+      yield* TestClock.adjust(Duration.days(20));
+      expect(Option.isNone(yield* sessions.renewBrowserSession(bearer.token))).toBe(true);
     }).pipe(Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
   );
 

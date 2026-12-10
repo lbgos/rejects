@@ -25,7 +25,9 @@ import { parseOAuthScope } from "@t3tools/shared/oauthScope";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
 import * as Cookies from "effect/http/Cookies";
@@ -224,14 +226,18 @@ export const failEnvironmentInternal =
   });
 
 const appendSessionCookie = (cookieName: string, token: string, expiresAt: DateTime.DateTime) =>
-  Effect.fromResult(
-    Cookies.set(Cookies.empty, cookieName, token, {
-      expires: DateTime.toDate(expiresAt),
-      httpOnly: true,
-      path: "/",
-      sameSite: "lax",
-    }),
-  ).pipe(
+  DateTime.now.pipe(
+    Effect.flatMap((now) =>
+      Effect.fromResult(
+        Cookies.set(Cookies.empty, cookieName, token, {
+          expires: DateTime.toDate(expiresAt),
+          maxAge: Duration.millis(Math.max(0, expiresAt.epochMilliseconds - now.epochMilliseconds)),
+          httpOnly: true,
+          path: "/",
+          sameSite: "lax",
+        }),
+      ),
+    ),
     Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")),
     Effect.flatMap((cookies) =>
       HttpEffect.appendPreResponseHandler((_request, response) =>
@@ -239,6 +245,28 @@ const appendSessionCookie = (cookieName: string, token: string, expiresAt: DateT
       ),
     ),
   );
+
+/** Re-sets the browser cookie of an authenticated session that is past half its lifetime. */
+const renewBrowserSessionCookie = Effect.fn("environment.auth.renewBrowserSessionCookie")(
+  function* (
+    sessions: SessionStore.SessionStore["Service"],
+    request: HttpServerRequest.HttpServerRequest,
+  ) {
+    const credential = EnvironmentAuth.selectRequestCredential(
+      request,
+      sessions.cookieName,
+      sessions.legacyCookieName,
+    );
+    if (credential?.source !== "cookie" && credential?.source !== "legacy-cookie") {
+      return Option.none<DateTime.DateTime>();
+    }
+    const renewed = yield* sessions.renewBrowserSession(credential.token);
+    if (Option.isNone(renewed)) return Option.none<DateTime.DateTime>();
+    yield* appendSessionCookie(sessions.cookieName, renewed.value.token, renewed.value.expiresAt);
+    yield* appendCredentialResponseHeaders;
+    return Option.some(renewed.value.expiresAt);
+  },
+);
 
 export const requireEnvironmentScope = Effect.fn("environment.auth.requireScope")(function* (
   scope: AuthEnvironmentScope,
@@ -254,6 +282,7 @@ export const layerAuthenticatedAuth = Layer.effect(
   EnvironmentAuthenticatedAuth,
   Effect.gen(function* () {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+    const sessions = yield* SessionStore.SessionStore;
     return (httpEffect) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
@@ -269,6 +298,9 @@ export const layerAuthenticatedAuth = Layer.effect(
             failEnvironmentInternal("internal_error", error),
           ),
         );
+        if (session.method === "browser-session-cookie") {
+          yield* renewBrowserSessionCookie(sessions, request);
+        }
         const endTime = yield* Clock.currentTimeNanos;
         const handler = httpEffect.pipe(
           Effect.provideService(EnvironmentAuthenticatedPrincipal, {
@@ -303,6 +335,12 @@ export const layer = HttpApiBuilder.group(
               sessions.cookieName,
               sessions.legacyCookieName,
             );
+            if (result.authenticated && result.sessionMethod === "browser-session-cookie") {
+              const renewedUntil = yield* renewBrowserSessionCookie(sessions, request);
+              if (Option.isSome(renewedUntil)) {
+                return { ...result, expiresAt: DateTime.toUtc(renewedUntil.value) };
+              }
+            }
             if (
               credential?.source === "legacy-cookie" &&
               result.authenticated &&
