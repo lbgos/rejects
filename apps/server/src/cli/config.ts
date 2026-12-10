@@ -100,6 +100,12 @@ export const traceMaxFilesConfig = Config.Int("T3CODE_TRACE_MAX_FILES").pipe(
   Config.withDefault(10),
 );
 
+const splitCommaList = (value: string) =>
+  value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+
 const EnvServerConfig = Config.all({
   logLevel: Config.LogLevel("T3CODE_LOG_LEVEL").pipe(Config.withDefault("Info")),
   traceMinLevel: Config.LogLevel("T3CODE_TRACE_MIN_LEVEL").pipe(Config.withDefault("Info")),
@@ -140,12 +146,18 @@ const EnvServerConfig = Config.all({
   devUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
   devAllowedOrigins: Config.String("T3CODE_DEV_ALLOWED_ORIGINS").pipe(
     Config.withDefault(""),
-    Config.map((value) =>
-      value
-        .split(",")
-        .map((entry) => entry.trim())
-        .filter((entry) => entry.length > 0),
-    ),
+    Config.map(splitCommaList),
+  ),
+  trustedProxyCidrs: Config.String("T3CODE_TRUSTED_PROXY_CIDRS").pipe(
+    Config.withDefault(""),
+    Config.map(splitCommaList),
+  ),
+  trustedProxyUserHeader: Config.String("T3CODE_TRUSTED_PROXY_USER_HEADER").pipe(
+    Config.withDefault("Remote-User"),
+  ),
+  trustedProxyUsers: Config.String("T3CODE_TRUSTED_PROXY_USERS").pipe(
+    Config.withDefault(""),
+    Config.map(splitCommaList),
   ),
   noBrowser: Config.Boolean("T3CODE_NO_BROWSER").pipe(
     Config.option,
@@ -510,6 +522,15 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     devUrl,
     ...(devAuthToken === undefined ? {} : { devAuthToken }),
     devAllowedOrigins: env.devAllowedOrigins,
+    ...(env.trustedProxyCidrs.length === 0
+      ? {}
+      : {
+          trustedProxyAuth: {
+            cidrs: env.trustedProxyCidrs,
+            userHeader: env.trustedProxyUserHeader,
+            allowedUsers: env.trustedProxyUsers,
+          },
+        }),
     noBrowser,
     startupPresentation,
     desktopBootstrapToken,

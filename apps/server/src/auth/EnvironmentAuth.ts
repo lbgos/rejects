@@ -45,6 +45,8 @@ import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
+import { resolveTrustedProxyAuth } from "./TrustedProxyAuth.ts";
+import { deriveAuthClientMetadata } from "./utils.ts";
 import { verifyRequestDpopProof } from "./dpop.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -57,6 +59,7 @@ const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
 /** Sessions and pairing links T3 Connect minted for a device signed in to the linked account. */
 export const CLOUD_CONNECT_SUBJECT = "cloud-connect";
+const TRUSTED_PROXY_SUBJECT_PREFIX = "trusted-proxy:";
 
 export interface IssuedPairingLink {
   readonly id: string;
@@ -598,6 +601,21 @@ export class EnvironmentAuth extends Context.Service<
       request: HttpServerRequest.HttpServerRequest,
       use: AuthWebSocketTicketUse,
     ) => Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError>;
+    /**
+     * Issues a browser cookie session for a request a trusted reverse proxy has authenticated.
+     * None when trusted-proxy auth is off or the request is not from a trusted proxy with an
+     * allowed user in its identity header.
+     */
+    readonly issueTrustedProxySession: (
+      request: HttpServerRequest.HttpServerRequest,
+    ) => Effect.Effect<
+      Option.Option<{
+        readonly session: AuthenticatedSession;
+        readonly sessionToken: string;
+        readonly expiresAt: DateTime.DateTime;
+      }>,
+      ServerAuthInternalError
+    >;
     readonly issueWebSocketTicket: (
       session: Pick<AuthenticatedSession, "sessionId" | "proofKeyThumbprint">,
       input?: { readonly use?: AuthWebSocketTicketUse },
@@ -786,6 +804,7 @@ export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
   const devAuth = resolveReusableDevAuth(config);
+  const trustedProxyUser = resolveTrustedProxyAuth(config);
 
   const authenticateToken = (
     token: string,
@@ -889,6 +908,33 @@ export const make = Effect.gen(function* () {
       }),
     );
   };
+
+  const issueTrustedProxySession: EnvironmentAuth["Service"]["issueTrustedProxySession"] =
+    Effect.fn("EnvironmentAuth.issueTrustedProxySession")(function* (request) {
+      const user = trustedProxyUser?.(request);
+      if (user === undefined || !isBrowserOriginAllowed(request, trustedBrowserOrigins)) {
+        return Option.none();
+      }
+      const issued = yield* sessions
+        .issue({
+          method: "browser-session-cookie",
+          subject: `${TRUSTED_PROXY_SUBJECT_PREFIX}${user}`,
+          scopes: AuthStandardClientScopes,
+          client: { ...deriveAuthClientMetadata({ request }), label: user },
+        })
+        .pipe(Effect.mapError((cause) => new ServerAuthAuthenticatedSessionIssueError({ cause })));
+      return Option.some({
+        session: {
+          sessionId: issued.sessionId,
+          subject: `${TRUSTED_PROXY_SUBJECT_PREFIX}${user}`,
+          method: issued.method,
+          scopes: issued.scopes,
+          expiresAt: issued.expiresAt,
+        },
+        sessionToken: issued.token,
+        expiresAt: issued.expiresAt,
+      });
+    });
 
   const getSessionState: EnvironmentAuth["Service"]["getSessionState"] = (request) =>
     authenticateRequest(request).pipe(
@@ -1520,7 +1566,18 @@ export const make = Effect.gen(function* () {
         }
       }
 
-      return yield* authenticateRequest(request);
+      return yield* authenticateRequest(request).pipe(
+        Effect.catchIf(isServerAuthCredentialError, (error) =>
+          issueTrustedProxySession(request).pipe(
+            Effect.flatMap(
+              Option.match({
+                onNone: () => Effect.fail(error),
+                onSome: ({ session }) => Effect.succeed(session),
+              }),
+            ),
+          ),
+        ),
+      );
     });
 
   const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
@@ -1624,6 +1681,7 @@ export const make = Effect.gen(function* () {
     revokeOtherClientSessions,
     authenticateHttpRequest,
     authenticateWebSocketUpgrade,
+    issueTrustedProxySession,
     issueWebSocketTicket,
     issueStartupPairingUrl,
     authenticateMcpClient,

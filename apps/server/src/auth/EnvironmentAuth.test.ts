@@ -739,6 +739,88 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       ),
     );
 
+    it.effect.each([
+      { name: "a trusted proxy naming an allowed user", peer: "10.0.0.5", user: "owner" },
+      { name: "an untrusted peer", peer: "10.0.0.6", user: "owner", rejected: true },
+      {
+        name: "an untrusted peer with a forged forwarded-for",
+        peer: "10.0.0.6",
+        user: "owner",
+        forwardedFor: "10.0.0.5",
+        rejected: true,
+      },
+      { name: "a trusted proxy without the header", peer: "10.0.0.5", rejected: true },
+      {
+        name: "a trusted proxy naming another user",
+        peer: "10.0.0.5",
+        user: "mom",
+        rejected: true,
+      },
+      {
+        name: "a trusted proxy and a revoked cookie",
+        peer: "::ffff:10.0.0.5",
+        user: "owner",
+        revokedCookie: true,
+      },
+    ])("signs in a socket upgrade from $name only when trusted", (row) =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const cookies: Record<string, string> = {};
+        const activeBefore = (yield* sessions.listActive()).length;
+        if (row.revokedCookie) {
+          const pairing = yield* serverAuth.issuePairingCredential();
+          const exchanged = yield* serverAuth.createBrowserSession(
+            pairing.credential,
+            requestMetadata,
+          );
+          yield* sessions.revoke((yield* sessions.verify(exchanged.sessionToken)).sessionId);
+          cookies[sessions.cookieName] = exchanged.sessionToken;
+        }
+        const result = yield* Effect.result(
+          serverAuth.authenticateWebSocketUpgrade(
+            {
+              url: "/ws",
+              cookies,
+              source: { socket: { remoteAddress: row.peer } },
+              headers: {
+                host: "bots.example.test",
+                origin: "https://bots.example.test",
+                ...(row.user ? { "remote-user": row.user } : {}),
+                ...(row.forwardedFor ? { "x-forwarded-for": row.forwardedFor } : {}),
+              },
+            } as never,
+            "rpc",
+          ),
+        );
+        if (row.rejected) {
+          expect(result._tag).toBe("Failure");
+          expect(yield* sessions.listActive()).toHaveLength(activeBefore);
+          return;
+        }
+        expect(result._tag).toBe("Success");
+        if (result._tag !== "Success") return;
+        expect(result.success).toMatchObject({
+          subject: "trusted-proxy:owner",
+          method: "browser-session-cookie",
+          scopes: AuthStandardClientScopes,
+        });
+        const active = yield* sessions.listActive();
+        expect(active.map((session) => session.sessionId)).toContain(result.success.sessionId);
+      }).pipe(
+        Effect.provide(
+          layerEnvironmentAuth({
+            mode: "web",
+            trustedProxyAuth: {
+              cidrs: ["10.0.0.5/32"],
+              userHeader: "Remote-User",
+              allowedUsers: ["owner"],
+            },
+          }),
+        ),
+      ),
+    );
+
     it.effect("accepts cookie sessions on HTTP requests only from the app's own origins", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

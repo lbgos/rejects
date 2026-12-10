@@ -208,6 +208,26 @@ For a plain HTTP LAN endpoint, use the direct pairing URL in a browser that can
 open it, or pair from the desktop app. On mobile, an IP address entered without a
 scheme uses HTTP, so include `https://` when your server uses HTTPS.
 
+### Behind a sign-in proxy
+
+If a reverse proxy such as Authelia or oauth2-proxy already signs users in, the
+server can trust it and skip pairing for browsers that come through it. Set these
+in `service.env`:
+
+```dotenv
+T3CODE_TRUSTED_PROXY_CIDRS=192.168.1.10/32
+T3CODE_TRUSTED_PROXY_USER_HEADER=Remote-User
+T3CODE_TRUSTED_PROXY_USERS=alice
+```
+
+A request from a listed proxy address that carries the user header gets a full
+browser session, as if paired. `T3CODE_TRUSTED_PROXY_USERS` limits which users
+get in; leave it empty to accept any user the proxy names. The header defaults to
+`Remote-User`. The proxy must replace any user header the client sends, and
+nothing else that can reach the server's port may share the proxy's address.
+Sessions made this way show in Settings like any other and can be revoked; the
+next request through the proxy gets a new one.
+
 ## Desktop-managed SSH
 
 SSH environments need the desktop app, which this build does not ship; connect

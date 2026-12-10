@@ -94,6 +94,16 @@ export class ServerConfig extends Context.Service<
     readonly devUrl: URL | undefined;
     readonly devAuthToken?: Redacted.Redacted<string> | undefined;
     readonly devAllowedOrigins: ReadonlyArray<string>;
+    /** Signs in browsers that a reverse proxy such as Authelia has already authenticated. */
+    readonly trustedProxyAuth?:
+      | {
+          /** Proxy CIDRs whose identity header is believed, e.g. `10.0.0.5/32`. */
+          readonly cidrs: ReadonlyArray<string>;
+          readonly userHeader: string;
+          /** Empty accepts every user the proxy names. */
+          readonly allowedUsers: ReadonlyArray<string>;
+        }
+      | undefined;
     readonly noBrowser: boolean;
     readonly startupPresentation: StartupPresentation;
     readonly desktopBootstrapToken: string | undefined;
