@@ -2,6 +2,7 @@ import {
   Outlet,
   Link,
   createRootRoute,
+  redirect,
   type ErrorComponentProps,
   useLocation,
   useRouter,
@@ -32,25 +33,19 @@ import { resolveInitialServerAuthGateState } from "../environments/primary";
 import { useBotTabHostActive } from "../bots/BotTabHost";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { GUEST_PAGE_PATH } from "../guestPage";
-import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
+import { isHostedStaticApp } from "../hostedPairing";
+import { PrimarySessionWatch, SignInReload } from "../components/auth/SignInReload";
+import { isSignedOut } from "../signInReload";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 
 export const Route = createRootRoute({
   beforeLoad: async ({ location }) => {
     // Guest links open on the owner's tunnel host in a browser with no T3 session, and must
-    // not trigger pairing or an environment connection.
+    // not trigger sign-in or an environment connection.
     if (location.pathname === GUEST_PAGE_PATH) {
       return {
         authGateState: {
           status: "guest",
-        } as const,
-      };
-    }
-
-    if (location.pathname === "/pair" && hasHostedPairingRequest(new URL(window.location.href))) {
-      return {
-        authGateState: {
-          status: "hosted-pairing",
         } as const,
       };
     }
@@ -63,7 +58,15 @@ export const Route = createRootRoute({
       };
     }
 
-    const authGateState = await resolveInitialServerAuthGateState();
+    const authGateState = await resolveInitialServerAuthGateState().catch(
+      async (error: unknown) => {
+        // A sign-in proxy answers a script with a redirect it can't follow; a reload can.
+        if (await isSignedOut()) return { status: "requires-auth" } as const;
+        throw error;
+      },
+    );
+    // Old pairing links land here; their token was exchanged above.
+    if (location.pathname === "/pair") throw redirect({ to: "/", replace: true });
     if (authGateState.status === "authenticated") {
       // Idempotent, so every navigation can ask for it.
       void configureClientTracing();
@@ -105,7 +108,7 @@ function RootRouteNotFoundView() {
 
 function RootRouteView() {
   // Above every branch: app services raise toasts for the whole page, so the surface they write to
-  // must not unmount when the root switches branches (for example /pair to the app shell).
+  // must not unmount when the root switches branches (for example /connect-agent to the app shell).
   // On a phone the bots app raises toasts from the bottom, clear of the title and the tab bar.
   const phoneBots = useBotTabHostActive();
   return (
@@ -124,13 +127,11 @@ function RootRouteBranch() {
 
   if (pathname === GUEST_PAGE_PATH) return <Outlet />;
 
-  // Pairing and an agent's sign-in are pages of their own, with or without a session.
-  if (pathname === "/pair" || pathname === "/connect-agent") {
-    return <Outlet />;
-  }
+  // An agent's sign-in is a page of its own, with or without a session.
+  if (pathname === "/connect-agent") return <Outlet />;
 
   if (authGateState.status !== "authenticated" && authGateState.status !== "hosted-static") {
-    return <Outlet />;
+    return <SignInReload />;
   }
 
   const appShell = (
@@ -144,6 +145,7 @@ function RootRouteBranch() {
   return (
     <>
       <ChatGptWelcomeCoordinator />
+      {primaryEnvironmentAuthenticated ? <PrimarySessionWatch /> : null}
       <ViewportDebug />
       <ClientSettingsGate>
         <RelayClientInstallDialog />

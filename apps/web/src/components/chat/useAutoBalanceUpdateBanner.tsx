@@ -110,9 +110,7 @@ export function useAutoBalanceUpdateBanner(
                   </>
                 ) : (
                   <div className="text-muted-foreground">
-                    {machine.connected
-                      ? `Ready to update to ${machine.targetVersion}`
-                      : "Reconnect this machine to update"}
+                    {machine.connected ? `Ready to update to ${machine.targetVersion}` : "Offline"}
                   </div>
                 )}
               </div>

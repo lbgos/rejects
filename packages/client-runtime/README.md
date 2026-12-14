@@ -8,7 +8,7 @@ subpath. The package intentionally has no root export.
 | Subpath               | Responsibility                                                    |
 | --------------------- | ----------------------------------------------------------------- |
 | `authorization`       | Bearer and DPoP authorization plus token persistence contracts    |
-| `connection`          | Targets, catalog, supervision, retries, registry, and onboarding  |
+| `connection`          | Targets, catalog, supervision, retries, and registry              |
 | `environment`         | Environment identity, descriptors, endpoints, and scoped keys     |
 | `errors`              | Shared client error inspection                                    |
 | `operations`          | Multi-step application workflows                                  |

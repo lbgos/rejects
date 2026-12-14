@@ -56,9 +56,7 @@ export function SecretsSettingsPanel() {
         />
       ) : (
         <SettingsSection {...searchableSetting("secret-providers")}>
-          <p className="px-4 py-3 text-sm text-muted-foreground">
-            Connect an environment to manage the secret providers its provider variables read from.
-          </p>
+          <p className="px-4 py-3 text-sm text-muted-foreground">Connecting…</p>
         </SettingsSection>
       )}
     </SettingsPageContainer>

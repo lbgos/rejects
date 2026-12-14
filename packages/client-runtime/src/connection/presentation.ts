@@ -92,9 +92,7 @@ export function connectionStatusText(connection: EnvironmentConnectionPresentati
       if (connection.awaitingApproval) {
         return connection.error ?? "Waiting for approval on the host";
       }
-      return connection.error
-        ? `Failed to connect. Reconnecting... Reason: ${connection.error}`
-        : "Reconnecting...";
+      return connection.error ? `Connecting… (${connection.error})` : "Connecting…";
     case "connected":
       return "Connected";
     case "unsupported":
@@ -111,7 +109,7 @@ export function connectionStatusTitle(connection: EnvironmentConnectionPresentat
     return "Waiting for approval";
   }
   if (connection.phase === "reconnecting" && connection.error) {
-    return "Failed to connect. Reconnecting...";
+    return "Connecting…";
   }
   return connectionStatusText({ ...connection, error: null });
 }

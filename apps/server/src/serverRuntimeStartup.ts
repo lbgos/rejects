@@ -103,12 +103,23 @@ const settleQueuedCommand = <A, E>(deferred: Deferred.Deferred<A, E>, exit: Exit
     : Deferred.failCause(deferred, exit.cause);
 
 /**
- * `serve` prints a pairing credential on every start. Deployments whose stdout lands in a journal
- * set T3CODE_NO_STARTUP_PAIRING=1 and mint one on demand with `auth pairing create`.
+ * Startup prints a pairing credential. Deployments whose stdout lands in a journal set
+ * T3CODE_NO_STARTUP_PAIRING=1 and mint one on demand with `auth pairing create`; behind a
+ * trusted sign-in proxy nobody pairs, so none is minted either.
  */
+type StartupAuthConfig = Pick<ServerConfig.ServerConfig["Service"], "trustedProxyAuth">;
+
+const startupPairingDisabled = (config: StartupAuthConfig) =>
+  config.trustedProxyAuth !== undefined
+    ? Effect.succeed(true)
+    : Config.Boolean("T3CODE_NO_STARTUP_PAIRING").pipe(Config.withDefault(false));
+
 export const announceHeadlessStartup = Effect.fn("serverRuntimeStartup.announceHeadlessStartup")(
-  function* <E, R>(issueAccessInfo: Effect.Effect<HeadlessServeAccessInfo, E, R>) {
-    if (yield* Config.Boolean("T3CODE_NO_STARTUP_PAIRING").pipe(Config.withDefault(false))) {
+  function* <E, R>(
+    issueAccessInfo: Effect.Effect<HeadlessServeAccessInfo, E, R>,
+    config: StartupAuthConfig,
+  ) {
+    if (yield* startupPairingDisabled(config)) {
       yield* Console.log("rejects server is ready.");
       return;
     }
@@ -366,9 +377,9 @@ const resolveStartupBrowserTarget = Effect.gen(function* () {
       ? `http://${formatHostForUrl(serverConfig.host)}:${serverConfig.port}`
       : localUrl;
   const baseTarget = serverConfig.devUrl?.toString() ?? bindUrl;
-  return serverConfig.mode === "desktop"
-    ? baseTarget
-    : yield* serverAuth.issueStartupPairingUrl(baseTarget);
+  return serverConfig.mode === "desktop" || (yield* startupPairingDisabled(serverConfig))
+    ? { url: baseTarget, pairing: false }
+    : { url: yield* serverAuth.issueStartupPairingUrl(baseTarget), pairing: true };
 });
 
 /** Prints the one-time admin pairing URL to stdout only; logger records reach trace files and collectors. */
@@ -646,15 +657,15 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           yield* Effect.logDebug("startup phase: headless access info");
           yield* runStartupPhase(
             "headless.output",
-            announceHeadlessStartup(issueHeadlessServeAccessInfo()),
+            announceHeadlessStartup(issueHeadlessServeAccessInfo(), serverConfig),
           );
         } else {
           yield* Effect.logDebug("startup phase: browser open check");
           const startupBrowserTarget = yield* resolveStartupBrowserTarget;
-          if (serverConfig.mode !== "desktop") {
-            yield* announceStartupPairingUrl(startupBrowserTarget);
+          if (startupBrowserTarget.pairing) {
+            yield* announceStartupPairingUrl(startupBrowserTarget.url);
           }
-          yield* runStartupPhase("browser.open", maybeOpenBrowser(startupBrowserTarget));
+          yield* runStartupPhase("browser.open", maybeOpenBrowser(startupBrowserTarget.url));
         }
       }),
     );

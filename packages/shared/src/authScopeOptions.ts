@@ -86,7 +86,7 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
   {
     scope: AuthAccessReadScope,
     title: "View access",
-    description: "See pairing links and paired devices.",
+    description: "See signed-in devices.",
   },
   {
     scope: AuthAccessWriteScope,
@@ -113,8 +113,8 @@ export function sessionPermissionsUnavailableMessage(input: {
   /** The environment answered that this session is not signed in; retrying will not change that. */
   readonly rejected: boolean;
 }): string {
-  if (!input.connected) return "Connect to this server to see this session’s permissions.";
-  if (input.rejected) return "This server did not accept your session. Reconnect to try again.";
+  if (!input.connected) return "Connecting…";
+  if (input.rejected) return "This server did not accept this session.";
   return input.failed
     ? "Could not verify your permissions. Retrying automatically."
     : "Checking permissions…";

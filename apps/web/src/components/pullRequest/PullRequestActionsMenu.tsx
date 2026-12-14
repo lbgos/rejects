@@ -468,7 +468,7 @@ export function PullRequestActionsMenu({
                   {pendingAction === "delete-branch" ? "Deleting branch..." : "Delete branch"}
                 </span>
                 <span className="truncate text-xs text-muted-foreground">
-                  {environmentConnected ? detail.headBranch : "Reconnect to delete this branch"}
+                  {environmentConnected ? detail.headBranch : "Offline"}
                 </span>
               </span>
             </MenuItem>

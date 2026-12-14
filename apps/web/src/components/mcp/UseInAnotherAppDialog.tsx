@@ -90,7 +90,7 @@ function UseInAnotherAppDialog({ requested }: { readonly requested: EnvironmentI
               <GateMessage
                 title={
                   environment === null
-                    ? "Connect to an environment first."
+                    ? "Connecting…"
                     : "T3 Connect is not available in this build."
                 }
               />
@@ -399,7 +399,7 @@ function GateScreen({
       );
     case "disconnected":
       return gate.relay === null ? (
-        <GateMessage title={`Connect to ${name} first.`} />
+        <GateMessage title={`${name} is offline.`} />
       ) : (
         <GateMessage
           title={

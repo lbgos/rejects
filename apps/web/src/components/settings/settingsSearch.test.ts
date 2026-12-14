@@ -27,7 +27,7 @@ const ITEMS: ReadonlyArray<SettingsSearchItem> = [
     id: "network-access",
     title: "Network access",
     to: "/settings/access",
-    searchTerms: ["remote pairing backend"],
+    searchTerms: ["remote expose backend"],
   },
   {
     id: "providers",
@@ -86,11 +86,11 @@ describe("searchSettings", () => {
   });
 
   it("matches query words across fields and ranks the strongest result first", () => {
-    expect(searchSettings("pairing remote", ITEMS).map((item) => item.id)).toEqual([
+    expect(searchSettings("expose remote", ITEMS).map((item) => item.id)).toEqual([
       "network-access",
     ]);
     expect(
-      searchSettings("remote pairing")
+      searchSettings("remote backend")
         .slice(0, 2)
         .map((item) => item.id),
     ).toEqual(["network-access", "connections-environment"]);

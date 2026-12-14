@@ -808,7 +808,7 @@ function ManagedCodexSetup({
       logoutWarning ??
       error ??
       (authQuery.error || installQuery.error
-        ? "Could not read setup status. Reconnect and try again."
+        ? "Could not read setup status. Try again."
         : installation?.phase === "failed"
           ? installation.message
           : null);
@@ -1072,7 +1072,7 @@ function ManagedCodexSetup({
           {error ??
             (installation?.phase === "failed"
               ? installation.message
-              : "Could not read Codex setup status. Reconnect and try again.")}
+              : "Could not read Codex setup status. Try again.")}
         </p>
       ) : null}
     </section>

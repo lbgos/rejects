@@ -620,7 +620,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
       toastManager.add({
         type: "error",
         title: "Setting not saved",
-        description: `Could not save on ${label}: ${error instanceof Error ? error.message : "The save failed. Try reconnecting and saving again."}`,
+        description: `Could not save on ${label}: ${error instanceof Error ? error.message : "The save failed. Try saving again."}`,
       });
     }
     return result;
@@ -728,7 +728,7 @@ function useUpdateSettingsTarget(environmentId: EnvironmentId | null) {
               if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return [];
               const error = squashAtomCommandFailure(result);
               return [
-                `Could not save on ${label}: ${error instanceof Error ? error.message : "The save failed. Try reconnecting and saving again."}`,
+                `Could not save on ${label}: ${error instanceof Error ? error.message : "The save failed. Try saving again."}`,
               ];
             });
             if (

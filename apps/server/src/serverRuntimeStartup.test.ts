@@ -20,6 +20,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Ref from "effect/Ref";
+import * as Redacted from "effect/Redacted";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
@@ -367,19 +368,28 @@ it.effect("automatic pull only updates enabled, behind, clean default-branch che
   }),
 );
 
-it.effect("issues no pairing credential at startup when T3CODE_NO_STARTUP_PAIRING is set", () =>
-  Effect.gen(function* () {
-    const issued = yield* Ref.make(0);
-    const issue = Ref.update(issued, (n) => n + 1).pipe(
-      Effect.as({ connectionString: "c", token: "t", pairingUrl: "http://127.0.0.1:1/pair" }),
-    );
-    const withEnv = (env: Record<string, string>) =>
-      Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })));
-    yield* ServerRuntimeStartup.announceHeadlessStartup(issue).pipe(
-      withEnv({ T3CODE_NO_STARTUP_PAIRING: "1" }),
-    );
-    assert.strictEqual(yield* Ref.get(issued), 0);
-    yield* ServerRuntimeStartup.announceHeadlessStartup(issue).pipe(withEnv({}));
-    assert.strictEqual(yield* Ref.get(issued), 1);
-  }),
+it.effect(
+  "issues no pairing credential at startup when T3CODE_NO_STARTUP_PAIRING is set or a sign-in proxy is trusted",
+  () =>
+    Effect.gen(function* () {
+      const issued = yield* Ref.make(0);
+      const issue = Ref.update(issued, (n) => n + 1).pipe(
+        Effect.as({ connectionString: "c", token: "t", pairingUrl: "http://127.0.0.1:1/pair" }),
+      );
+      const proxy = {
+        secret: Redacted.make("s".repeat(32)),
+        cidrs: [],
+        userHeader: "remote-user",
+        allowedUsers: [],
+      };
+      const run = (env: Record<string, string>, trustedProxyAuth?: typeof proxy) =>
+        ServerRuntimeStartup.announceHeadlessStartup(issue, { trustedProxyAuth }).pipe(
+          Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+        );
+      yield* run({ T3CODE_NO_STARTUP_PAIRING: "1" });
+      yield* run({}, proxy);
+      assert.strictEqual(yield* Ref.get(issued), 0);
+      yield* run({});
+      assert.strictEqual(yield* Ref.get(issued), 1);
+    }),
 );

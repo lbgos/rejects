@@ -8,7 +8,7 @@ export async function readFilePreviewResponse(
   if (!response.ok) {
     // A streamed error body holds the connection open until GC otherwise.
     void response.body?.cancel().catch(() => undefined);
-    throw new Error("The file could not be loaded. Reconnect and try again.");
+    throw new Error("The file could not be loaded. Try again.");
   }
   if (signal.aborted) throw new Error("Preview cancelled.");
   const limit = FILE_TEXT_PREVIEW_MAX_BYTES + 1;

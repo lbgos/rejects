@@ -339,8 +339,8 @@ export function planScopedSettingsPatch(
         : unscopableKeys.length > 0
           ? "This setting is environment-wide and cannot be overridden by a project."
           : isProjectScope
-            ? "Connect the selected checkouts, or update their environments, to save a project override."
-            : `Connect ${scope.kind === "environment" ? scope.label : "an environment"} to save this setting.`;
+            ? "The selected checkouts are offline or out of date, so the project override was not saved."
+            : `${scope.kind === "environment" ? scope.label : "The server"} is offline, so this setting was not saved.`;
   return { clientPatch, hasClientWrite, serverWrites, unavailableReason };
 }
 
@@ -362,7 +362,7 @@ export function planScopedSettingsClear(
     unavailableReason:
       serverWrites.length > 0
         ? null
-        : "Connect the selected checkouts, or update their environments, to reset this override.",
+        : "The selected checkouts are offline or out of date, so the override was not reset.",
   };
 }
 
@@ -418,7 +418,9 @@ export function planProjectOverridesClear(
     hasClientWrite: false,
     serverWrites,
     unavailableReason:
-      serverWrites.length > 0 ? null : "Connect the environments to reset these overrides.",
+      serverWrites.length > 0
+        ? null
+        : "The environments are offline, so these overrides were not reset.",
   };
 }
 
@@ -609,10 +611,7 @@ async function persistScopedSettingsPlan(
     return [
       {
         ...environment,
-        message:
-          error instanceof Error
-            ? error.message
-            : "The save failed. Try reconnecting and saving again.",
+        message: error instanceof Error ? error.message : "The save failed. Try saving again.",
       },
     ];
   });

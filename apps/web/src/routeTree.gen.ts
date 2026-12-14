@@ -9,7 +9,6 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as PairRouteImport } from './routes/pair'
 import { Route as GuestRouteImport } from './routes/guest'
 import { Route as ConnectAgentRouteImport } from './routes/connect-agent'
 import { Route as ChatRouteImport } from './routes/_chat'
@@ -36,11 +35,6 @@ import { Route as ChatSettingsSplatRouteImport } from './routes/_chat.settings.$
 import { Route as ChatDraftDraftIdRouteImport } from './routes/_chat.draft.$draftId'
 import { Route as ChatEnvironmentIdThreadIdRouteImport } from './routes/_chat.$environmentId.$threadId'
 
-const PairRoute = PairRouteImport.update({
-  id: '/pair',
-  path: '/pair',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const GuestRoute = GuestRouteImport.update({
   id: '/guest',
   path: '/guest',
@@ -174,7 +168,6 @@ export interface FileRoutesByFullPath {
   '/': typeof ChatIndexRoute
   '/connect-agent': typeof ConnectAgentRoute
   '/guest': typeof GuestRoute
-  '/pair': typeof PairRoute
   '/automations': typeof ChatAutomationsRoute
   '/bots': typeof ChatBotsRoute
   '/connections': typeof ChatConnectionsRoute
@@ -200,7 +193,6 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/connect-agent': typeof ConnectAgentRoute
   '/guest': typeof GuestRoute
-  '/pair': typeof PairRoute
   '/automations': typeof ChatAutomationsRoute
   '/bots': typeof ChatBotsRoute
   '/connections': typeof ChatConnectionsRoute
@@ -229,7 +221,6 @@ export interface FileRoutesById {
   '/_chat': typeof ChatRouteWithChildren
   '/connect-agent': typeof ConnectAgentRoute
   '/guest': typeof GuestRoute
-  '/pair': typeof PairRoute
   '/_chat/automations': typeof ChatAutomationsRoute
   '/_chat/bots': typeof ChatBotsRoute
   '/_chat/connections': typeof ChatConnectionsRoute
@@ -259,7 +250,6 @@ export interface FileRouteTypes {
     | '/'
     | '/connect-agent'
     | '/guest'
-    | '/pair'
     | '/automations'
     | '/bots'
     | '/connections'
@@ -285,7 +275,6 @@ export interface FileRouteTypes {
   to:
     | '/connect-agent'
     | '/guest'
-    | '/pair'
     | '/automations'
     | '/bots'
     | '/connections'
@@ -313,7 +302,6 @@ export interface FileRouteTypes {
     | '/_chat'
     | '/connect-agent'
     | '/guest'
-    | '/pair'
     | '/_chat/automations'
     | '/_chat/bots'
     | '/_chat/connections'
@@ -342,19 +330,11 @@ export interface RootRouteChildren {
   ChatRoute: typeof ChatRouteWithChildren
   ConnectAgentRoute: typeof ConnectAgentRoute
   GuestRoute: typeof GuestRoute
-  PairRoute: typeof PairRoute
   ThreadsEnvironmentIdThreadIdRoute: typeof ThreadsEnvironmentIdThreadIdRoute
 }
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/pair': {
-      id: '/pair'
-      path: '/pair'
-      fullPath: '/pair'
-      preLoaderRoute: typeof PairRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/guest': {
       id: '/guest'
       path: '/guest'
@@ -597,7 +577,6 @@ const rootRouteChildren: RootRouteChildren = {
   ChatRoute: ChatRouteWithChildren,
   ConnectAgentRoute: ConnectAgentRoute,
   GuestRoute: GuestRoute,
-  PairRoute: PairRoute,
   ThreadsEnvironmentIdThreadIdRoute: ThreadsEnvironmentIdThreadIdRoute,
 }
 export const routeTree = rootRouteImport

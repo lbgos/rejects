@@ -40,7 +40,7 @@ export function PreviewPanel({
           <p className="max-w-sm text-sm text-muted-foreground">
             {canOperatePreview
               ? "Preview is only available in the rejects desktop app."
-              : "Pair this client again with preview access to control browser previews."}
+              : "This session can’t control browser previews."}
           </p>
         </div>
       </PreviewPanelShell>

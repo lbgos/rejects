@@ -13,7 +13,7 @@ const isServerNpmReleaseError = Schema.is(ServerNpmReleaseError);
 
 function unsupportedLookup(config: ServerConfig | null): ServerNpmReleaseError | null {
   if (config === null) {
-    return new ServerNpmReleaseError({ reason: "Connect to this server to check releases." });
+    return new ServerNpmReleaseError({ reason: "The server is offline." });
   }
   return config.environment.capabilities.npmReleaseLookup === true
     ? null
@@ -40,9 +40,7 @@ export const npmReleaseAtom = Atom.family((spec: string) =>
         (id) => unsupportedLookup(get(serverEnvironment.configValueAtom(id))) === null,
       ) ?? candidates[0];
     if (environmentId === undefined) {
-      return Effect.fail(
-        new ServerNpmReleaseError({ reason: "Connect to a server to check releases." }),
-      );
+      return Effect.fail(new ServerNpmReleaseError({ reason: "The server is offline." }));
     }
     const unsupported = unsupportedLookup(get(serverEnvironment.configValueAtom(environmentId)));
     if (unsupported !== null) return Effect.fail(unsupported);

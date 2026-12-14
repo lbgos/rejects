@@ -465,7 +465,7 @@ export function SettingsRow({
                       : (primaryEnvironment?.label ?? "the primary environment")
                   }.`
                 : context
-                  ? "Reconnect the selected environment to change this setting."
+                  ? "The selected environment is offline."
                   : PRIMARY_SETTINGS_UNAVAILABLE_MESSAGE,
             )
           : environmentWide && control

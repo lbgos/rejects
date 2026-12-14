@@ -492,7 +492,7 @@ export function DeviceStreamView(props: {
                     session?.reconnect();
                   }}
                 >
-                  Reconnect
+                  Retry
                 </Button>
               ) : null}
             </DeviceLoadingView>

@@ -25,7 +25,7 @@ export function resolveEnvironmentIconPickerLock(input: {
   readonly operateAccess: "granted" | "denied" | "pending";
 }): string | null {
   if (input.serverConfig === null) {
-    return "Connect to this environment to change its icon.";
+    return "Connecting…";
   }
   if (input.operateAccess !== "granted") {
     return "Your session on this environment cannot change its settings.";
