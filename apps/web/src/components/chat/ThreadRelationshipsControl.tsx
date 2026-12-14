@@ -320,7 +320,7 @@ function RemoteSubagentRow(props: {
             title={title}
             hint={
               environment === null
-                ? `Runs on ${remoteChild.label}. Connect to it to open the thread there.`
+                ? `Runs on ${remoteChild.label}.`
                 : `Open on ${remoteChild.label}`
             }
           />
@@ -411,7 +411,7 @@ function DelegatedFromRow(props: {
             title={title}
             hint={
               environment === null
-                ? `Delegated from ${label ?? "a linked environment"}. Connect to it to open the parent thread.`
+                ? `Delegated from ${label ?? "a linked environment"}.`
                 : `Open parent agent on ${environment.label}`
             }
           />

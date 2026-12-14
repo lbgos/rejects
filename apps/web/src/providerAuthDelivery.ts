@@ -65,7 +65,7 @@ async function completeProviderAuth(delivery: ProviderAuthDelivery): Promise<voi
     toastManager.add({
       type: "error",
       title: "ChatGPT sign-in couldn't finish",
-      description: "Reconnect to the environment and try again.",
+      description: "The server is offline. Try again when it is back.",
     });
   }
 }

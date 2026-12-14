@@ -399,7 +399,7 @@ function GateScreen({
       );
     case "disconnected":
       return gate.relay === null ? (
-        <GateMessage title={`Connect to ${name} first.`} />
+        <GateMessage title={`${name} is offline.`} />
       ) : (
         <GateMessage
           title={

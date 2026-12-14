@@ -472,7 +472,7 @@ function ProviderSettingsPanelContent(target: ProviderSettingsTarget) {
           deviceTabs={deviceTabs}
           icon={<EnvironmentMachineIcon kind={resolveEnvironmentMachineKind(null)} />}
           title="Device unavailable"
-          description="Reconnect this device to set up its provider, or select another device."
+          description="This device is offline."
         />
       ) : null}
       {options.length === 0 && !targetEnvironmentMissing ? (

@@ -175,7 +175,7 @@ export function AttachmentFilePreview(props: {
     void refresh()
       .then((url) => {
         if (cancelled) return;
-        if (!url) throw new Error("Reconnect to the environment and try again.");
+        if (!url) throw new Error("The server is offline. Try again when it is back.");
         authorizedAt.current = Date.now();
         setRemoteUrl(url);
       })
@@ -207,7 +207,7 @@ export function AttachmentFilePreview(props: {
       if (!file && Date.now() - authorizedAt.current > STALE_URL_MS) {
         const target = await refresh();
         if (controller.signal.aborted) return;
-        if (!target) throw new Error("Reconnect to the environment and try again.");
+        if (!target) throw new Error("The server is offline. Try again when it is back.");
         authorizedAt.current = Date.now();
         if (target !== url) {
           setRemoteUrl(target);
@@ -248,7 +248,7 @@ export function AttachmentFilePreview(props: {
       let file = props.file;
       if (!file) {
         const target = await prepareDownload();
-        if (!target) throw new Error("Reconnect to the environment and try again.");
+        if (!target) throw new Error("The server is offline. Try again when it is back.");
         const response = await fetch(target);
         if (!response.ok) throw new Error("The file could not be loaded. Try again.");
         file = await response.blob();

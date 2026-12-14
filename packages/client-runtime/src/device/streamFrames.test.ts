@@ -88,7 +88,7 @@ it("delivers borrowed decoded frames, reports presentation failure, and discards
   decoderOutput?.(frame);
   expect(events.onStatus).toHaveBeenLastCalledWith(
     "error",
-    "Could not display the device stream. Reconnect to try again.",
+    "Could not display the device stream. Try again.",
   );
   expect(frame.close).toHaveBeenCalledTimes(3);
   decoderOutput?.(frame);

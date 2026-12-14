@@ -493,7 +493,7 @@ export function useComposerSend(input: ComposerSendInput) {
         ...stackedThreadToast({
           type: "warning",
           title: "Not connected: message not sent",
-          description: "Reconnecting to the environment. Try again once it is connected.",
+          description: "Connecting… Try again in a moment.",
         }),
         id: `chat-send-environment-unavailable:${toastSlot}`,
       });

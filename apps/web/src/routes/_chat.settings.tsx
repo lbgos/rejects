@@ -97,9 +97,7 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
   if (scope.kind === "environment" && connectedEnvironments.length === 0) {
     return (
       <SettingsPageContainer>
-        <p className="text-sm text-muted-foreground">
-          Reconnect {scope.label} to change its settings.
-        </p>
+        <p className="text-sm text-muted-foreground">{scope.label} is offline.</p>
       </SettingsPageContainer>
     );
   }

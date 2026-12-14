@@ -507,7 +507,7 @@ export function createDeviceStreamClient(
     firstFrame = false;
     if (frameTimer === null) {
       frameTimer = setTimeout(
-        () => fail("No video received from the device. Reconnect to try again."),
+        () => fail("No video received from the device. Try again."),
         FIRST_FRAME_TIMEOUT_MS,
       );
     }
@@ -540,7 +540,7 @@ export function createDeviceStreamClient(
     };
     const error = () => {
       if (released) return;
-      const failure = "Could not receive the device stream. Reconnect to try again.";
+      const failure = "Could not receive the device stream. Try again.";
       // An <img> cannot read the 409 that a WebRTC-only serve-sim answers with.
       if (typeof RTCPeerConnection === "undefined") fail(failure);
       else void switchToWebRtc(failure, false);
@@ -584,7 +584,7 @@ export function createDeviceStreamClient(
       events.onScreen(screen);
     }
     if (!sink.present(source, width, height)) {
-      fail("Could not display the device stream. Reconnect to try again.");
+      fail("Could not display the device stream. Try again.");
       return;
     }
     frameReceived();
@@ -753,7 +753,7 @@ export function createDeviceStreamClient(
         // An AVCC body can stay open after its helper stops producing frames.
         const timer = setTimeout(() => {
           if (!isCurrent()) return;
-          retryDetail = "Device stream stopped receiving video. Reconnecting…";
+          retryDetail = "Device stream stopped receiving video. Retrying…";
           videoController.abort();
         }, FIRST_FRAME_TIMEOUT_MS);
         videoReadTimer = timer;
@@ -825,7 +825,7 @@ export function createDeviceStreamClient(
     } catch (cause) {
       if (!isCurrent()) return;
       retryDetail ??= videoController.signal.aborted
-        ? "Video decoder fell behind. Reconnecting…"
+        ? "Video decoder fell behind. Retrying…"
         : (cause as Error).message;
     }
     if (isCurrent()) {
@@ -967,7 +967,7 @@ export function createDeviceStreamClient(
           if (!isCurrent()) return clearWatchdog();
           checksWithoutFrame++;
           if (checksWithoutFrame * WEBRTC_STALL_CHECK_MS >= WEBRTC_STALL_TIMEOUT_MS) {
-            retry("Device stream stalled. Reconnecting…");
+            retry("Device stream stalled. Retrying…");
           }
         }, WEBRTC_STALL_CHECK_MS);
       }
@@ -991,7 +991,7 @@ export function createDeviceStreamClient(
     };
     connection.onconnectionstatechange = () => {
       if (connection.connectionState === "failed")
-        retry("Device stream connection failed. Reconnecting…");
+        retry("Device stream connection failed. Retrying…");
     };
     try {
       await connection.setLocalDescription(await connection.createOffer());

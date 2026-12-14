@@ -323,7 +323,7 @@ export function CloudLinkRow({
     return (
       <SettingsRow
         title="T3 Connect"
-        description="To edit these settings, pair this connection with both View relay and Manage relay permissions."
+        description="To edit these settings, link this machine with both View relay and Manage relay permissions."
       />
     );
   }

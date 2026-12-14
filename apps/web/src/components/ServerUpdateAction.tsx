@@ -163,7 +163,7 @@ export function useServerUpdate() {
         description:
           selfUpdate === "desktop-managed"
             ? `Desktop app relaunched on ${result.value.targetVersion}.`
-            : `Reconnected on t3@${result.value.targetVersion}.`,
+            : `Running t3@${result.value.targetVersion}.`,
       });
     }
     return { status: "updated" };

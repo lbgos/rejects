@@ -239,7 +239,7 @@ export const provisionDesktopSshEnvironment = Effect.fn(
   if (pairingToken === null) {
     return yield* new ConnectionBlockedError({
       reason: "authentication",
-      detail: "The SSH environment did not issue a pairing credential.",
+      detail: "The SSH environment did not issue a sign-in credential.",
     });
   }
   const descriptor = yield* Effect.tryPromise({
@@ -267,7 +267,7 @@ export const provisionDesktopSshEnvironment = Effect.fn(
       }
       return new ConnectionBlockedError({
         reason: "configuration",
-        detail: `${descriptor.label} runs ${APP_BASE_NAME} ${descriptor.serverVersion}, but this desktop is ${APP_VERSION}, and that server could not accept its pairing. Restart the ${APP_BASE_NAME} server on ${descriptor.label} so it runs ${APP_VERSION}, then retry.`,
+        detail: `${descriptor.label} runs ${APP_BASE_NAME} ${descriptor.serverVersion}, but this desktop is ${APP_VERSION}, and that server could not accept its sign-in. Restart the ${APP_BASE_NAME} server on ${descriptor.label} so it runs ${APP_VERSION}, then retry.`,
       });
     },
   });
@@ -357,7 +357,7 @@ const layerCapabilities = Layer.effectContext(
         if (session === null) {
           return yield* new ConnectionBlockedError({
             reason: "authentication",
-            detail: "Sign in to T3 Connect to connect this environment.",
+            detail: "Sign in to T3 Connect first.",
           });
         }
         const token = yield* session.readClerkToken().pipe(

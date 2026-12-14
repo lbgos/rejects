@@ -107,7 +107,7 @@ export class ServerUpdateResumeTimeoutError extends Schema.TaggedError<ServerUpd
   },
 ) {
   override get message(): string {
-    return `Could not confirm that the server resumed on t3@${this.targetVersion}. Reconnect to check the update outcome.`;
+    return `Could not confirm that the server resumed on t3@${this.targetVersion}. Reload to check the update outcome.`;
   }
 }
 

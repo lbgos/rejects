@@ -925,7 +925,7 @@ export function ServerBrowserSurface(props: {
               refreshPreviewStreamAccess(environmentId);
             }}
           >
-            Reconnect
+            Retry
           </Button>
         </div>
       ) : null}

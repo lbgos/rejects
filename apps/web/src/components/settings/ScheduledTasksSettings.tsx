@@ -691,10 +691,7 @@ function ScheduledTaskEnvironmentSection({
       }
     >
       {!connected ? (
-        <SettingsRow
-          title="Server disconnected"
-          description={`Reconnect ${environment.label} to see its scheduled tasks.`}
-        />
+        <SettingsRow title="Server disconnected" description={`${environment.label} is offline.`} />
       ) : tasksQuery.error ? (
         <SettingsRow
           title="Could not load scheduled tasks"
@@ -1626,7 +1623,9 @@ function ScheduledTaskEditorForm({
         {/* Fieldsets default to min-width: min-content, which lets one wide control widen the form past the dialog. */}
         <fieldset disabled={saving} className="min-w-0 space-y-5">
           {!connected ? (
-            <p className="text-sm text-destructive">Reconnect this server before saving.</p>
+            <p className="text-sm text-destructive">
+              The server is offline. Save again when it is back.
+            </p>
           ) : null}
           <Field label="Runs on" htmlFor="scheduled-task-environment">
             <Select
