@@ -86,7 +86,7 @@ export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
   {
     scope: AuthAccessReadScope,
     title: "View access",
-    description: "See pairing links and paired devices.",
+    description: "See signed-in devices.",
   },
   {
     scope: AuthAccessWriteScope,

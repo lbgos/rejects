@@ -629,7 +629,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Network access",
     to: "/settings/access",
     targetId: "connections-environment",
-    searchTerms: ["expose backend remote pairing local machine interfaces host restart"],
+    searchTerms: ["expose backend remote local machine interfaces host restart"],
     localBackendManagementOnly: true,
   },
   {
@@ -668,7 +668,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Require approval for new devices",
     to: "/settings/access",
     targetId: "connections-environment",
-    searchTerms: ["t3 connect devices approve deny trust revoke pairing code security account"],
+    searchTerms: ["t3 connect devices approve deny trust revoke security account"],
     cloudOnly: true,
     managedTunnelOnly: true,
   },
@@ -696,7 +696,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "This machine",
     to: "/settings/access",
     searchTerms: [
-      "connections server backend local remote access administrative permissions scope pairing links qr code authorized clients sessions revoke endpoint",
+      "connections server backend local remote access administrative permissions scope authorized clients signed-in devices sessions revoke endpoint",
     ],
   },
   {
