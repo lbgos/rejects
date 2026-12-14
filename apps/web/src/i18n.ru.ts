@@ -16,6 +16,7 @@ export const RU = {
   Cancel: "Отмена",
   Offline: "Офлайн",
   Refreshing: "Обновление",
+  "Can’t sign in.": "Не удаётся войти.",
   "Can’t load bots": "Не удаётся загрузить ботов",
   "The server did not answer.": "Сервер не ответил.",
   "Try again": "Попробовать снова",

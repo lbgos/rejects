@@ -51,7 +51,7 @@ export function SavedEnvironmentsSettings() {
   };
   const handleRemove = async (environment: EnvironmentPresentation) => {
     const confirmed = await requestConfirmDialog(
-      `Remove ${environment.label} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.`,
+      `Remove ${environment.label} from this device?\nThis forgets its sign-in and cached threads here. Switch it off instead to keep it saved.`,
       { variant: "destructive" },
     );
     if (confirmed !== true) return;

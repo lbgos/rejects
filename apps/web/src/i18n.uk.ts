@@ -14,6 +14,7 @@ export const UK = {
   Cancel: "Скасувати",
   Offline: "Офлайн",
   Refreshing: "Оновлення",
+  "Can’t sign in.": "Не вдається увійти.",
   "Can’t load bots": "Не вдається завантажити ботів",
   "The server did not answer.": "Сервер не відповів.",
   "Try again": "Спробувати ще раз",

@@ -44,7 +44,7 @@ function showPermissionNotice(
   const id = toastManager.add({
     title: `Permissions have changed for ${label}`,
     description:
-      "This connection still uses the old permissions, so some actions may no longer be available. Pair again using a new link with the permissions you need.",
+      "This session still uses the old permissions, so some actions may no longer be available.",
     timeout: 0,
     onClose: persistDismissal,
     actionProps: {
