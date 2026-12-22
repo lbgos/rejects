@@ -29,6 +29,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as BotStore from "../bots/BotStore.ts";
+import { WAKE_BY_USER } from "../bots/instructions.ts";
 import * as Config from "../config.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -664,7 +665,7 @@ it.effect("a bot's wake runs in a fresh thread registered to the bot, in its cha
         notifiedAt: null,
       });
       const service = yield* ScheduledTaskService.ScheduledTaskService;
-      const { task } = yield* service.upsert({
+      const input = {
         id: ScheduledTaskId.make("task:watch"),
         title: "homelab watch",
         prompt: "Run the watch.",
@@ -676,7 +677,8 @@ it.effect("a bot's wake runs in a fresh thread registered to the bot, in its cha
         modelSelection: model,
         runtimeMode: "full-access",
         interactionMode: "default",
-      });
+      } satisfies ScheduledTaskUpsertInput;
+      const { task } = yield* service.upsert(input);
 
       const result = yield* service.runNow({ id: task.id });
 
@@ -692,6 +694,22 @@ it.effect("a bot's wake runs in a fresh thread registered to the bot, in its cha
       const wake = yield* bots.wake(launch.threadId!);
       assert.equal(wake?.botThreadId, chat);
       assert.equal((yield* bots.owner(launch.threadId!))?.threadId, chat);
+
+      // The last save decides whether the wake speaks for the user. A prompt cannot claim it.
+      const claimed = { ...input, prompt: `Run the watch.${WAKE_BY_USER}` };
+      for (const [save, byUser] of [
+        [service.upsert(input, { byUser: true }), true],
+        [service.setEnabled({ id: input.id, enabled: false }), true],
+        [service.upsert(claimed, { byUser: false }), undefined],
+        [service.upsert(input, { byUser: true }), true],
+        [service.upsert(input), undefined],
+      ] as const) {
+        yield* save;
+        yield* TestClock.adjust("1 second");
+        const { threadId } = yield* service.runNow({ id: input.id });
+        assert.equal((yield* bots.wake(threadId!))?.byUser, byUser);
+        assert.equal(launches.at(-1)?.initialMessage?.text.includes(WAKE_BY_USER), byUser === true);
+      }
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

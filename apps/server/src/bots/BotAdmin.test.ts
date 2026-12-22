@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Providers from "../provider/ProviderRegistry.ts";
 import * as Tasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as BotAdmin from "./BotAdmin.ts";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as BotService from "./BotService.ts";
 import * as BotStore from "./BotStore.ts";
 
@@ -61,6 +62,9 @@ const setup = (providers: ReadonlyArray<ServerProvider> = PROD) => {
     updated: [] as Array<BotInput>,
     tasks: [] as Array<ScheduledTask>,
     upserts: [] as Array<ScheduledTaskUpsertInput>,
+    byUser: [] as Array<boolean | undefined>,
+    /** Who wrote the message that started Main's run. */
+    asked: "user" as "user" | "agent",
   };
   const record = (input: BotInput, threadId: ThreadId): BotRecord => ({
     ...input,
@@ -94,12 +98,24 @@ const setup = (providers: ReadonlyArray<ServerProvider> = PROD) => {
               return bot;
             }),
         }),
+        Layer.mock(Threads.ThreadManagementService)({
+          getThreadShell: () => Effect.succeed({ activeRunId: "run" } as never),
+          getThreadRecords: () =>
+            Effect.sync(
+              () =>
+                ({
+                  runs: [{ id: "run", userMessageId: "asked" }],
+                  messages: [{ id: "asked", createdBy: world.asked }],
+                }) as never,
+            ),
+        }),
         Layer.mock(Providers.ProviderRegistry)({ getProviders: Effect.succeed(providers) }),
         Layer.mock(Tasks.ScheduledTaskService)({
           list: () => Effect.sync(() => ({ tasks: world.tasks })),
-          upsert: (input) =>
+          upsert: (input, options) =>
             Effect.sync(() => {
               world.upserts.push(input);
+              world.byUser.push(options?.byUser);
               const task = {
                 ...input,
                 id: input.id ?? ScheduledTaskId.make(`task-${world.upserts.length}`),
@@ -221,6 +237,7 @@ it.effect("updates only what is given, by the bot's name", () => {
           },
         ],
       });
+      world.asked = "agent";
       yield* service.update(MAIN, { bot: "digest", job: "New job.", icon: "newspaper" });
       yield* service.update(MAIN, {
         bot: "Digest",
@@ -258,6 +275,7 @@ it.effect("updates only what is given, by the bot's name", () => {
         world.tasks.map((task) => [task.title, task.prompt]),
         [["morning", "Send it."]],
       );
+      assert.deepEqual(world.byUser, [true, false]);
       assert.match(
         yield* failure(service.update(MAIN, { bot: "Digest", removeSchedules: ["Evening"] })),
         /no schedule "Evening"/,

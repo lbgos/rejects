@@ -245,6 +245,7 @@ interface ScheduledTaskRow {
   readonly run_count: number;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
+  readonly by_user: number;
 }
 
 interface WebhookDeliveryRow {
@@ -270,8 +271,10 @@ export class ScheduledTaskService extends Context.Service<
   {
     readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
+    /** `byUser`: the user made this save, in the app or in a run their own message started. */
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
+      options?: { readonly byUser: boolean },
     ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
     readonly setEnabled: (
       input: ScheduledTaskSetEnabledInput,
@@ -423,6 +426,7 @@ const decodeRow = Effect.fnUntraced(
       interactionMode: row.interaction_mode,
       createdBy: row.created_by,
       creationSource: row.creation_source,
+      ...(row.by_user === 1 ? { byUser: true } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       nextRunAt: row.next_run_at,
@@ -565,7 +569,8 @@ export const layer = Layer.effect(
         expires_at,
         run_count,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        by_user
       FROM scheduled_tasks
       -- Not updated_at: toggles, runs and edits rewrite it, and clients render
       -- this order as-is, so rows would move under the pointer.
@@ -609,7 +614,8 @@ export const layer = Layer.effect(
         expires_at,
         run_count,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        by_user
       FROM scheduled_tasks
       WHERE task_id = ${id}
     `.pipe(NodeSqliteClient.readOnly);
@@ -689,7 +695,8 @@ export const layer = Layer.effect(
           expires_at,
           run_count,
           webhook_token,
-          webhook_secret
+          webhook_secret,
+          by_user
         )
         SELECT
           ${task.id},
@@ -716,13 +723,15 @@ export const layer = Layer.effect(
           ${task.expiresAt ?? null},
           ${task.runCount},
           ${webhook.token},
-          ${webhook.secret}
+          ${webhook.secret},
+          ${task.byUser ? 1 : 0}
         WHERE ${requireExisting ? 0 : 1} = 1
            OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
         ON CONFLICT (task_id)
         DO UPDATE SET
           title = excluded.title,
           prompt = excluded.prompt,
+          by_user = excluded.by_user,
           enabled = excluded.enabled,
           schedule_json = excluded.schedule_json,
           project_id = excluded.project_id,
@@ -1159,41 +1168,40 @@ export const layer = Layer.effect(
         // A bot's wake runs in a fresh thread of its own, so its chat context stays small.
         // The id follows the fire, so a retried dispatch reuses the same thread.
         const wakeThreadId = ThreadId.make(`bot-wake:${fireKey}`);
-        const launchWake = (owner: NonNullable<typeof bot>) =>
-          bots.pipe(
-            Option.match({
-              onNone: () => Effect.void,
-              onSome: (store) =>
-                store.startWake({
-                  threadId: wakeThreadId,
-                  botThreadId: owner.threadId,
-                  taskId: active.id,
-                  title: active.title,
-                }),
-            }),
-            Effect.andThen(chatLanguageOf(threadManagement, owner.threadId)),
-            Effect.flatMap((language) =>
-              threadLaunch.launch({
-                commandId,
-                threadId: wakeThreadId,
-                projectId: owner.projectId,
-                title: `${owner.name}: ${active.title}`,
-                modelSelection: owner.modelSelection,
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                workspaceStrategy: { type: "root" },
-                initialMessage: {
-                  messageId,
-                  scheduledTaskId: active.id,
-                  text: wakeMessage(active.title, prompt, language),
-                  attachments: [],
-                },
-                createdBy: active.createdBy,
-                creationSource: active.creationSource,
-              }),
-            ),
-            Effect.as(wakeThreadId),
-          );
+        const launchWake = Effect.fn("ScheduledTaskService.launchWake")(function* (
+          owner: NonNullable<typeof bot>,
+        ) {
+          // A webhook's prompt carries its sender's text, so it never speaks for the user.
+          const byUser = webhook === undefined && active.byUser === true;
+          if (Option.isSome(bots))
+            yield* bots.value.startWake({
+              threadId: wakeThreadId,
+              botThreadId: owner.threadId,
+              taskId: active.id,
+              title: active.title,
+              ...(byUser ? { byUser } : {}),
+            });
+          const language = yield* chatLanguageOf(threadManagement, owner.threadId);
+          yield* threadLaunch.launch({
+            commandId,
+            threadId: wakeThreadId,
+            projectId: owner.projectId,
+            title: `${owner.name}: ${active.title}`,
+            modelSelection: owner.modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            workspaceStrategy: { type: "root" },
+            initialMessage: {
+              messageId,
+              scheduledTaskId: active.id,
+              text: wakeMessage(active.title, prompt, language, byUser),
+              attachments: [],
+            },
+            createdBy: active.createdBy,
+            creationSource: active.creationSource,
+          });
+          return wakeThreadId;
+        });
 
         // Capture defects and interrupts too so dispatch failures still reach markCompleted.
         const result = bot
@@ -1524,7 +1532,7 @@ export const layer = Layer.effect(
 
     const upsert: ScheduledTaskService["Service"]["upsert"] = Effect.fn(
       "ScheduledTaskService.upsert",
-    )(function* (input) {
+    )(function* (input, options) {
       const bot =
         Option.isSome(bots) && input.threadId ? yield* bots.value.owner(input.threadId) : undefined;
       if (
@@ -1691,6 +1699,7 @@ export const layer = Layer.effect(
         interactionMode: input.interactionMode,
         createdBy: existingTask?.createdBy ?? input.createdBy ?? "user",
         creationSource: input.creationSource ?? "web",
+        ...(options?.byUser ? { byUser: true } : {}),
         createdAt: existingTask?.createdAt ?? iso(now),
         updatedAt: iso(now),
         nextRunAt: scheduleUnchanged

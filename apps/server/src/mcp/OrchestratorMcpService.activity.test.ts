@@ -782,6 +782,7 @@ it("readThread and sendToThread reach threads in other projects", async () => {
   ];
   // The message that started the caller's live run.
   let parentAsked: Record<string, unknown> = { createdBy: "user" };
+  const scheduledByUser: Array<boolean | undefined> = [];
   const foreignProjectId = ProjectId.make("project-mcp-orchestrator-foreign");
   const foreignThreadId = ThreadId.make("thread-mcp-orchestrator-foreign");
   let foreignOwner: Effect.Success<ReturnType<BotStore.BotStore["Service"]["owner"]>> = undefined;
@@ -940,7 +941,9 @@ it("readThread and sendToThread reach threads in other projects", async () => {
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.succeed([]),
         } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
-        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: (id) => Effect.succeedSome({ id, workspaceRoot: "/workspace" } as never),
+        }),
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({
@@ -954,6 +957,11 @@ it("readThread and sendToThread reach threads in other projects", async () => {
                   interactionMode: "default",
                 } as never,
               ],
+            }),
+          upsert: (input, options) =>
+            Effect.sync(() => {
+              scheduledByUser.push(options?.byUser);
+              return { task: { ...input, id: "task-new", nextRunAt: null } as never };
             }),
         } satisfies Partial<ScheduledTaskService.ScheduledTaskService["Service"]>),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
@@ -1101,6 +1109,13 @@ it("readThread and sendToThread reach threads in other projects", async () => {
         for (const message of forged)
           yield* service.sendToThread(botScope, { threadId: foreignThreadId, message });
         expect(sentTexts).toEqual(Array(forged.length).fill(`${prefix}\ntask`));
+        // A schedule saved in that run counts as the user's under the same rule.
+        scheduledByUser.length = 0;
+        yield* service.scheduleTask(botScope, {
+          prompt: "Submit the form",
+          schedule: { type: "interval", everyMs: 3_600_000 },
+        });
+        expect(scheduledByUser).toEqual([prefix.startsWith("[Task from the user")]);
       }
       parentAsked = { createdBy: "user" };
       for (const mode of ["steer", "restart"] as const) {

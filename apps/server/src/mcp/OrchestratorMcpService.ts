@@ -2673,8 +2673,9 @@ const make = Effect.gen(function* () {
               }),
             }),
       };
+      const byUser = parent !== undefined && (yield* startedByUser(parent));
       const { task } = yield* scheduledTasks
-        .upsert(upsertInput)
+        .upsert(upsertInput, { byUser })
         .pipe(
           Effect.mapError((error) =>
             failure("orchestration_error", `Could not schedule task: ${error.message}`),
@@ -2792,8 +2793,9 @@ const make = Effect.gen(function* () {
           createdBy: existing.createdBy,
           creationSource: existing.creationSource,
         };
+        const byUser = parent !== undefined && (yield* startedByUser(parent));
         const { task } = yield* scheduledTasks
-          .upsert(upsertInput)
+          .upsert(upsertInput, { byUser })
           .pipe(
             Effect.mapError((error) =>
               failure("orchestration_error", `Could not update scheduled task: ${error.message}`),

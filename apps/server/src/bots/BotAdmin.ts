@@ -18,6 +18,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { askedInChat } from "../connections/continuation.ts";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Providers from "../provider/ProviderRegistry.ts";
 import * as Tasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as BotService from "./BotService.ts";
@@ -134,6 +136,7 @@ const make = Effect.gen(function* () {
   const service = yield* BotService.BotService;
   const registry = yield* Providers.ProviderRegistry;
   const tasks = yield* Tasks.ScheduledTaskService;
+  const threads = yield* Threads.ThreadManagementService;
   const invalid = (message: string) =>
     new OrchestratorMcpFailure({ code: "invalid_request", message });
 
@@ -228,6 +231,7 @@ const make = Effect.gen(function* () {
     bot: BotRecord,
     schedules: ReadonlyArray<typeof ScheduleInput.Type>,
     remove: ReadonlyArray<string>,
+    caller: ThreadId,
   ) {
     for (const entry of schedules)
       if (entry.schedule.type === "interval" && entry.schedule.everyMs < 300_000)
@@ -241,24 +245,28 @@ const make = Effect.gen(function* () {
         .delete({ id: task.id })
         .pipe(Effect.mapError((e) => invalid(`Could not delete "${title}": ${e.message}`)));
     }
+    const byUser = schedules.length > 0 && (yield* askedInChat(threads, caller));
     for (const entry of schedules) {
       const id = existing.find((t) => same(t.title, entry.title))?.id;
       yield* tasks
-        .upsert({
-          ...(id === undefined ? {} : { id }),
-          title: entry.title.trim(),
-          prompt: entry.prompt.trim(),
-          enabled: entry.enabled ?? true,
-          schedule: entry.schedule,
-          projectId: bot.projectId,
-          threadId: bot.threadId,
-          workspaceStrategy: { type: "root" },
-          modelSelection: bot.modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          createdBy: "agent",
-          creationSource: "mcp",
-        })
+        .upsert(
+          {
+            ...(id === undefined ? {} : { id }),
+            title: entry.title.trim(),
+            prompt: entry.prompt.trim(),
+            enabled: entry.enabled ?? true,
+            schedule: entry.schedule,
+            projectId: bot.projectId,
+            threadId: bot.threadId,
+            workspaceStrategy: { type: "root" },
+            modelSelection: bot.modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+          { byUser },
+        )
         .pipe(
           Effect.mapError((e) => invalid(`Could not save schedule "${entry.title}": ${e.message}`)),
         );
@@ -335,7 +343,7 @@ const make = Effect.gen(function* () {
           dailyTokenCap: input.dailyTokenCap ?? DEFAULT_BOT_DAILY_TOKEN_CAP,
         })
         .pipe(Effect.mapError(serviceError(input.name)));
-      const schedules = yield* applySchedules(bot, input.schedules ?? [], []);
+      const schedules = yield* applySchedules(bot, input.schedules ?? [], [], caller);
       return saved(
         bot,
         schedules,
@@ -416,6 +424,7 @@ const make = Effect.gen(function* () {
         next,
         input.schedules ?? [],
         input.removeSchedules ?? [],
+        caller,
       );
       return saved(next, schedules, "Saved. Say in one line what changed.");
     }),

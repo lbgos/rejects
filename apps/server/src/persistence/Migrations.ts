@@ -104,6 +104,7 @@ import Migration0093 from "./Migrations/093_TelegramDesk.ts";
 import Migration0094 from "./Migrations/094_TelegramLearn.ts";
 import Migration0095 from "./Migrations/095_TelegramReplies.ts";
 import Migration0096 from "./Migrations/096_TelegramAutopilot.ts";
+import Migration0097 from "./Migrations/097_ScheduledTaskByUser.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -203,6 +204,7 @@ const migrationEntries = [
   [94, "TelegramLearn", Migration0094],
   [95, "TelegramReplies", Migration0095],
   [96, "TelegramAutopilot", Migration0096],
+  [97, "ScheduledTaskByUser", Migration0097],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
