@@ -8,6 +8,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as BotFiles from "../../../bots/BotFiles.ts";
 import * as BotRecordings from "../../../bots/BotRecordings.ts";
 import * as WebBrowser from "../../../bots/WebBrowser.ts";
 import * as Accounts from "../../../connections/Accounts.ts";
@@ -45,6 +46,8 @@ it.effect(
       const logged: string[] = [];
       const browsed: Array<typeof WebBrowser.WebBrowseInput.Type> = [];
       const searches: Array<boolean | undefined> = [];
+      const shared: unknown[] = [];
+      let pageText = "Story";
       // The tab host is down: a snapshot fails unless it pages what an open just read.
       let tabDown = false;
       const dependencies = Layer.mergeAll(
@@ -71,6 +74,9 @@ it.effect(
                       note: "refs",
                     },
                     via: "firecrawl" as const,
+                    ...(input.action === "screenshot"
+                      ? { shot: { png: new Uint8Array([1]), text: pageText } }
+                      : {}),
                     ...(input.url === CHECKED
                       ? { challenge: { vendor: "cloudflare" as const, label: "Cloudflare check" } }
                       : {}),
@@ -88,7 +94,14 @@ it.effect(
           requestLogin: () => Effect.succeed("Sign-in sheet sent."),
         }),
         Layer.mock(BotSecrets.BotSecrets)({
-          redactor: () => Effect.succeed((text: string) => text),
+          redactor: () => Effect.succeed((text: string) => text.replace("hunter2222", "[secret]")),
+        }),
+        Layer.mock(BotFiles.BotFiles)({
+          shareScreenshot: (bot, turn, input) =>
+            Effect.sync(() => {
+              shared.push([bot, turn, input.caption]);
+              return "The user has it.";
+            }),
         }),
         Layer.mock(BotRecordings.BotRecordings)({
           record: (step) => Effect.sync(() => void logged.push(step.detail)),
@@ -121,6 +134,20 @@ it.effect(
       assert.deepEqual(forgotten, [BOT]);
       yield* call("request_login", { site: "olx.ua", reason: "Read the seller's reply" });
       assert.deepEqual(forgotten, [BOT, BOT]);
+
+      const logsBefore = logged.length;
+      const [sent] = yield* call("web_browse", { action: "screenshot", text: "The story" });
+      assert.include(JSON.stringify(sent), "The user has it.");
+      pageText = "Your code: hunter2222";
+      const kept = yield* Effect.flip(call("web_browse", { action: "screenshot" }));
+      assert.include(String(kept), "was not sent");
+      const account = yield* Effect.flip(
+        call("web_browse", { action: "screenshot", account: "olx.ua" }),
+      );
+      assert.include(String(account), "does not work with account");
+      assert.deepEqual(shared, [[BOT, "thread-1", "The story"]]);
+      assert.equal(logged.length, logsBefore);
+      browsed.length = 0;
 
       const standalone = { ...scope, standalone: true as const };
       yield* call("web_search", { query: "kernel" });

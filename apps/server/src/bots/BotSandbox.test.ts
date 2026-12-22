@@ -539,6 +539,45 @@ describe("bot sandbox", () => {
       ),
   );
 
+  it.live.skipIf(!bwrapWorks || !chromiumWorks)(
+    "a shared screenshot hides password and code fields, in frames too, and reports the page's text",
+    () =>
+      withServer({}, () =>
+        Effect.gen(function* () {
+          const port = yield* Effect.acquireRelease(
+            Effect.callback<NodeHttp.Server>((resume) => {
+              const server = NodeHttp.createServer((request, response) => {
+                const secret = request.url!.slice(1);
+                const fields = `<input type=password value=${secret}><input autocomplete="section-a current-password" value=${secret}><input autocomplete=one-time-code value=${secret}>`;
+                response.writeHead(200, { "content-type": "text/html" });
+                response.end(
+                  `<!doctype html><title>Form</title><p>Order</p><input value=Kyiv>${fields}<iframe srcdoc='${fields}'></iframe>`,
+                );
+              });
+              server.listen(0, "127.0.0.1", () => resume(Effect.succeed(server)));
+            }),
+            (server) =>
+              Effect.callback<void>((resume) => void server.close(() => resume(Effect.void))),
+          ).pipe(Effect.map((server) => (server.address() as NodeNet.AddressInfo).port));
+          const machine = yield* makeLocal;
+          const shoot = Effect.fn("shoot")(function* (secret: string) {
+            const threadId = ThreadId.make("news");
+            const url = `http://127.0.0.1:${port}/${secret}`;
+            yield* machine.browse({ enabled: true }, threadId, { action: "open", url });
+            return yield* machine.browse({ enabled: true }, threadId, {
+              action: "screenshot",
+              share: true,
+            });
+          });
+          const one = yield* shoot("hunter2222");
+          const two = yield* shoot("swordfish9");
+          assert.isAbove(one.result.screenshot!.data.length, 1000);
+          assert.strictEqual(one.result.screenshot!.data, two.result.screenshot!.data);
+          assert.match(one.text ?? "", /Order[\s\S]*Kyiv[\s\S]*hunter2222/);
+        }),
+      ),
+  );
+
   it.live("without bwrap there is no sandbox: a bot runs on the host and gets no shell", () =>
     withServer({ path: "/nonexistent" }, ({ env }) =>
       Effect.gen(function* () {

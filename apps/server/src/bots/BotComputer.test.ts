@@ -238,6 +238,8 @@ it("checks tool arguments and reads the remote shell result", () => {
       browserInputProblem({ action: "type", ref: "e2", text: "" }),
       browserInputProblem({ action: "press" }),
       browserInputProblem({ action: "snapshot", ref: "e9" }),
+      browserInputProblem({ action: "screenshot", share: true }),
+      browserInputProblem({ action: "snapshot", share: true }),
     ].map((problem) => problem ?? "ok"),
     [
       "ok",
@@ -248,6 +250,8 @@ it("checks tool arguments and reads the remote shell result", () => {
       "ok",
       "press needs text naming a key, such as Enter.",
       "ok",
+      "ok",
+      "share works only with screenshot.",
     ],
   );
   assert.notInclude(

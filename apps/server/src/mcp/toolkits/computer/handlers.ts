@@ -1,6 +1,7 @@
-import type { BrowserResult } from "../../../bots/computer.ts";
+import { type BrowserResult, NOT_SHARED, SHARED_SECRET } from "../../../bots/computer.ts";
 import * as Effect from "effect/Effect";
 import * as BotComputer from "../../../bots/BotComputer.ts";
+import * as BotFiles from "../../../bots/BotFiles.ts";
 import * as Accounts from "../../../connections/Accounts.ts";
 import * as BotSecrets from "../../../secrets/BotSecrets.ts";
 import * as Access from "../../McpToolAccess.ts";
@@ -45,7 +46,19 @@ export const layerBrowser = Access.toLayer(ComputerBrowserToolkit, {
           status: outcome.challenge ? "refused" : "ok",
           image: outcome.frame,
         });
-      if (outcome.challenge === undefined) return result;
+      if (input.share && result.screenshot) {
+        const text = outcome.text;
+        if (text === undefined || redact(text) !== text) return yield* fail(SHARED_SECRET);
+        const shared = yield* (yield* BotFiles.BotFiles)
+          .shareScreenshot(bot, scope.thread.threadId, {
+            png: Buffer.from(result.screenshot.data, "base64"),
+            caption: input.text,
+          })
+          .pipe(Effect.mapError((error) => fail(error.message)));
+        return { ...result, shared };
+      }
+      if (outcome.challenge === undefined)
+        return result.screenshot ? { ...result, shared: NOT_SHARED } : result;
       return yield* fail(
         yield* (yield* Accounts.Accounts).requestCheck(scope, {
           url: outcome.result.url,

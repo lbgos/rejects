@@ -39,6 +39,7 @@ import {
   shellUnit,
   slugFor,
 } from "./computer.ts";
+import { PAGE_TEXT, SECRET_FIELDS } from "./secretFields.ts";
 import { type ShellSecret, shellSecretsHeader } from "./shellSecrets.ts";
 
 // Playwright needs its files on disk. createRequire also resolves it from a Node SEA executable.
@@ -238,8 +239,21 @@ const followPopup = async (page: Page, run: () => Promise<void>) => {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
 };
 
-/** Password fields are masked in every screenshot. */
-export const secretMask = (page: Page) => [page.locator("input[type=password]")];
+/** They are masked in every screenshot, in frames too. */
+export const secretMask = (page: Page) =>
+  page.frames().map((frame) => frame.locator(SECRET_FIELDS));
+
+const pageText = async (page: Page) => {
+  const texts = await Promise.all(
+    page.frames().map((frame) =>
+      (frame.evaluate(PAGE_TEXT) as Promise<string>).catch((cause: unknown) => {
+        if (frame.isDetached()) return "";
+        throw cause;
+      }),
+    ),
+  );
+  return texts.join("\n");
+};
 
 /** Rejects when `signal` aborts, so a stopped bot does not wait out a check. */
 const pause = (signal: AbortSignal, ms: number) =>
@@ -306,6 +320,7 @@ export const act = async (
               height: png.readUInt32BE(20),
             },
           },
+          ...(input.share ? { text: await unlessAborted(signal, pageText(page)) } : {}),
         };
       }
       case "snapshot":

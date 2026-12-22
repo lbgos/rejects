@@ -87,6 +87,12 @@ export class BotFiles extends Context.Service<
       turn: ThreadId,
       input: { readonly path: string; readonly caption?: string | undefined },
     ) => Effect.Effect<{ readonly shared: string; readonly next: string }, BotAttachmentError>;
+    /** Posts a PNG of the bot's browser as `share` posts a file. */
+    readonly shareScreenshot: (
+      botThreadId: ThreadId,
+      turn: ThreadId,
+      input: { readonly png: Uint8Array; readonly caption?: string | undefined },
+    ) => Effect.Effect<string, BotAttachmentError>;
     readonly sendTelegram: (
       botThreadId: ThreadId,
       turn: ThreadId,
@@ -131,7 +137,53 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const post = Effect.fn("BotFiles.post")(function* (
+    botThreadId: ThreadId,
+    turn: ThreadId,
+    file: {
+      readonly name: string;
+      readonly bytes: Uint8Array;
+      readonly caption?: string | undefined;
+    },
+  ) {
+    const bot = yield* bots.get(botThreadId);
+    if (!bot) return yield* fail("Only a bot shares files.");
+    const attachment = yield* provide(
+      storeAttachment({
+        threadId: bot.threadId,
+        name: file.name,
+        mimeType: mimeTypeOf(file.name),
+        bytes: file.bytes,
+      }),
+    );
+    const id = `bots:share:${yield* crypto.uuidV4().pipe(Effect.orDie)}`;
+    yield* threads
+      .dispatch({
+        type: "message.record",
+        commandId: CommandId.make(id),
+        threadId: bot.threadId,
+        messageId: MessageId.make(id),
+        text: file.caption?.trim() || file.name,
+        attachments: [attachment],
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) => new BotAttachmentError({ detail: "Could not post the file.", cause }),
+        ),
+      );
+    if (yield* telegram.fileShared(bot.threadId, attachment)) yield* bots.sentToTelegram(turn);
+  });
+
   return BotFiles.of({
+    shareScreenshot: Effect.fn("BotFiles.shareScreenshot")(function* (botThreadId, turn, input) {
+      yield* post(botThreadId, turn, {
+        name: "screenshot.png",
+        bytes: input.png,
+        caption: input.caption,
+      });
+      return "The user has this screenshot in the chat.";
+    }),
+
     sendTelegram: Effect.fn("BotFiles.sendTelegram")(function* (botThreadId, turn, input) {
       const given =
         [input.text, input.path, input.url].filter((v) => v?.trim()).length +
@@ -232,8 +284,6 @@ const make = Effect.gen(function* () {
       };
     }),
     share: Effect.fn("BotFiles.share")(function* (botThreadId, turn, input) {
-      const bot = yield* bots.get(botThreadId);
-      if (!bot) return yield* fail("Only a bot shares files.");
       const result = yield* computer
         .getFile(botThreadId, input.path, PROVIDER_SEND_TURN_MAX_FILE_BYTES)
         .pipe(Effect.mapError((cause) => new BotAttachmentError({ detail: cause.message, cause })));
@@ -247,30 +297,7 @@ const make = Effect.gen(function* () {
           }[result.reason],
         );
       const name = safeFileName(input.path);
-      const attachment = yield* provide(
-        storeAttachment({
-          threadId: bot.threadId,
-          name,
-          mimeType: mimeTypeOf(name),
-          bytes: result.bytes,
-        }),
-      );
-      const id = `bots:share:${yield* crypto.uuidV4().pipe(Effect.orDie)}`;
-      yield* threads
-        .dispatch({
-          type: "message.record",
-          commandId: CommandId.make(id),
-          threadId: bot.threadId,
-          messageId: MessageId.make(id),
-          text: input.caption?.trim() || name,
-          attachments: [attachment],
-        })
-        .pipe(
-          Effect.mapError(
-            (cause) => new BotAttachmentError({ detail: "Could not post the file.", cause }),
-          ),
-        );
-      if (yield* telegram.fileShared(bot.threadId, attachment)) yield* bots.sentToTelegram(turn);
+      yield* post(botThreadId, turn, { name, bytes: result.bytes, caption: input.caption });
       return {
         shared: name,
         next: "The user has the file in this chat. Do not paste its content.",

@@ -26,6 +26,7 @@ const setup = (
 ) => {
   const sent: Array<Telegram.TelegramOutgoing> = [];
   const notified: Array<ThreadId> = [];
+  const shared: Array<[ThreadId, string, string]> = [];
   const layer = BotFiles.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -37,6 +38,11 @@ const setup = (
         Layer.mock(Threads.ThreadManagementService)({ ...mocks.threads }),
         Layer.mock(Telegram.Telegram)({
           sendToOwner: (_, message) => Effect.sync(() => void sent.push(message)),
+          fileShared: (id, attachment) =>
+            Effect.sync(() => {
+              shared.push([id, attachment.name, attachment.mimeType]);
+              return true;
+            }),
         }),
       ),
     ),
@@ -44,7 +50,7 @@ const setup = (
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-bot-files-" })),
     Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
   );
-  return { sent, notified, layer };
+  return { sent, notified, shared, layer };
 };
 
 it.effect("sends a rendered chart as a photo with its caption and marks the turn notified", () => {
@@ -147,3 +153,27 @@ it.effect.each([
     }).pipe(Effect.provide(layer));
   },
 );
+
+it.effect("a screenshot shared on a wake lands in the bot's chat and in Telegram", () => {
+  const wake = ThreadId.make("bot-wake:1");
+  const recorded: Array<unknown> = [];
+  const { layer, shared, notified } = setup({
+    bots: { get: (id) => Effect.succeed(id === EXCEL.threadId ? EXCEL : undefined) },
+    threads: {
+      dispatch: (command) =>
+        Effect.gen(function* () {
+          if (command.type !== "message.record") return yield* Effect.die(command.type);
+          const image = command.attachments?.[0];
+          recorded.push([command.threadId, command.text, image?.type, image?.sizeBytes]);
+          return { sequence: 1, storedEvents: [] };
+        }),
+    },
+  });
+  return Effect.gen(function* () {
+    const files = yield* BotFiles.BotFiles;
+    yield* files.shareScreenshot(EXCEL.threadId, wake, { png: PNG, caption: " The form " });
+    assert.deepEqual(recorded, [[EXCEL.threadId, "The form", "image", PNG.length]]);
+    assert.deepEqual(shared, [[EXCEL.threadId, "screenshot.png", "image/png"]]);
+    assert.deepEqual(notified, [wake]);
+  }).pipe(Effect.provide(layer));
+});

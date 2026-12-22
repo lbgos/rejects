@@ -6,7 +6,7 @@ import * as BotSecrets from "../../secrets/BotSecrets.ts";
 import * as Invocation from "../McpInvocationContext.ts";
 
 export interface BotActs {
-  readonly scope: Invocation.McpInvocationScope;
+  readonly scope: Invocation.McpThreadInvocationScope;
   readonly bot: ThreadId;
   readonly redact: (text: string) => string;
   /** A redacted failure: an error text can quote what a page or command printed. */

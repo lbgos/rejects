@@ -20,6 +20,7 @@ import {
   classifyChallenge,
 } from "./challenge.ts";
 import { slugFor } from "./computer.ts";
+import { PAGE_TEXT, SECRET_FIELDS } from "./secretFields.ts";
 import { htmlTitle, htmlToText, TRAWL_HTML_CHARS, TRAWL_TIMEOUT } from "./trawl.ts";
 
 /**
@@ -52,7 +53,16 @@ const Scraped = Schema.Struct({
   statusCode: Schema.Number,
 });
 
-const WEB_ACTIONS = ["open", "snapshot", "click", "type", "press", "scroll", "back"] as const;
+const WEB_ACTIONS = [
+  "open",
+  "snapshot",
+  "click",
+  "type",
+  "press",
+  "scroll",
+  "back",
+  "screenshot",
+] as const;
 export const WebBrowseInput = Schema.Struct({
   action: Schema.Literals(WEB_ACTIONS),
   url: Schema.optional(Schema.String),
@@ -107,6 +117,12 @@ const NO_REFS =
   "This page was read as text and has no refs yet. Call snapshot to open it in your tab, then use refs from that snapshot.";
 
 type BrowseVia = "firecrawl" | "solver";
+
+/** A screenshot, and what the page showed as text when it was taken. */
+interface WebShot {
+  readonly png: Uint8Array;
+  readonly text: string;
+}
 
 /** `route` on a configured service; undefined when the address is unset or not http(s), a config error. */
 const serviceUrl = (route: string, base: string | undefined) => {
@@ -283,11 +299,28 @@ const PAGE_PROBE = `({
   loading: !document.querySelector('input[name="cf-turnstile-response"]') &&
     !!document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]'),
 })`;
+/** Paints over the fields through CSSOM, which a page's CSP allows, and answers with its text. */
+const MASK_FIELDS = `(() => {
+  globalThis.t3Masked = [...document.querySelectorAll(${JSON.stringify(SECRET_FIELDS)})].map((field) => {
+    const style = field.style.cssText;
+    for (const name of ["color", "background", "-webkit-text-fill-color"])
+      field.style.setProperty(name, "#f0f", "important");
+    return [field, style];
+  });
+  return ${PAGE_TEXT};
+})()`;
+const UNMASK_FIELDS = `(() => {
+  for (const [field, style] of globalThis.t3Masked ?? []) field.style.cssText = style;
+  delete globalThis.t3Masked;
+  return true;
+})()`;
 const CHECKBOX_CLICKS = 2;
 const CHECKBOX_SHOWN_POLLS = 3;
 
 export const webInputProblem = (input: WebBrowseInput): string | undefined => {
   switch (input.action) {
+    case "screenshot":
+      return input.account === undefined ? undefined : "screenshot does not work with account.";
     case "open":
       return input.url && /^https?:\/\//iu.test(input.url)
         ? undefined
@@ -316,6 +349,7 @@ export const accountAction = (input: WebBrowseInput): AccountAction => {
     case "open":
       return { action: "open", url: input.url ?? "" };
     case "snapshot":
+    case "screenshot":
       return { action: "snapshot", offset: input.offset };
     case "click":
       return { action: "click", ref: input.ref ?? "" };
@@ -365,6 +399,7 @@ export class WebBrowser extends Context.Service<
         readonly page: WebPage;
         readonly challenge?: Challenge | undefined;
         readonly via?: BrowseVia | undefined;
+        readonly shot?: WebShot | undefined;
       },
       OrchestratorMcpFailure
     >;
@@ -502,8 +537,47 @@ const make = Effect.gen(function* () {
       case "back":
         return yield* call(Schema.Unknown, "POST", `${tab}/back`, { userId });
       case "snapshot":
+      case "screenshot":
         return undefined;
     }
+  });
+
+  const evaluate = <A>(
+    schema: Schema.Codec<A>,
+    userId: string,
+    tabId: string,
+    expression: string,
+  ) =>
+    call(Schema.Struct({ result: schema }), "POST", `/tabs/${encodeURIComponent(tabId)}/evaluate`, {
+      userId,
+      expression,
+      timeoutMs: 5000,
+    }).pipe(Effect.map(({ result }) => result));
+
+  /** Camoufox has no mask of its own, so secret fields are painted over while it takes the picture. */
+  const shoot = Effect.fn("WebBrowser.shoot")(function* (userId: string, tabId: string) {
+    const settings = yield* readSettings;
+    const text = yield* evaluate(Schema.String, userId, tabId, MASK_FIELDS);
+    const url = new URL(
+      `/tabs/${encodeURIComponent(tabId)}/screenshot?userId=${encodeURIComponent(userId)}`,
+      settings.url,
+    );
+    const png = yield* Effect.gen(function* () {
+      const response = yield* http.execute(
+        HttpClientRequest.get(url.toString()).pipe(
+          HttpClientRequest.bearerToken(settings.accessKey),
+        ),
+      );
+      if (response.status !== 200)
+        return yield* failure("The browser could not take a screenshot.");
+      return yield* response.arrayBuffer;
+    }).pipe(
+      Effect.timeout("30 seconds"),
+      Effect.ensuring(
+        evaluate(Schema.Unknown, userId, tabId, UNMASK_FIELDS).pipe(Effect.ignore({ log: true })),
+      ),
+    );
+    return { png: new Uint8Array(png), text } satisfies WebShot;
   });
 
   const probe = Effect.fn("WebBrowser.probe")(
@@ -693,6 +767,7 @@ const make = Effect.gen(function* () {
       (input.action === "type" && input.submit === true);
     yield* act(userId, tab, input);
     let current = yield* page(userId, tabId, input.action === "snapshot" ? (input.offset ?? 0) : 0);
+    if (input.action === "screenshot") return { page: current, shot: yield* shoot(userId, tabId) };
     if (!mayLoad) return { page: current };
     const look = (shown: WebPage) =>
       probe(userId, tabId).pipe(
@@ -787,6 +862,10 @@ const make = Effect.gen(function* () {
             return { page: textPageAt(read, input.offset), via: "firecrawl" as const };
           }
           return yield* inBrowser(userId, { action: "open", url: read.url });
+        case "screenshot": {
+          const opened = yield* inBrowser(userId, { action: "open", url: read.url });
+          return opened.challenge || opened.via ? opened : yield* inBrowser(userId, input);
+        }
         case "back":
           return yield* inBrowser(userId, { action: "snapshot" });
         default:

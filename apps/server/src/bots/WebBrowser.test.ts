@@ -17,6 +17,9 @@ import * as WebBrowser from "./WebBrowser.ts";
 it.effect("browses as the bot's own Camoufox user with the server's key, reusing its tab", () =>
   Effect.gen(function* () {
     const key = "test-camofox-key";
+    const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const steps: string[] = [];
+    let shotDown = false;
     const page = "x".repeat(WebBrowser.WEB_SNAPSHOT_CHARS + 500);
     const tabs = new Map<string, string>();
     const calls: string[] = [];
@@ -43,6 +46,19 @@ it.effect("browses as the bot's own Camoufox user with the server's key, reusing
         return reply(body.macro ? { ok: false, googleBlocked: true } : { ok: true });
       if (url.pathname.endsWith("/snapshot"))
         return reply({ url: "https://page.test/", snapshot: page });
+      if (body.expression?.includes("t3Masked")) {
+        steps.push(body.expression.includes("setProperty") ? "mask" : "unmask");
+        return reply({ ok: true, result: "Order form" });
+      }
+      if (url.pathname.endsWith("/screenshot")) {
+        steps.push("screenshot");
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            shotDown ? Response.json({ error: "x" }, { status: 500 }) : new Response(PNG),
+          ),
+        );
+      }
       if (url.pathname.endsWith("/click"))
         return body.ref === "e9"
           ? reply({ error: "Unknown ref: e9" }, 400)
@@ -93,6 +109,12 @@ it.effect("browses as the bot's own Camoufox user with the server's key, reusing
         .browse(research, { action: "open", url: "file:///etc/passwd" })
         .pipe(Effect.flip);
       assert.include(invalid.message, "http(s) url");
+      const { shot } = yield* web.browse(research, { action: "screenshot" });
+      assert.deepEqual(shot, { png: PNG, text: "Order form" });
+      shotDown = true;
+      yield* web.browse(research, { action: "screenshot" }).pipe(Effect.flip);
+      // The fields are painted over for the picture only, also when it fails.
+      assert.deepEqual(steps, ["mask", "screenshot", "unmask", "mask", "screenshot", "unmask"]);
 
       assert.deepEqual(calls.slice(0, 5), [
         "GET /tabs t3-bot-research ",
