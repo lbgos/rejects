@@ -235,6 +235,10 @@ export interface OrchestratorMcpServiceShape {
    * run can no longer save memory or schedule tasks, so the text cannot become a standing order.
    */
   readonly sealRun: (scope: McpInvocationScope) => Effect.Effect<void, OrchestratorMcpFailure>;
+  /** Whether a schedule the caller's run saves is the user's own. Fails in a sealed run. */
+  readonly schedulesForUser: (
+    scope: McpInvocationScope,
+  ) => Effect.Effect<boolean, OrchestratorMcpFailure>;
   readonly updateMemory: (
     scope: McpInvocationScope,
     change: {
@@ -2413,6 +2417,11 @@ const make = Effect.gen(function* () {
       const { parent } = yield* loadThreadCaller(scope, "tg_read");
       sealedRuns.add(sealKey(parent));
       if (sealedRuns.size > 1000) sealedRuns.delete(sealedRuns.values().next().value!);
+    }),
+    schedulesForUser: Effect.fn("OrchestratorMcpService.schedulesForCaller")(function* (scope) {
+      const { parent } = yield* loadThreadCaller(scope, "scheduling");
+      yield* refuseSealed(parent);
+      return yield* schedulesForUser(parent);
     }),
     updateMemory: Effect.fn("OrchestratorMcpService.updateMemory")(function* (scope, change) {
       const { parent } = yield* loadThreadCaller(scope, "update_memory");

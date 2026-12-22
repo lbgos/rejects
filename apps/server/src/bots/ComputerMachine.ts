@@ -304,6 +304,9 @@ export const act = async (
         await followPopup(page, () => page.keyboard.press(input.text!));
         break;
       case "screenshot": {
+        const text = () => unlessAborted(signal, pageText(page));
+        // The page can change around the picture, so what it showed on either side counts.
+        const before = input.share ? await text() : "";
         const png = await page.screenshot({
           type: "png",
           timeout: ACTION_TIMEOUT_MS,
@@ -320,7 +323,7 @@ export const act = async (
               height: png.readUInt32BE(20),
             },
           },
-          ...(input.share ? { text: await unlessAborted(signal, pageText(page)) } : {}),
+          ...(input.share ? { text: `${before}\n${await text()}` } : {}),
         };
       }
       case "snapshot":

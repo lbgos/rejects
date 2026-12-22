@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - looks for a real Chromium.
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ThreadId } from "@t3tools/contracts";
@@ -12,6 +13,8 @@ import * as Path from "effect/Path";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as NodeChildProcess from "node:child_process";
+import { chromium } from "playwright-core";
 import * as Config from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WebBrowser from "./WebBrowser.ts";
@@ -50,9 +53,11 @@ it.effect("browses as the bot's own Camoufox user with the server's key, reusing
         return reply(body.macro ? { ok: false, googleBlocked: true } : { ok: true });
       if (url.pathname.endsWith("/snapshot"))
         return reply({ url: "https://page.test/", snapshot: page });
-      if (body.expression?.includes("t3Masked")) {
-        steps.push(body.expression.includes("setProperty") ? "mask" : "unmask");
-        return reply({ ok: true, result: "Order form" });
+      if (body.expression?.includes("t3-mask")) {
+        const unmask = body.expression.includes("covered");
+        steps.push(unmask ? "unmask" : "mask");
+        const text = "Order form";
+        return reply({ ok: true, result: unmask ? { covered: true, text } : text });
       }
       if (body.expression === "1") {
         touches++;
@@ -121,7 +126,7 @@ it.effect("browses as the bot's own Camoufox user with the server's key, reusing
         .pipe(Effect.flip);
       assert.include(invalid.message, "http(s) url");
       const { shot } = yield* web.browse(research, { action: "screenshot" });
-      assert.deepEqual(shot, { png: PNG, text: "Order form" });
+      assert.deepEqual(shot, { png: PNG, text: "Order form\nOrder form" });
       shotDown = true;
       yield* web.browse(research, { action: "screenshot" }).pipe(Effect.flip);
       // The fields are painted over for the picture only, also when it fails.
@@ -854,4 +859,104 @@ it.effect(
       );
       assert.equal(read.via, "firecrawl");
     }),
+);
+
+const chromiumPath = NodeChildProcess.spawnSync("which", ["chromium"]).stdout?.toString().trim();
+
+it.live.skipIf(!chromiumPath)(
+  "a picture hides secret fields the page keeps drawing again, in frames and shadow roots too",
+  () =>
+    Effect.gen(function* () {
+      const browser = yield* Effect.acquireRelease(
+        Effect.promise(() => chromium.launch({ executablePath: chromiumPath! })),
+        (open) => Effect.promise(() => open.close()),
+      );
+      const page = yield* Effect.promise(() => browser.newPage());
+      const client = HttpClient.make((request) => {
+        const { pathname } = new URL(request.url);
+        const body =
+          request.body._tag === "Uint8Array"
+            ? (JSON.parse(new TextDecoder().decode(request.body.body)) as { expression?: string })
+            : {};
+        const answer = async () => {
+          if (pathname.endsWith("/evaluate"))
+            return Response.json({ ok: true, result: await page.evaluate(body.expression!) });
+          if (pathname.endsWith("/screenshot")) {
+            await page.evaluate("drawnAgain()");
+            return new Response(new Uint8Array(await page.screenshot()));
+          }
+          return Response.json(
+            pathname.endsWith("/snapshot")
+              ? { url: "https://form.test/", snapshot: "Order" }
+              : { tabs: [{ tabId: "tab-1", listItemId: "bot" }] },
+          );
+        };
+        return Effect.promise(answer).pipe(
+          Effect.map((response) => HttpClientResponse.fromWeb(request, response)),
+        );
+      });
+      const layer = WebBrowser.layer.pipe(
+        Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "web-browser-mask-" })),
+        Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+        Layer.provideMerge(SqlitePersistence.layerMemory),
+        Layer.provideMerge(NodeServices.layer),
+      );
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { stateDir } = yield* Config.ServerConfig;
+        yield* fs.writeFileString(
+          path.join(stateDir, "camofox.json"),
+          JSON.stringify({ url: "http://camofox.test", accessKey: "test-camofox-key" }),
+        );
+        const web = yield* WebBrowser.WebBrowser;
+        // Every place draws its fields anew on a timer. With `renew` the shadow host is new each time.
+        const shoot = Effect.fn("shoot")(function* (secret: string, renew = false) {
+          const fields = (place: string) =>
+            `<input type=password value=${secret}><input autocomplete=one-time-code style="color:red" value=${place}-${secret}>`;
+          yield* Effect.promise(() =>
+            page.goto(
+              `data:text/html,${encodeURIComponent(`<style>#main input { color: green !important; transition: color 1s }</style>
+              <p>Order</p><div id=main></div><div id=host></div><iframe srcdoc="<div id=main></div>"></iframe>
+              <script>
+                let draws = 0;
+                const shadow = () => document.querySelector("#host").shadowRoot;
+                document.querySelector("#host").attachShadow({ mode: "open" });
+                const draw = () => {
+                  if (${renew}) {
+                    const host = document.createElement("div");
+                    host.id = "host";
+                    host.attachShadow({ mode: "open" });
+                    document.querySelector("#host").replaceWith(host);
+                  }
+                  document.querySelector("#main").innerHTML = ${JSON.stringify(fields("page"))};
+                  shadow().innerHTML = ${JSON.stringify(fields("shadow"))};
+                  const inner = document.querySelector("iframe").contentDocument.querySelector("#main");
+                  if (inner) inner.innerHTML = ${JSON.stringify(fields("frame"))};
+                  draws++;
+                };
+                const drawnAgain = () => new Promise((resolve) => {
+                  const from = draws;
+                  const id = setInterval(() => draws > from + 1 && (clearInterval(id), resolve()), 5);
+                });
+                setInterval(draw, 20);
+              </script>`)}`,
+            ),
+          );
+          yield* Effect.promise(() => page.evaluate("drawnAgain()"));
+          return yield* web.browse(ThreadId.make("research"), { action: "screenshot" });
+        });
+        const one = (yield* shoot("hunter2222")).shot!;
+        const two = (yield* shoot("swordfish9")).shot!;
+        assert.isAbove(one.png.length, 1000);
+        assert.isTrue(Buffer.from(one.png).equals(two.png));
+        for (const place of ["page", "shadow", "frame"])
+          assert.include(two.text, `${place}-swordfish9`);
+        // Nothing stays painted, and a field in a root the mask never saw stops the picture.
+        const painted = "document.adoptedStyleSheets.length + shadow().adoptedStyleSheets.length";
+        assert.equal(yield* Effect.promise(() => page.evaluate(painted)), 0);
+        const refused = yield* shoot("hunter2222", true).pipe(Effect.flip);
+        assert.include(refused.message, "was not sent");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped),
 );

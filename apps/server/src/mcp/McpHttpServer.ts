@@ -1518,11 +1518,12 @@ export const layerTools = Layer.mergeAll(
   toolkitRegistration(ComputerShellToolkit, ComputerHandlers.layerShell),
   toolkitRegistration(BridgeReadToolkit, BridgeHandlers.layerRead),
   toolkitRegistration(BridgeOperateToolkit, BridgeHandlers.layerOperate),
+  // One OrchestratorMcpService with the orchestrator tools, so what a run read counts in all of them.
   toolkitRegistration(BotFilesToolkit, BotFilesHandlers.layer).pipe(
     Layer.provide(HtmlRender.layer),
+    Layer.provide(OrchestratorMcpService.layer),
   ),
   toolkitRegistration(ConnectionsToolkit, ConnectionsHandlers.layer),
-  // The same OrchestratorMcpService instance as the orchestrator tools, so a seal set here holds there.
   toolkitRegistration(TelegramDeskToolkit, TelegramDeskHandlers.layer).pipe(
     Layer.provide(OrchestratorMcpService.layer),
   ),

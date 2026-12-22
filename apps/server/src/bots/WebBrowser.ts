@@ -23,7 +23,7 @@ import {
 } from "./challenge.ts";
 import { PAGE_IDLE_MINUTES, pageAwaited } from "./awaitedPage.ts";
 import { slugFor } from "./computer.ts";
-import { PAGE_TEXT, SECRET_FIELDS } from "./secretFields.ts";
+import { MASK_FIELDS, UNMASK_FIELDS } from "./secretFields.ts";
 import { htmlTitle, htmlToText, TRAWL_HTML_CHARS, TRAWL_TIMEOUT } from "./trawl.ts";
 
 /**
@@ -121,7 +121,7 @@ const NO_REFS =
 
 type BrowseVia = "firecrawl" | "solver";
 
-/** A screenshot, and what the page showed as text when it was taken. */
+/** A screenshot, and what the page showed as text right before and after it. */
 interface WebShot {
   readonly png: Uint8Array;
   readonly text: string;
@@ -168,6 +168,7 @@ const Tabs = Schema.Struct({
 const Created = Schema.Struct({ tabId: Schema.String });
 const Navigated = Schema.Struct({ googleBlocked: Schema.optional(Schema.Boolean) });
 const Snapshot = Schema.Struct({ url: Schema.String, snapshot: Schema.String });
+const Unmasked = Schema.Struct({ covered: Schema.Boolean, text: Schema.String });
 const Box = Schema.Struct({ x: Schema.Number, y: Schema.Number, height: Schema.Number });
 const Probed = Schema.Struct({
   result: Schema.Struct({
@@ -302,21 +303,6 @@ const PAGE_PROBE = `({
   loading: !document.querySelector('input[name="cf-turnstile-response"]') &&
     !!document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]'),
 })`;
-/** Paints over the fields through CSSOM, which a page's CSP allows, and answers with its text. */
-const MASK_FIELDS = `(() => {
-  globalThis.t3Masked = [...document.querySelectorAll(${JSON.stringify(SECRET_FIELDS)})].map((field) => {
-    const style = field.style.cssText;
-    for (const name of ["color", "background", "-webkit-text-fill-color"])
-      field.style.setProperty(name, "#f0f", "important");
-    return [field, style];
-  });
-  return ${PAGE_TEXT};
-})()`;
-const UNMASK_FIELDS = `(() => {
-  for (const [field, style] of globalThis.t3Masked ?? []) field.style.cssText = style;
-  delete globalThis.t3Masked;
-  return true;
-})()`;
 const KEEP_EVERY = Duration.minutes(PAGE_IDLE_MINUTES - 2);
 const CHECKBOX_CLICKS = 2;
 const CHECKBOX_SHOWN_POLLS = 3;
@@ -561,12 +547,13 @@ const make = Effect.gen(function* () {
   /** Camoufox has no mask of its own, so secret fields are painted over while it takes the picture. */
   const shoot = Effect.fn("WebBrowser.shoot")(function* (userId: string, tabId: string) {
     const settings = yield* readSettings;
-    const text = yield* evaluate(Schema.String, userId, tabId, MASK_FIELDS);
     const url = new URL(
       `/tabs/${encodeURIComponent(tabId)}/screenshot?userId=${encodeURIComponent(userId)}`,
       settings.url,
     );
-    const png = yield* Effect.gen(function* () {
+    const unmask = evaluate(Unmasked, userId, tabId, UNMASK_FIELDS);
+    const { before, png } = yield* Effect.gen(function* () {
+      const before = yield* evaluate(Schema.String, userId, tabId, MASK_FIELDS);
       const response = yield* http.execute(
         HttpClientRequest.get(url.toString()).pipe(
           HttpClientRequest.bearerToken(settings.accessKey),
@@ -574,14 +561,18 @@ const make = Effect.gen(function* () {
       );
       if (response.status !== 200)
         return yield* failure("The browser could not take a screenshot.");
-      return yield* response.arrayBuffer;
+      return { before, png: yield* response.arrayBuffer };
     }).pipe(
       Effect.timeout("30 seconds"),
-      Effect.ensuring(
-        evaluate(Schema.Unknown, userId, tabId, UNMASK_FIELDS).pipe(Effect.ignore({ log: true })),
-      ),
+      Effect.onError(() => unmask.pipe(Effect.ignore({ log: true }))),
     );
-    return { png: new Uint8Array(png), text } satisfies WebShot;
+    const after = yield* unmask;
+    if (!after.covered)
+      return yield* failure(
+        "The page changed its password or code fields during the picture, so it was not sent. Take it again.",
+      );
+    // The page can change around the picture, so what it showed on either side counts.
+    return { png: new Uint8Array(png), text: `${before}\n${after.text}` } satisfies WebShot;
   });
 
   const probe = Effect.fn("WebBrowser.probe")(

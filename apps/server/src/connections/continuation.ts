@@ -19,7 +19,7 @@ export const continuationText = (title: string, line: string, language: ChatLang
   `[${title}] ${line}\nContinue that task now. Reply with the result for the user and send its gist with notify_user.\n${wakeLanguageLine(language)}`;
 
 /** Whether the user's own message started the run that is active in this chat; unknown counts as no. */
-export const askedInChat = Effect.fn("Continuations.askedInChat")(
+const askedInChat = Effect.fn("Continuations.askedInChat")(
   function* (threads: Threads.ThreadManagementService["Service"], threadId: ThreadId) {
     const runId = (yield* threads.getThreadShell(threadId))?.activeRunId;
     if (!runId) return false;
