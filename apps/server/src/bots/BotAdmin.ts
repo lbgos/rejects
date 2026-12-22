@@ -11,6 +11,7 @@ import {
   type ServerProvider,
   type ThreadId,
   findBotModel,
+  keepBotModelOptions,
   isBotIconName,
   similarBotIcons,
 } from "@t3tools/contracts";
@@ -212,7 +213,7 @@ const make = Effect.gen(function* () {
     const found = findBotModel(providers, cheap ? BOT_CHEAP_MODELS : [BOT_OPUS_MODEL]);
     if (found) return found;
     return yield* invalid(
-      `The ${template} template needs ${cheap ? "DeepSeek V4.1 Flash or GLM" : "Claude Opus 5.5"}, and none is configured here. Models: ${modelsLine(providers).join("; ")}.`,
+      `The ${template} template needs ${cheap ? "DeepSeek V4.1 Flash or GLM" : "Claude Opus 5.6"}, and none is configured here. Models: ${modelsLine(providers).join("; ")}.`,
     );
   });
 
@@ -396,14 +397,11 @@ const make = Effect.gen(function* () {
             modelSelection: bot.modelSelection,
             ...(bot.workerModel ? { workerModel: bot.workerModel } : {}),
           };
-      // The model the bot already runs keeps its options, such as Opus effort.
-      const keep = (picked: ModelSelection) =>
-        [bot.modelSelection, bot.workerModel].find(
-          (own) => own?.instanceId === picked.instanceId && own.model === picked.model,
-        ) ?? picked;
       const models = {
-        modelSelection: keep(resolved.modelSelection),
-        ...(resolved.workerModel ? { workerModel: keep(resolved.workerModel) } : {}),
+        modelSelection: keepBotModelOptions(resolved.modelSelection, bot),
+        ...(resolved.workerModel
+          ? { workerModel: keepBotModelOptions(resolved.workerModel, bot) }
+          : {}),
       };
       const description = input.description ?? bot.description;
       const icon = input.icon === undefined ? bot.icon : yield* iconOf(input.icon);

@@ -21,7 +21,7 @@ const Name = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(60));
 export const BOT_MODEL_TEMPLATES = ["light", "opus", "lead"] as const;
 export const BotModelTemplate = Schema.Literals(BOT_MODEL_TEMPLATES);
 export type BotModelTemplate = typeof BotModelTemplate.Type;
-export const BOT_OPUS_MODEL = "claude-opus-5-5";
+export const BOT_OPUS_MODEL = "claude-opus-5-6";
 export const BOT_CHEAP_MODELS = [
   "deepseek-v4.1-flash",
   "zai-glm-5-3-flash",
@@ -58,24 +58,32 @@ export const findBotModel = (
   }
   return undefined;
 };
-/**
- * A template's models. A bot that already runs the model a template picks keeps its selection,
- * so its options (such as Opus effort) survive a template switch.
- */
+interface BotModels {
+  readonly modelSelection: ModelSelection;
+  readonly workerModel?: ModelSelection | undefined;
+}
+export const isOpusSelection = (selection: ModelSelection | undefined) =>
+  selection?.model.startsWith("claude-opus-") === true;
+/** A model the bot already runs keeps its options. Another Opus takes over its Opus effort. */
+export const keepBotModelOptions = (picked: ModelSelection, current: BotModels): ModelSelection => {
+  const own = [current.modelSelection, current.workerModel];
+  const same = own.find((o) => o?.instanceId === picked.instanceId && o.model === picked.model);
+  if (same) return same;
+  const effort = isOpusSelection(picked)
+    ? own.find(isOpusSelection)?.options?.filter((option) => option.id === "effort")
+    : undefined;
+  return effort?.length ? { ...picked, options: effort } : picked;
+};
+/** A template's models, with the options of the bot that switches to them. */
 export const botTemplateModels = (
   template: BotModelTemplate,
   providers: ReadonlyArray<BotModelSource>,
-  current?: {
-    readonly modelSelection: ModelSelection;
-    readonly workerModel?: ModelSelection | undefined;
-  },
+  current?: BotModels,
 ):
   | { readonly modelSelection: ModelSelection; readonly workerModel?: ModelSelection }
   | undefined => {
   const keep = (picked: ModelSelection | undefined) =>
-    [current?.modelSelection, current?.workerModel].find(
-      (own) => own?.instanceId === picked?.instanceId && own?.model === picked?.model,
-    ) ?? picked;
+    picked && current ? keepBotModelOptions(picked, current) : picked;
   const cheap = keep(findBotModel(providers, BOT_CHEAP_MODELS));
   const opus = keep(findBotModel(providers, [BOT_OPUS_MODEL]));
   if (template === "light") return cheap && { modelSelection: cheap };
