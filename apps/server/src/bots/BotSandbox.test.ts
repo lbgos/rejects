@@ -17,12 +17,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Scope from "effect/Scope";
+import type * as SqlClient from "effect/sql/SqlClient";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as Config from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ModelProxy from "./BotModelProxy.ts";
 import * as Sandbox from "./BotSandbox.ts";
@@ -78,7 +80,11 @@ const withServer = <A, E>(
   body: (server: {
     readonly home: string;
     readonly env: NodeJS.ProcessEnv;
-  }) => Effect.Effect<A, E, Sandbox.BotSandbox | ModelProxy.BotModelProxy | Scope.Scope>,
+  }) => Effect.Effect<
+    A,
+    E,
+    Sandbox.BotSandbox | ModelProxy.BotModelProxy | Scope.Scope | SqlClient.SqlClient
+  >,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -177,7 +183,10 @@ const withServer = <A, E>(
       ),
     );
     return yield* body({ home, env }).pipe(Effect.provide(layer));
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.merge(NodeServices.layer, SqlitePersistence.layerMemory)),
+  );
 
 const launch = (threadId: string, env: NodeJS.ProcessEnv) =>
   Effect.gen(function* () {

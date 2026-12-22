@@ -11,7 +11,9 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Config from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WebBrowser from "./WebBrowser.ts";
 
 it.effect("browses as the bot's own Camoufox user with the server's key, reusing its tab", () =>
@@ -20,6 +22,8 @@ it.effect("browses as the bot's own Camoufox user with the server's key, reusing
     const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
     const steps: string[] = [];
     let shotDown = false;
+    let touched = yield* Deferred.make<void>();
+    let touches = 0;
     const page = "x".repeat(WebBrowser.WEB_SNAPSHOT_CHARS + 500);
     const tabs = new Map<string, string>();
     const calls: string[] = [];
@@ -50,6 +54,12 @@ it.effect("browses as the bot's own Camoufox user with the server's key, reusing
         steps.push(body.expression.includes("setProperty") ? "mask" : "unmask");
         return reply({ ok: true, result: "Order form" });
       }
+      if (body.expression === "1") {
+        touches++;
+        return Deferred.succeed(touched, undefined).pipe(
+          Effect.andThen(reply({ ok: true, result: 1 })),
+        );
+      }
       if (url.pathname.endsWith("/screenshot")) {
         steps.push("screenshot");
         return Effect.succeed(
@@ -72,6 +82,7 @@ it.effect("browses as the bot's own Camoufox user with the server's key, reusing
     const layer = WebBrowser.layer.pipe(
       Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "web-browser-test-" })),
       Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+      Layer.provideMerge(SqlitePersistence.layerMemory),
       Layer.provideMerge(NodeServices.layer),
     );
     yield* Effect.gen(function* () {
@@ -142,6 +153,47 @@ it.effect("browses as the bot's own Camoufox user with the server's key, reusing
       assert.equal(calls.length, before);
       yield* web.search(research, "linux kernel");
       assert.isAbove(calls.length, before);
+
+      // The page the user's one-off schedule waits for is touched before Camoufox would close it.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO scheduled_tasks ${sql.insert({
+        task_id: "submit",
+        title: "Submit",
+        prompt: "Submit the form.",
+        enabled: 1,
+        by_user: 1,
+        schedule_json: '{"type":"once","runAt":"1970-01-01T01:00:00.000Z"}',
+        project_id: "project",
+        thread_id: research,
+        workspace_strategy_json: '{"type":"root"}',
+        model_selection_json: "{}",
+        runtime_mode: "full-access",
+        interaction_mode: "default",
+        created_by: "agent",
+        creation_source: "mcp",
+        created_at: "1970-01-01T00:00:00.000Z",
+        updated_at: "1970-01-01T00:00:00.000Z",
+        next_run_at: "1970-01-01T01:00:00.000Z",
+        last_run_status: "never",
+        run_count: 0,
+      })}`;
+      yield* web.browse(research, { action: "snapshot" });
+      const used = calls.length;
+      for (const _ of [1, 2]) {
+        yield* TestClock.adjust("8 minutes");
+        yield* Deferred.await(touched);
+        touched = yield* Deferred.make<void>();
+      }
+      assert.deepEqual(calls.slice(used), [
+        "GET /tabs t3-bot-research ",
+        "POST /tabs/tab-1/evaluate t3-bot-research ",
+        "GET /tabs t3-bot-research ",
+        "POST /tabs/tab-1/evaluate t3-bot-research ",
+      ]);
+      yield* sql`DELETE FROM scheduled_tasks`;
+      yield* TestClock.adjust("1 hour");
+      yield* web.browse(research, { action: "snapshot" });
+      assert.equal(touches, 2);
     }).pipe(Effect.provide(layer));
   }),
 );
@@ -168,6 +220,7 @@ it.effect("a check that a click brings up at the same address stops the bot", ()
     const layer = WebBrowser.layer.pipe(
       Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "web-browser-test-" })),
       Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+      Layer.provideMerge(SqlitePersistence.layerMemory),
       Layer.provideMerge(NodeServices.layer),
     );
     yield* Effect.gen(function* () {
@@ -240,6 +293,7 @@ it.effect("a click on a Google result opens the address the bot was shown", () =
     const layer = WebBrowser.layer.pipe(
       Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "web-browser-test-" })),
       Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+      Layer.provideMerge(SqlitePersistence.layerMemory),
       Layer.provideMerge(NodeServices.layer),
     );
     yield* Effect.gen(function* () {
@@ -323,6 +377,7 @@ const openBehindWall = (trawlUrl: string | undefined, scrape: () => Response) =>
     const layer = WebBrowser.layer.pipe(
       Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "web-browser-test-" })),
       Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+      Layer.provideMerge(SqlitePersistence.layerMemory),
       Layer.provideMerge(NodeServices.layer),
     );
     return yield* Effect.gen(function* () {
@@ -441,6 +496,7 @@ const openWithCheckbox = (
     const layer = WebBrowser.layer.pipe(
       Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "web-browser-test-" })),
       Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+      Layer.provideMerge(SqlitePersistence.layerMemory),
       Layer.provideMerge(NodeServices.layer),
     );
     return yield* Effect.gen(function* () {
@@ -549,6 +605,7 @@ const withReader = (
   const layer = WebBrowser.layer.pipe(
     Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "web-browser-test-" })),
     Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+    Layer.provideMerge(SqlitePersistence.layerMemory),
     Layer.provideMerge(NodeServices.layer),
   );
   const run = <A, E>(effect: Effect.Effect<A, E, WebBrowser.WebBrowser>) =>

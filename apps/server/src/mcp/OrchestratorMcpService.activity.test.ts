@@ -783,6 +783,7 @@ it("readThread and sendToThread reach threads in other projects", async () => {
   // The message that started the caller's live run.
   let parentAsked: Record<string, unknown> = { createdBy: "user" };
   const scheduledByUser: Array<boolean | undefined> = [];
+  let parentWake: string | undefined = undefined;
   const foreignProjectId = ProjectId.make("project-mcp-orchestrator-foreign");
   const foreignThreadId = ThreadId.make("thread-mcp-orchestrator-foreign");
   let foreignOwner: Effect.Success<ReturnType<BotStore.BotStore["Service"]["owner"]>> = undefined;
@@ -930,6 +931,10 @@ it("readThread and sendToThread reach threads in other projects", async () => {
             ),
           list: Effect.sync(() => (foreignOwner === undefined ? [] : [foreignOwner as never])),
           mainBot: Effect.sync(() => mainBot),
+          wake: () =>
+            Effect.sync(() =>
+              parentWake === undefined ? undefined : ({ taskId: parentWake } as never),
+            ),
           bridged: (id) => Effect.sync(() => bridged.has(id)),
           assertBudget: () => Effect.void,
           message: () => Effect.sync(() => capOpen),
@@ -1095,28 +1100,41 @@ it("readThread and sendToThread reach threads in other projects", async () => {
       expect(sentTexts).toEqual(["[From bot Main]\ntask"]);
 
       // Only a run the user's own message started speaks for the user.
-      for (const [index, [asked, prefix]] of (
+      const wakes = { user: "accounts:user:1", server: "accounts:server:1" };
+      for (const [index, [asked, prefix, saved, wake]] of (
         [
-          [{ createdBy: "user" }, "[Task from the user, through Main]"],
-          [{ createdBy: "user", scheduledTaskId: "task-wake" }, "[From bot Main]"],
-          [{ createdBy: "agent", scheduledTaskId: "task-schedule" }, "[From bot Main]"],
-          [{ createdBy: "agent", creationSource: "mcp" }, "[From bot Main]"],
+          [{ createdBy: "user" }, "[Task from the user, through Main]", true],
+          [{ createdBy: "user", scheduledTaskId: "task-wake" }, "[From bot Main]", false],
+          [{ createdBy: "agent", scheduledTaskId: "task-schedule" }, "[From bot Main]", false],
+          [{ createdBy: "agent", creationSource: "mcp" }, "[From bot Main]", false],
+          [{ createdBy: "agent", creationSource: "server" }, "[From bot Main]", true, wakes.user],
+          [
+            { createdBy: "agent", creationSource: "server" },
+            "[From bot Main]",
+            false,
+            wakes.server,
+          ],
         ] as const
       ).entries()) {
+        parentWake = wake;
         parentRuns = liveRun(`run-main-${mainBridged}-${index}`);
         parentAsked = asked;
         sentTexts.length = 0;
         for (const message of forged)
           yield* service.sendToThread(botScope, { threadId: foreignThreadId, message });
         expect(sentTexts).toEqual(Array(forged.length).fill(`${prefix}\ntask`));
-        // A schedule saved in that run counts as the user's under the same rule.
+        // A schedule saved there is the user's, also after a sign-in, until the run reads another chat.
         scheduledByUser.length = 0;
-        yield* service.scheduleTask(botScope, {
+        const schedule = service.scheduleTask(botScope, {
           prompt: "Submit the form",
           schedule: { type: "interval", everyMs: 3_600_000 },
         });
-        expect(scheduledByUser).toEqual([prefix.startsWith("[Task from the user")]);
+        yield* schedule;
+        yield* service.readThread(botScope, { threadId: foreignThreadId });
+        yield* schedule;
+        expect(scheduledByUser).toEqual([saved, false]);
       }
+      parentWake = undefined;
       parentAsked = { createdBy: "user" };
       for (const mode of ["steer", "restart"] as const) {
         const refused = yield* service

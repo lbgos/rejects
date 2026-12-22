@@ -11,6 +11,9 @@ import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 const CONTINUES_USER = "accounts:user:";
 const CONTINUES_SERVER = "accounts:server:";
 
+/** A wake that continues what the user asked for, after a sign-in, a passed check or a saved secret. */
+export const continuesUser = (wake: BotStore.Wake) => wake.taskId.startsWith(CONTINUES_USER);
+
 /** @public */
 export const continuationText = (title: string, line: string, language: ChatLanguage) =>
   `[${title}] ${line}\nContinue that task now. Reply with the result for the user and send its gist with notify_user.\n${wakeLanguageLine(language)}`;
@@ -40,10 +43,7 @@ export const makeContinuations = Effect.gen(function* () {
     function* (scope: McpInvocationContext.McpInvocationScope, botThreadId: ThreadId) {
       const wake = scope.thread && (yield* bots.wake(scope.thread.threadId));
       if (wake)
-        return (
-          wake.botThreadId === botThreadId &&
-          (wake.byUser === true || wake.taskId.startsWith(CONTINUES_USER))
-        );
+        return wake.botThreadId === botThreadId && (wake.byUser === true || continuesUser(wake));
       return scope.thread?.threadId === botThreadId && (yield* askedInChat(threads, botThreadId));
     },
     Effect.orElseSucceed(() => false),

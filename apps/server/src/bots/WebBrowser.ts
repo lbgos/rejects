@@ -4,12 +4,14 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FiberMap from "effect/FiberMap";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Config from "../config.ts";
 import type { AccountAction } from "../vault/Vault.ts";
@@ -19,6 +21,7 @@ import {
   CHALLENGE_POLLS,
   classifyChallenge,
 } from "./challenge.ts";
+import { PAGE_IDLE_MINUTES, pageAwaited } from "./awaitedPage.ts";
 import { slugFor } from "./computer.ts";
 import { PAGE_TEXT, SECRET_FIELDS } from "./secretFields.ts";
 import { htmlTitle, htmlToText, TRAWL_HTML_CHARS, TRAWL_TIMEOUT } from "./trawl.ts";
@@ -314,6 +317,7 @@ const UNMASK_FIELDS = `(() => {
   delete globalThis.t3Masked;
   return true;
 })()`;
+const KEEP_EVERY = Duration.minutes(PAGE_IDLE_MINUTES - 2);
 const CHECKBOX_CLICKS = 2;
 const CHECKBOX_SHOWN_POLLS = 3;
 
@@ -813,6 +817,34 @@ const make = Effect.gen(function* () {
     return { page: current, challenge };
   });
 
+  /** Counts as use for Camoufox and leaves the page alone. False when the tab is gone. */
+  const touch = Effect.fn("WebBrowser.touch")(
+    function* (userId: string) {
+      const { tabs } = yield* call(Tabs, "GET", `/tabs?userId=${encodeURIComponent(userId)}`);
+      const open = tabs.find((tab) => tab.listItemId === TAB);
+      if (open) yield* evaluate(Schema.Unknown, userId, open.tabId, "1");
+      return open !== undefined;
+    },
+    Effect.orElseSucceed(() => true),
+  );
+  const keepers = yield* FiberMap.make<ThreadId, void>();
+  const forkKeeper = yield* FiberMap.runtime(keepers)<SqlClient.SqlClient>();
+  /** Camoufox closes idle tabs itself, so an awaited page is touched shortly before that. */
+  const keepAwaited = (botThreadId: ThreadId) =>
+    Effect.sync(() => {
+      forkKeeper(
+        botThreadId,
+        Effect.sleep(KEEP_EVERY).pipe(
+          Effect.andThen(pageAwaited(botThreadId)),
+          Effect.flatMap((awaited) =>
+            awaited ? touch(userFor(botThreadId)) : Effect.succeed(false),
+          ),
+          Effect.repeat({ while: (kept) => kept }),
+          Effect.asVoid,
+        ),
+      );
+    });
+
   const mapFailure = Effect.mapError((error: unknown) =>
     isMcpFailure(error) ? error : failure("The browser is unavailable."),
   );
@@ -839,40 +871,44 @@ const make = Effect.gen(function* () {
         });
       return yield* page(userId, tabId);
     }, mapFailure),
-    browse: Effect.fn("WebBrowser.browse")(function* (botThreadId, input) {
-      const problem = webInputProblem(input);
-      if (problem) return yield* failure(problem);
-      yield* allowed(botThreadId);
-      const userId = userFor(botThreadId);
-      const read = textPages.get(userId);
-      textPages.delete(userId);
-      // Signed-in pages never reach Firecrawl: account calls run in the vault's browser.
-      if (input.action === "open" && input.url && input.account === undefined) {
-        const text = yield* viaFirecrawl(userId, input.url);
-        if (text) {
-          textPages.set(userId, text);
-          return { page: textPageAt(text, 0), via: "firecrawl" as const };
-        }
-      }
-      if (read === undefined || input.action === "open") return yield* inBrowser(userId, input);
-      switch (input.action) {
-        case "snapshot":
-          if (input.offset) {
-            textPages.set(userId, read);
-            return { page: textPageAt(read, input.offset), via: "firecrawl" as const };
+    browse: Effect.fn("WebBrowser.browse")(
+      function* (botThreadId, input) {
+        const problem = webInputProblem(input);
+        if (problem) return yield* failure(problem);
+        yield* allowed(botThreadId);
+        const userId = userFor(botThreadId);
+        const read = textPages.get(userId);
+        textPages.delete(userId);
+        // Signed-in pages never reach Firecrawl: account calls run in the vault's browser.
+        if (input.action === "open" && input.url && input.account === undefined) {
+          const text = yield* viaFirecrawl(userId, input.url);
+          if (text) {
+            textPages.set(userId, text);
+            return { page: textPageAt(text, 0), via: "firecrawl" as const };
           }
-          return yield* inBrowser(userId, { action: "open", url: read.url });
-        case "screenshot": {
-          const opened = yield* inBrowser(userId, { action: "open", url: read.url });
-          return opened.challenge || opened.via ? opened : yield* inBrowser(userId, input);
         }
-        case "back":
-          return yield* inBrowser(userId, { action: "snapshot" });
-        default:
-          textPages.set(userId, read);
-          return yield* failure(NO_REFS);
-      }
-    }, mapFailure),
+        if (read === undefined || input.action === "open") return yield* inBrowser(userId, input);
+        switch (input.action) {
+          case "snapshot":
+            if (input.offset) {
+              textPages.set(userId, read);
+              return { page: textPageAt(read, input.offset), via: "firecrawl" as const };
+            }
+            return yield* inBrowser(userId, { action: "open", url: read.url });
+          case "screenshot": {
+            const opened = yield* inBrowser(userId, { action: "open", url: read.url });
+            return opened.challenge || opened.via ? opened : yield* inBrowser(userId, input);
+          }
+          case "back":
+            return yield* inBrowser(userId, { action: "snapshot" });
+          default:
+            textPages.set(userId, read);
+            return yield* failure(NO_REFS);
+        }
+      },
+      (browsed, botThreadId) => Effect.ensuring(browsed, keepAwaited(botThreadId)),
+      mapFailure,
+    ),
     forget: (botThreadId) => Effect.sync(() => void textPages.delete(userFor(botThreadId))),
   });
 });

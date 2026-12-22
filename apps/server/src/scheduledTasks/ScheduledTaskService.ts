@@ -1194,7 +1194,10 @@ export const layer = Layer.effect(
             initialMessage: {
               messageId,
               scheduledTaskId: active.id,
-              text: wakeMessage(active.title, prompt, language, byUser),
+              text: wakeMessage(active.title, prompt, language, {
+                byUser,
+                once: active.schedule.type === "once",
+              }),
               attachments: [],
             },
             createdBy: active.createdBy,

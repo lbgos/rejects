@@ -1,6 +1,7 @@
 import { providerConstraints } from "../provider/delegationConstraints.ts";
 import * as BotMemoryStore from "../bots/BotMemoryStore.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import { continuesUser } from "../connections/continuation.ts";
 import { readableByPeers, sealedBy } from "../bots/sealed.ts";
 import { STEWARD_THREAD_ID } from "../bots/steward.ts";
 import * as BotNotifications from "../bots/BotNotifications.ts";
@@ -1442,6 +1443,17 @@ const make = Effect.gen(function* () {
     return asked?.createdBy === "user" && asked.scheduledTaskId === undefined;
   });
 
+  /** Whether a schedule saved in this run is the user's own. */
+  const schedulesForUser = Effect.fn("OrchestratorMcpService.schedulesForUser")(function* (
+    parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+  ) {
+    if (yield* startedByUser(parent)) return true;
+    const run = ThreadManagementService.latestActiveRun(parent);
+    if (run === undefined || runsThatReadAcross.has(runKey(parent.thread.id, run.id))) return false;
+    const wake = Option.isSome(bots) ? yield* bots.value.wake(parent.thread.id) : undefined;
+    return wake !== undefined && continuesUser(wake);
+  });
+
   const lastReaction = new Map<string, string>();
   const loadThreadCaller = Effect.fn("OrchestratorMcpService.loadThreadCaller")(function* (
     scope: McpInvocationScope,
@@ -2673,7 +2685,7 @@ const make = Effect.gen(function* () {
               }),
             }),
       };
-      const byUser = parent !== undefined && (yield* startedByUser(parent));
+      const byUser = parent !== undefined && (yield* schedulesForUser(parent));
       const { task } = yield* scheduledTasks
         .upsert(upsertInput, { byUser })
         .pipe(
@@ -2793,7 +2805,7 @@ const make = Effect.gen(function* () {
           createdBy: existing.createdBy,
           creationSource: existing.creationSource,
         };
-        const byUser = parent !== undefined && (yield* startedByUser(parent));
+        const byUser = parent !== undefined && (yield* schedulesForUser(parent));
         const { task } = yield* scheduledTasks
           .upsert(upsertInput, { byUser })
           .pipe(
