@@ -5,6 +5,7 @@ import {
   type BotModelTemplate,
   botTemplateModels,
   DEFAULT_BOT_DAILY_TOKEN_CAP,
+  isOpusSelection,
   LOCAL_NETWORK_MAX_ENTRIES,
   parseLocalNetworkEntry,
   ProviderInstanceId,
@@ -289,13 +290,21 @@ export function BotDialog({
     (bot?.starters ?? initial?.starters ?? []).join("\n"),
   );
   const [musicSkill, setMusicSkill] = useState(bot?.skills?.includes("music") ?? false);
-  const [selectedModel, setModel] = useState(bot?.modelSelection);
+  // An Opus template bot moves to the template's current Opus when it is saved.
+  const [selectedModel, setModel] = useState(
+    bot?.modelTemplate === "opus" && isOpusSelection(bot.modelSelection)
+      ? undefined
+      : bot?.modelSelection,
+  );
   const [selectedWorker, setWorker] = useState(bot?.workerModel);
   const [modelTemplate, setModelTemplate] = useState<BotModelTemplate | "custom">(
     bot ? (bot.modelTemplate ?? "custom") : "light",
   );
   const templateModels =
-    modelTemplate === "custom" ? undefined : botTemplateModels(modelTemplate, allProviders, bot);
+    modelTemplate === "custom"
+      ? undefined
+      : (botTemplateModels(modelTemplate, allProviders, bot) ??
+        (modelTemplate === bot?.modelTemplate ? bot : undefined));
   const [capText, setCapText] = useState(
     formatTokens(bot?.dailyTokenCap ?? DEFAULT_BOT_DAILY_TOKEN_CAP),
   );

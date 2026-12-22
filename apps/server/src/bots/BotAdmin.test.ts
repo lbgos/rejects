@@ -21,7 +21,7 @@ import * as BotService from "./BotService.ts";
 import * as BotStore from "./BotStore.ts";
 
 const MAIN = ThreadId.make("main");
-const CATALOG = ["claude-opus-5-5", "claude-sonnet-5-5"];
+const CATALOG = ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5"];
 
 const provider = (
   id: string,
@@ -158,13 +158,13 @@ it.effect("creates each template on the models this server serves", () => {
           },
           {
             template: "opus",
-            model: "claudeAgent/claude-opus-5-5",
+            model: "claudeAgent/claude-opus-5-6",
             worker: undefined,
             cap: DEFAULT_BOT_DAILY_TOKEN_CAP,
           },
           {
             template: "lead",
-            model: "claudeAgent/claude-opus-5-5",
+            model: "claudeAgent/claude-opus-5-6",
             worker: "claudeDeepseek/deepseek-v4.1-flash",
             cap: DEFAULT_BOT_DAILY_TOKEN_CAP,
           },
@@ -202,7 +202,7 @@ it.effect("refuses other bots, unknown models, Codex unasked and missing templat
     );
     assert.match(
       yield* run(failure(create({ model: { instanceId: "claudeAgent", model: "gpt-9" } }))),
-      /"claudeAgent" has no model "gpt-9"\. It has: claude-opus-5-5/,
+      /"claudeAgent" has no model "gpt-9"\. It has: claude-opus-5-6/,
     );
     assert.match(
       yield* run(failure(create({ model: { instanceId: "codex", model: "gpt-6.1-sol" } }))),
@@ -277,7 +277,7 @@ it.effect("updates only what is given, by the bot's name", () => {
       );
       assert.deepEqual(
         [lead?.modelTemplate, lead?.modelSelection.model, lead?.workerModel?.model],
-        ["lead", "claude-opus-5-5", "deepseek-v4.1-flash"],
+        ["lead", "claude-opus-5-6", "deepseek-v4.1-flash"],
       );
       assert.deepEqual(
         [sonnet?.modelTemplate, sonnet?.modelSelection.model, sonnet?.workerModel?.model],
@@ -302,7 +302,7 @@ it.effect("updates only what is given, by the bot's name", () => {
   );
 });
 
-it.effect("a template switch keeps the options of the model the bot already runs", () => {
+it.effect("a template save moves an older Opus to the current one and keeps its effort", () => {
   const { world, run } = setup();
   const opus = {
     instanceId: ProviderInstanceId.make("claudeAgent"),
@@ -313,6 +313,7 @@ it.effect("a template switch keeps the options of the model the bot already runs
     name: "Deep",
     persona: "Books.",
     modelSelection: opus,
+    modelTemplate: "opus",
     dailyTokenCap: 1_000_000,
     threadId: ThreadId.make("deep"),
     projectId: ProjectId.make("bots"),
@@ -324,6 +325,8 @@ it.effect("a template switch keeps the options of the model the bot already runs
   return run(
     Effect.gen(function* () {
       const service = yield* admin;
+      yield* service.update(MAIN, { bot: "Deep", job: "Films." }, false);
+      yield* service.update(MAIN, { bot: "Deep", template: "opus" }, false);
       yield* service.update(MAIN, { bot: "Deep", template: "lead" }, false);
       yield* service.update(
         MAIN,
@@ -333,10 +336,13 @@ it.effect("a template switch keeps the options of the model the bot already runs
         },
         false,
       );
-      const [lead, sonnet] = world.updated;
+      const [edited, saved, lead, sonnet] = world.updated;
+      const current = { ...opus, model: "claude-opus-5-6" };
+      assert.deepEqual([edited?.modelTemplate, edited?.modelSelection], ["opus", opus]);
+      assert.deepEqual([saved?.modelTemplate, saved?.modelSelection], ["opus", current]);
       assert.deepEqual(
         [lead?.modelTemplate, lead?.modelSelection, lead?.workerModel?.model],
-        ["lead", opus, "deepseek-v4.1-flash"],
+        ["lead", current, "deepseek-v4.1-flash"],
       );
       assert.deepEqual(sonnet?.modelSelection, {
         instanceId: ProviderInstanceId.make("claudeAgent"),

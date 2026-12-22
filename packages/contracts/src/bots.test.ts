@@ -144,12 +144,12 @@ it("a template keeps the options of the models the bot already runs", () => {
     models: [{ slug, isCustom: true }],
   });
   const providers = [
-    source("claudeAgent", "claude-opus-5-5"),
+    source("claudeAgent", "claude-opus-5-6"),
     source("claudeDeepseek", "deepseek-v4.1-flash"),
   ];
   const opus = {
     instanceId: ProviderInstanceId.make("claudeAgent"),
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     options: [{ id: "effort", value: "high" }],
   };
   const worker = {
@@ -159,6 +159,14 @@ it("a template keeps the options of the models the bot already runs", () => {
   assert.deepEqual(botTemplateModels("lead", providers, { modelSelection: opus }), {
     modelSelection: opus,
     workerModel: worker,
+  });
+  const previous = {
+    ...opus,
+    model: "claude-opus-5-5",
+    options: [...opus.options, { id: "fastMode", value: true }],
+  };
+  assert.deepEqual(botTemplateModels("opus", providers, { modelSelection: previous }), {
+    modelSelection: opus,
   });
   assert.deepEqual(botTemplateModels("lead", providers), {
     modelSelection: { instanceId: opus.instanceId, model: opus.model },
