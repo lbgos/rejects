@@ -18,6 +18,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { continuesUser } from "../connections/continuation.ts";
 import * as Providers from "../provider/ProviderRegistry.ts";
 import * as Tasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as BotService from "./BotService.ts";
@@ -121,10 +122,13 @@ export class BotAdmin extends Context.Service<
     readonly create: (
       caller: ThreadId,
       input: BotAdminCreateInput,
+      /** The schedules saved here are the user's own: `OrchestratorMcpService.schedulesForUser`. */
+      byUser: boolean,
     ) => Effect.Effect<BotAdminSaved, OrchestratorMcpFailure>;
     readonly update: (
       caller: ThreadId,
       input: BotAdminUpdateInput,
+      byUser: boolean,
     ) => Effect.Effect<BotAdminSaved, OrchestratorMcpFailure>;
   }
 >()("t3/bots/BotAdmin") {}
@@ -139,7 +143,10 @@ const make = Effect.gen(function* () {
 
   const callerMain = Effect.fn("BotAdmin.callerMain")(function* (caller: ThreadId) {
     const mainId = yield* bots.mainBot;
-    if (mainId === undefined || mainId !== caller)
+    // After a sign-in the user's request goes on in a wake. Main's other wakes stay refused.
+    const wake = yield* bots.wake(caller);
+    const chat = wake && continuesUser(wake) ? wake.botThreadId : caller;
+    if (mainId === undefined || mainId !== chat)
       return yield* new OrchestratorMcpFailure({
         code: "capability_denied",
         message: "Only the main bot creates and changes bots.",
@@ -228,6 +235,7 @@ const make = Effect.gen(function* () {
     bot: BotRecord,
     schedules: ReadonlyArray<typeof ScheduleInput.Type>,
     remove: ReadonlyArray<string>,
+    byUser: boolean,
   ) {
     for (const entry of schedules)
       if (entry.schedule.type === "interval" && entry.schedule.everyMs < 300_000)
@@ -244,21 +252,24 @@ const make = Effect.gen(function* () {
     for (const entry of schedules) {
       const id = existing.find((t) => same(t.title, entry.title))?.id;
       yield* tasks
-        .upsert({
-          ...(id === undefined ? {} : { id }),
-          title: entry.title.trim(),
-          prompt: entry.prompt.trim(),
-          enabled: entry.enabled ?? true,
-          schedule: entry.schedule,
-          projectId: bot.projectId,
-          threadId: bot.threadId,
-          workspaceStrategy: { type: "root" },
-          modelSelection: bot.modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          createdBy: "agent",
-          creationSource: "mcp",
-        })
+        .upsert(
+          {
+            ...(id === undefined ? {} : { id }),
+            title: entry.title.trim(),
+            prompt: entry.prompt.trim(),
+            enabled: entry.enabled ?? true,
+            schedule: entry.schedule,
+            projectId: bot.projectId,
+            threadId: bot.threadId,
+            workspaceStrategy: { type: "root" },
+            modelSelection: bot.modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+          { byUser },
+        )
         .pipe(
           Effect.mapError((e) => invalid(`Could not save schedule "${entry.title}": ${e.message}`)),
         );
@@ -312,7 +323,7 @@ const make = Effect.gen(function* () {
       };
     }),
 
-    create: Effect.fn("BotAdmin.create")(function* (caller, input) {
+    create: Effect.fn("BotAdmin.create")(function* (caller, input, byUser) {
       yield* callerMain(caller);
       const icon = input.icon === undefined ? undefined : yield* iconOf(input.icon);
       const models = yield* resolveModels({
@@ -335,7 +346,7 @@ const make = Effect.gen(function* () {
           dailyTokenCap: input.dailyTokenCap ?? DEFAULT_BOT_DAILY_TOKEN_CAP,
         })
         .pipe(Effect.mapError(serviceError(input.name)));
-      const schedules = yield* applySchedules(bot, input.schedules ?? [], []);
+      const schedules = yield* applySchedules(bot, input.schedules ?? [], [], byUser);
       return saved(
         bot,
         schedules,
@@ -343,7 +354,7 @@ const make = Effect.gen(function* () {
       );
     }),
 
-    update: Effect.fn("BotAdmin.update")(function* (caller, input) {
+    update: Effect.fn("BotAdmin.update")(function* (caller, input, byUser) {
       yield* callerMain(caller);
       const wanted = input.bot.trim().toLowerCase();
       // Main never changes a standalone bot: its job is the user's alone.
@@ -416,6 +427,7 @@ const make = Effect.gen(function* () {
         next,
         input.schedules ?? [],
         input.removeSchedules ?? [],
+        byUser,
       );
       return saved(next, schedules, "Saved. Say in one line what changed.");
     }),

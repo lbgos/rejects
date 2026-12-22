@@ -1,6 +1,7 @@
 import { providerConstraints } from "../provider/delegationConstraints.ts";
 import * as BotMemoryStore from "../bots/BotMemoryStore.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import { continuesUser } from "../connections/continuation.ts";
 import { readableByPeers, sealedBy } from "../bots/sealed.ts";
 import { STEWARD_THREAD_ID } from "../bots/steward.ts";
 import * as BotNotifications from "../bots/BotNotifications.ts";
@@ -234,6 +235,10 @@ export interface OrchestratorMcpServiceShape {
    * run can no longer save memory or schedule tasks, so the text cannot become a standing order.
    */
   readonly sealRun: (scope: McpInvocationScope) => Effect.Effect<void, OrchestratorMcpFailure>;
+  /** Whether a schedule the caller's run saves is the user's own. Fails in a sealed run. */
+  readonly schedulesForUser: (
+    scope: McpInvocationScope,
+  ) => Effect.Effect<boolean, OrchestratorMcpFailure>;
   readonly updateMemory: (
     scope: McpInvocationScope,
     change: {
@@ -1442,6 +1447,17 @@ const make = Effect.gen(function* () {
     return asked?.createdBy === "user" && asked.scheduledTaskId === undefined;
   });
 
+  /** Whether a schedule saved in this run is the user's own. */
+  const schedulesForUser = Effect.fn("OrchestratorMcpService.schedulesForUser")(function* (
+    parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+  ) {
+    if (yield* startedByUser(parent)) return true;
+    const run = ThreadManagementService.latestActiveRun(parent);
+    if (run === undefined || runsThatReadAcross.has(runKey(parent.thread.id, run.id))) return false;
+    const wake = Option.isSome(bots) ? yield* bots.value.wake(parent.thread.id) : undefined;
+    return wake !== undefined && continuesUser(wake);
+  });
+
   const lastReaction = new Map<string, string>();
   const loadThreadCaller = Effect.fn("OrchestratorMcpService.loadThreadCaller")(function* (
     scope: McpInvocationScope,
@@ -2402,6 +2418,11 @@ const make = Effect.gen(function* () {
       sealedRuns.add(sealKey(parent));
       if (sealedRuns.size > 1000) sealedRuns.delete(sealedRuns.values().next().value!);
     }),
+    schedulesForUser: Effect.fn("OrchestratorMcpService.schedulesForCaller")(function* (scope) {
+      const { parent } = yield* loadThreadCaller(scope, "scheduling");
+      yield* refuseSealed(parent);
+      return yield* schedulesForUser(parent);
+    }),
     updateMemory: Effect.fn("OrchestratorMcpService.updateMemory")(function* (scope, change) {
       const { parent } = yield* loadThreadCaller(scope, "update_memory");
       yield* refuseSealed(parent);
@@ -2673,8 +2694,9 @@ const make = Effect.gen(function* () {
               }),
             }),
       };
+      const byUser = parent !== undefined && (yield* schedulesForUser(parent));
       const { task } = yield* scheduledTasks
-        .upsert(upsertInput)
+        .upsert(upsertInput, { byUser })
         .pipe(
           Effect.mapError((error) =>
             failure("orchestration_error", `Could not schedule task: ${error.message}`),
@@ -2792,8 +2814,9 @@ const make = Effect.gen(function* () {
           createdBy: existing.createdBy,
           creationSource: existing.creationSource,
         };
+        const byUser = parent !== undefined && (yield* schedulesForUser(parent));
         const { task } = yield* scheduledTasks
-          .upsert(upsertInput)
+          .upsert(upsertInput, { byUser })
           .pipe(
             Effect.mapError((error) =>
               failure("orchestration_error", `Could not update scheduled task: ${error.message}`),

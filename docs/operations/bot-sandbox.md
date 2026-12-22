@@ -93,7 +93,7 @@ The server checks the rule before every launch: a process in the cgroup must fai
 With the sandbox on, each bot's computer runs on this instance, and the SSH settings in `bot-computer.json` are ignored. `{ "enabled": true }` turns it on; `chromium` names another browser binary.
 
 - Shell commands run in the bot's sandbox, in its workspace. `share_file` and the files the main bot hands over go through the same sandbox, so a link the bot planted cannot reach outside it. Files the user attached in this thread are at the paths the prompt names, read-only; other threads' files are absent.
-- The browser is a headless Chromium per bot, in its own sandbox, with its profile in `<stateDir>/sandbox/<bot>/browser`. The server drives it over a CDP pipe, so no port exists. The profile is mounted only into that browser's sandbox; the bot's own shell cannot read its cookies. A browser idle for 10 minutes is closed; its profile stays.
+- The browser is a headless Chromium per bot, in its own sandbox, with its profile in `<stateDir>/sandbox/<bot>/browser`. The server drives it over a CDP pipe, so no port exists. The profile is mounted only into that browser's sandbox; the bot's own shell cannot read its cookies. A browser idle for 10 minutes is closed; its profile stays. It stays open while a one-off schedule the user asked for is due for that bot within 2 hours, so the wake can finish a page the bot filled in.
 - Desktop actions and the user's takeover act on that page through the same pipe. There is no X display, so GUI apps a shell starts have nowhere to draw.
 
 Account logins (kept sign-ins and `request_login` sessions) stay in the vault and its account browsers and are never mounted into a bot; see [vault.md](vault.md).

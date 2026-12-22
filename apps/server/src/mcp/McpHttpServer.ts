@@ -32,6 +32,7 @@ import * as Media from "../video/Media.ts";
 import * as BotSkillsHandlers from "./toolkits/botSkills/handlers.ts";
 import { BotSkillsToolkit } from "./toolkits/botSkills/tools.ts";
 import * as BotComputer from "../bots/BotComputer.ts";
+import * as BotFiles from "../bots/BotFiles.ts";
 import * as BotRecordings from "../bots/BotRecordings.ts";
 import * as Accounts from "../connections/Accounts.ts";
 import * as BotSecrets from "../secrets/BotSecrets.ts";
@@ -1005,6 +1006,7 @@ const registerComputerBrowser = Effect.fn("McpHttpServer.registerComputerBrowser
   const secrets = yield* BotSecrets.BotSecrets;
   const recordings = yield* BotRecordings.BotRecordings;
   const accounts = yield* Accounts.Accounts;
+  const files = yield* BotFiles.BotFiles;
   const built = yield* decodeAsAdvertised(ComputerBrowserToolkit);
   yield* registerImageTool(
     ComputerBrowserTool,
@@ -1019,6 +1021,7 @@ const registerComputerBrowser = Effect.fn("McpHttpServer.registerComputerBrowser
         Effect.provideService(BotSecrets.BotSecrets, secrets),
         Effect.provideService(BotRecordings.BotRecordings, recordings),
         Effect.provideService(Accounts.Accounts, accounts),
+        Effect.provideService(BotFiles.BotFiles, files),
       ),
     "computer",
     (error) => (isOrchestratorMcpFailure(error) ? error.message : "Computer action failed."),
@@ -1515,11 +1518,12 @@ export const layerTools = Layer.mergeAll(
   toolkitRegistration(ComputerShellToolkit, ComputerHandlers.layerShell),
   toolkitRegistration(BridgeReadToolkit, BridgeHandlers.layerRead),
   toolkitRegistration(BridgeOperateToolkit, BridgeHandlers.layerOperate),
+  // One OrchestratorMcpService with the orchestrator tools, so what a run read counts in all of them.
   toolkitRegistration(BotFilesToolkit, BotFilesHandlers.layer).pipe(
     Layer.provide(HtmlRender.layer),
+    Layer.provide(OrchestratorMcpService.layer),
   ),
   toolkitRegistration(ConnectionsToolkit, ConnectionsHandlers.layer),
-  // The same OrchestratorMcpService instance as the orchestrator tools, so a seal set here holds there.
   toolkitRegistration(TelegramDeskToolkit, TelegramDeskHandlers.layer).pipe(
     Layer.provide(OrchestratorMcpService.layer),
   ),

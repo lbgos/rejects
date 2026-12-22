@@ -1,6 +1,8 @@
 import { OrchestratorMcpFailure, siteOf } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as BotFiles from "../../../bots/BotFiles.ts";
 import { challengeStop } from "../../../bots/challenge.ts";
+import { SHARED_SECRET } from "../../../bots/computer.ts";
 import * as WebBrowser from "../../../bots/WebBrowser.ts";
 import * as Accounts from "../../../connections/Accounts.ts";
 import * as BotSecrets from "../../../secrets/BotSecrets.ts";
@@ -21,7 +23,7 @@ const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 
 type Input = typeof WebBrowser.WebBrowseInput.Type;
-const acting = (input: Input) => input.action !== "snapshot";
+const acting = (input: Input) => input.action !== "snapshot" && input.action !== "screenshot";
 const describe = (input: Input) =>
   input.action === "type"
     ? `${input.secretRef === undefined ? `"${input.text ?? ""}"` : `secret ${input.secretRef}`} into ${input.ref}${input.submit ? " + Enter" : ""}`
@@ -126,8 +128,8 @@ export const layer = Access.toLayer(WebToolkit, {
         yield* web.forget(bot);
         return yield* browseAccount(input, input.account);
       }
-      const { redact, fail, record } = yield* botActs("web");
-      const { page, challenge, via } = yield* web
+      const { scope, redact, fail, record } = yield* botActs("web");
+      const { page, challenge, via, shot } = yield* web
         .browse(bot, input)
         .pipe(Effect.mapError((error) => fail(error.message, error.code)));
       if (acting(input))
@@ -142,7 +144,14 @@ export const layer = Access.toLayer(WebToolkit, {
           challengeStop(challenge.label, siteOf(page.url) ?? page.url, false),
           "capability_denied",
         );
-      return redactPage(page, redact);
+      if (input.action !== "screenshot") return redactPage(page, redact);
+      if (shot === undefined) return yield* fail("The browser took no screenshot of this page.");
+      const text = `${shot.text}\n${page.snapshot}`;
+      if (redact(text) !== text) return yield* fail(SHARED_SECRET);
+      const note = yield* (yield* BotFiles.BotFiles)
+        .shareScreenshot(bot, scope.thread.threadId, { png: shot.png, caption: input.text })
+        .pipe(Effect.mapError((error) => fail(error.message)));
+      return { ...redactPage(page, redact), note };
     }),
   ),
   request_login: Access.actsAsCaller((input) =>

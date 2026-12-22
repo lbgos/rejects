@@ -4,12 +4,14 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FiberMap from "effect/FiberMap";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import * as Config from "../config.ts";
 import type { AccountAction } from "../vault/Vault.ts";
@@ -19,7 +21,9 @@ import {
   CHALLENGE_POLLS,
   classifyChallenge,
 } from "./challenge.ts";
+import { PAGE_IDLE_MINUTES, pageAwaited } from "./awaitedPage.ts";
 import { slugFor } from "./computer.ts";
+import { MASK_FIELDS, UNMASK_FIELDS } from "./secretFields.ts";
 import { htmlTitle, htmlToText, TRAWL_HTML_CHARS, TRAWL_TIMEOUT } from "./trawl.ts";
 
 /**
@@ -52,7 +56,16 @@ const Scraped = Schema.Struct({
   statusCode: Schema.Number,
 });
 
-const WEB_ACTIONS = ["open", "snapshot", "click", "type", "press", "scroll", "back"] as const;
+const WEB_ACTIONS = [
+  "open",
+  "snapshot",
+  "click",
+  "type",
+  "press",
+  "scroll",
+  "back",
+  "screenshot",
+] as const;
 export const WebBrowseInput = Schema.Struct({
   action: Schema.Literals(WEB_ACTIONS),
   url: Schema.optional(Schema.String),
@@ -108,6 +121,12 @@ const NO_REFS =
 
 type BrowseVia = "firecrawl" | "solver";
 
+/** A screenshot, and what the page showed as text right before and after it. */
+interface WebShot {
+  readonly png: Uint8Array;
+  readonly text: string;
+}
+
 /** `route` on a configured service; undefined when the address is unset or not http(s), a config error. */
 const serviceUrl = (route: string, base: string | undefined) => {
   const url = base === undefined ? null : URL.parse(route, base);
@@ -149,6 +168,7 @@ const Tabs = Schema.Struct({
 const Created = Schema.Struct({ tabId: Schema.String });
 const Navigated = Schema.Struct({ googleBlocked: Schema.optional(Schema.Boolean) });
 const Snapshot = Schema.Struct({ url: Schema.String, snapshot: Schema.String });
+const Unmasked = Schema.Struct({ covered: Schema.Boolean, text: Schema.String });
 const Box = Schema.Struct({ x: Schema.Number, y: Schema.Number, height: Schema.Number });
 const Probed = Schema.Struct({
   result: Schema.Struct({
@@ -283,11 +303,14 @@ const PAGE_PROBE = `({
   loading: !document.querySelector('input[name="cf-turnstile-response"]') &&
     !!document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]'),
 })`;
+const KEEP_EVERY = Duration.minutes(PAGE_IDLE_MINUTES - 2);
 const CHECKBOX_CLICKS = 2;
 const CHECKBOX_SHOWN_POLLS = 3;
 
 export const webInputProblem = (input: WebBrowseInput): string | undefined => {
   switch (input.action) {
+    case "screenshot":
+      return input.account === undefined ? undefined : "screenshot does not work with account.";
     case "open":
       return input.url && /^https?:\/\//iu.test(input.url)
         ? undefined
@@ -316,6 +339,7 @@ export const accountAction = (input: WebBrowseInput): AccountAction => {
     case "open":
       return { action: "open", url: input.url ?? "" };
     case "snapshot":
+    case "screenshot":
       return { action: "snapshot", offset: input.offset };
     case "click":
       return { action: "click", ref: input.ref ?? "" };
@@ -365,6 +389,7 @@ export class WebBrowser extends Context.Service<
         readonly page: WebPage;
         readonly challenge?: Challenge | undefined;
         readonly via?: BrowseVia | undefined;
+        readonly shot?: WebShot | undefined;
       },
       OrchestratorMcpFailure
     >;
@@ -502,8 +527,52 @@ const make = Effect.gen(function* () {
       case "back":
         return yield* call(Schema.Unknown, "POST", `${tab}/back`, { userId });
       case "snapshot":
+      case "screenshot":
         return undefined;
     }
+  });
+
+  const evaluate = <A>(
+    schema: Schema.Codec<A>,
+    userId: string,
+    tabId: string,
+    expression: string,
+  ) =>
+    call(Schema.Struct({ result: schema }), "POST", `/tabs/${encodeURIComponent(tabId)}/evaluate`, {
+      userId,
+      expression,
+      timeoutMs: 5000,
+    }).pipe(Effect.map(({ result }) => result));
+
+  /** Camoufox has no mask of its own, so secret fields are painted over while it takes the picture. */
+  const shoot = Effect.fn("WebBrowser.shoot")(function* (userId: string, tabId: string) {
+    const settings = yield* readSettings;
+    const url = new URL(
+      `/tabs/${encodeURIComponent(tabId)}/screenshot?userId=${encodeURIComponent(userId)}`,
+      settings.url,
+    );
+    const unmask = evaluate(Unmasked, userId, tabId, UNMASK_FIELDS);
+    const { before, png } = yield* Effect.gen(function* () {
+      const before = yield* evaluate(Schema.String, userId, tabId, MASK_FIELDS);
+      const response = yield* http.execute(
+        HttpClientRequest.get(url.toString()).pipe(
+          HttpClientRequest.bearerToken(settings.accessKey),
+        ),
+      );
+      if (response.status !== 200)
+        return yield* failure("The browser could not take a screenshot.");
+      return { before, png: yield* response.arrayBuffer };
+    }).pipe(
+      Effect.timeout("30 seconds"),
+      Effect.onError(() => unmask.pipe(Effect.ignore({ log: true }))),
+    );
+    const after = yield* unmask;
+    if (!after.covered)
+      return yield* failure(
+        "The page changed its password or code fields during the picture, so it was not sent. Take it again.",
+      );
+    // The page can change around the picture, so what it showed on either side counts.
+    return { png: new Uint8Array(png), text: `${before}\n${after.text}` } satisfies WebShot;
   });
 
   const probe = Effect.fn("WebBrowser.probe")(
@@ -693,6 +762,7 @@ const make = Effect.gen(function* () {
       (input.action === "type" && input.submit === true);
     yield* act(userId, tab, input);
     let current = yield* page(userId, tabId, input.action === "snapshot" ? (input.offset ?? 0) : 0);
+    if (input.action === "screenshot") return { page: current, shot: yield* shoot(userId, tabId) };
     if (!mayLoad) return { page: current };
     const look = (shown: WebPage) =>
       probe(userId, tabId).pipe(
@@ -738,6 +808,34 @@ const make = Effect.gen(function* () {
     return { page: current, challenge };
   });
 
+  /** Counts as use for Camoufox and leaves the page alone. False when the tab is gone. */
+  const touch = Effect.fn("WebBrowser.touch")(
+    function* (userId: string) {
+      const { tabs } = yield* call(Tabs, "GET", `/tabs?userId=${encodeURIComponent(userId)}`);
+      const open = tabs.find((tab) => tab.listItemId === TAB);
+      if (open) yield* evaluate(Schema.Unknown, userId, open.tabId, "1");
+      return open !== undefined;
+    },
+    Effect.orElseSucceed(() => true),
+  );
+  const keepers = yield* FiberMap.make<ThreadId, void>();
+  const forkKeeper = yield* FiberMap.runtime(keepers)<SqlClient.SqlClient>();
+  /** Camoufox closes idle tabs itself, so an awaited page is touched shortly before that. */
+  const keepAwaited = (botThreadId: ThreadId) =>
+    Effect.sync(() => {
+      forkKeeper(
+        botThreadId,
+        Effect.sleep(KEEP_EVERY).pipe(
+          Effect.andThen(pageAwaited(botThreadId)),
+          Effect.flatMap((awaited) =>
+            awaited ? touch(userFor(botThreadId)) : Effect.succeed(false),
+          ),
+          Effect.repeat({ while: (kept) => kept }),
+          Effect.asVoid,
+        ),
+      );
+    });
+
   const mapFailure = Effect.mapError((error: unknown) =>
     isMcpFailure(error) ? error : failure("The browser is unavailable."),
   );
@@ -764,36 +862,44 @@ const make = Effect.gen(function* () {
         });
       return yield* page(userId, tabId);
     }, mapFailure),
-    browse: Effect.fn("WebBrowser.browse")(function* (botThreadId, input) {
-      const problem = webInputProblem(input);
-      if (problem) return yield* failure(problem);
-      yield* allowed(botThreadId);
-      const userId = userFor(botThreadId);
-      const read = textPages.get(userId);
-      textPages.delete(userId);
-      // Signed-in pages never reach Firecrawl: account calls run in the vault's browser.
-      if (input.action === "open" && input.url && input.account === undefined) {
-        const text = yield* viaFirecrawl(userId, input.url);
-        if (text) {
-          textPages.set(userId, text);
-          return { page: textPageAt(text, 0), via: "firecrawl" as const };
-        }
-      }
-      if (read === undefined || input.action === "open") return yield* inBrowser(userId, input);
-      switch (input.action) {
-        case "snapshot":
-          if (input.offset) {
-            textPages.set(userId, read);
-            return { page: textPageAt(read, input.offset), via: "firecrawl" as const };
+    browse: Effect.fn("WebBrowser.browse")(
+      function* (botThreadId, input) {
+        const problem = webInputProblem(input);
+        if (problem) return yield* failure(problem);
+        yield* allowed(botThreadId);
+        const userId = userFor(botThreadId);
+        const read = textPages.get(userId);
+        textPages.delete(userId);
+        // Signed-in pages never reach Firecrawl: account calls run in the vault's browser.
+        if (input.action === "open" && input.url && input.account === undefined) {
+          const text = yield* viaFirecrawl(userId, input.url);
+          if (text) {
+            textPages.set(userId, text);
+            return { page: textPageAt(text, 0), via: "firecrawl" as const };
           }
-          return yield* inBrowser(userId, { action: "open", url: read.url });
-        case "back":
-          return yield* inBrowser(userId, { action: "snapshot" });
-        default:
-          textPages.set(userId, read);
-          return yield* failure(NO_REFS);
-      }
-    }, mapFailure),
+        }
+        if (read === undefined || input.action === "open") return yield* inBrowser(userId, input);
+        switch (input.action) {
+          case "snapshot":
+            if (input.offset) {
+              textPages.set(userId, read);
+              return { page: textPageAt(read, input.offset), via: "firecrawl" as const };
+            }
+            return yield* inBrowser(userId, { action: "open", url: read.url });
+          case "screenshot": {
+            const opened = yield* inBrowser(userId, { action: "open", url: read.url });
+            return opened.challenge || opened.via ? opened : yield* inBrowser(userId, input);
+          }
+          case "back":
+            return yield* inBrowser(userId, { action: "snapshot" });
+          default:
+            textPages.set(userId, read);
+            return yield* failure(NO_REFS);
+        }
+      },
+      (browsed, botThreadId) => Effect.ensuring(browsed, keepAwaited(botThreadId)),
+      mapFailure,
+    ),
     forget: (botThreadId) => Effect.sync(() => void textPages.delete(userFor(botThreadId))),
   });
 });

@@ -12,6 +12,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import type { BrowserContext, Page } from "playwright-core";
+import { PAGE_IDLE_MINUTES, pageAwaited } from "./awaitedPage.ts";
 import { BotSandbox, type SandboxCommand } from "./BotSandbox.ts";
 import {
   BotComputerError,
@@ -34,7 +35,7 @@ import {
 import { SECRETS_EXPORT, SECRETS_UNPACK, shellSecretsHeader } from "./shellSecrets.ts";
 
 const VIEWPORT = { width: 1280, height: 800 } as const;
-const IDLE_CLOSE_MS = 10 * 60 * 1000;
+const IDLE_CLOSE_MS = PAGE_IDLE_MINUTES * 60 * 1000;
 const LAUNCH_TIMEOUT_MS = 30_000;
 /** The shell's environment: no server variables reach a bot's command. */
 const shellEnvironment = (host: NodeJS.ProcessEnv) => ({
@@ -230,7 +231,7 @@ export const makeLocal = Effect.gen(function* () {
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       for (const [threadId, entry] of contexts) {
-        if (now - entry.lastUsed <= IDLE_CLOSE_MS) continue;
+        if (now - entry.lastUsed <= IDLE_CLOSE_MS || (yield* pageAwaited(threadId))) continue;
         contexts.delete(threadId);
         yield* attempt(() => entry.context.close()).pipe(Effect.ignore);
       }

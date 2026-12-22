@@ -207,6 +207,7 @@ const setup = (
   );
   return {
     layer,
+    wakes,
     pushes,
     dispatched,
     launched,
@@ -371,13 +372,30 @@ it.effect.each([
   { who: "another bot's message", thread: research.threadId, asked: "agent", writes: false },
   { who: "a schedule in the chat", thread: research.threadId, scheduled: true, writes: false },
   { who: "a wake", thread: WAKE, asked: "user", writes: false },
+  { who: "a wake of the user's schedule", thread: WAKE, wake: { byUser: true }, writes: true },
+  { who: "a wake of a schedule with no record", thread: WAKE, wake: {}, writes: false },
+  {
+    who: "another bot's wake of the user's schedule",
+    thread: WAKE,
+    wake: { byUser: true, botThreadId: second.threadId },
+    writes: false,
+  },
   { who: "a wake with writes on schedules", thread: WAKE, standing: true, writes: true },
 ] as const)("a run started by $who may write: $writes", (row) => {
   const asked = "asked" in row ? row.asked : "user";
-  const { layer, vaultCalls } = setup({
+  const { layer, vaultCalls, wakes } = setup({
     createdBy: asked,
     scheduled: "scheduled" in row,
   });
+  if ("wake" in row)
+    wakes.set(WAKE, {
+      threadId: WAKE,
+      botThreadId: research.threadId,
+      taskId: "task:reply",
+      title: "Reply",
+      startedAt: 0,
+      ...row.wake,
+    });
   return Effect.gen(function* () {
     const accounts = yield* Accounts.Accounts;
     yield* accounts.grant({

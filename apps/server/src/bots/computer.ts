@@ -57,6 +57,7 @@ export const BrowserInput = Schema.Struct({
   url: Schema.optional(Schema.String),
   ref: Schema.optional(Schema.String),
   text: Schema.optional(Schema.String),
+  share: Schema.optional(Schema.Boolean),
 });
 export type BrowserInput = typeof BrowserInput.Type;
 export const BrowserResult = Schema.Struct({
@@ -71,6 +72,7 @@ export const BrowserResult = Schema.Struct({
       height: Schema.Number,
     }),
   ),
+  shared: Schema.optional(Schema.String),
 });
 export type BrowserResult = typeof BrowserResult.Type;
 
@@ -78,7 +80,14 @@ export interface BrowserOutcome {
   readonly result: BrowserResult;
   readonly challenge?: Challenge | undefined;
   readonly frame?: Uint8Array | undefined;
+  /** What a screenshot to share shows as text, so one with a saved secret on it stays here. */
+  readonly text?: string | undefined;
 }
+
+export const SHARED_SECRET =
+  "The page shows a saved password, code or key, so the screenshot was not sent. Tell the user, or share a page without it.";
+
+export const NOT_SHARED = "Not sent: only you see it. share true sends it to the user.";
 
 export const SHELL_DEFAULT_TIMEOUT_SECONDS = 60;
 export const ShellInput = Schema.Struct({
@@ -107,6 +116,7 @@ export const slugFor = (threadId: string) => threadId.replace(/[^A-Za-z0-9_-]/g,
 export const shellUnit = (threadId: string) => `bot-shell-${slugFor(threadId)}`;
 
 export const browserInputProblem = (input: BrowserInput): string | undefined => {
+  if (input.share && input.action !== "screenshot") return "share works only with screenshot.";
   switch (input.action) {
     case "open":
       return input.url && /^https?:\/\//i.test(input.url)

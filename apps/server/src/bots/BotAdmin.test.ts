@@ -61,6 +61,8 @@ const setup = (providers: ReadonlyArray<ServerProvider> = PROD) => {
     updated: [] as Array<BotInput>,
     tasks: [] as Array<ScheduledTask>,
     upserts: [] as Array<ScheduledTaskUpsertInput>,
+    byUser: [] as Array<boolean | undefined>,
+    wake: undefined as BotStore.Wake | undefined,
   };
   const record = (input: BotInput, threadId: ThreadId): BotRecord => ({
     ...input,
@@ -76,6 +78,7 @@ const setup = (providers: ReadonlyArray<ServerProvider> = PROD) => {
       Layer.mergeAll(
         Layer.mock(BotStore.BotStore)({
           mainBot: Effect.succeed(MAIN),
+          wake: () => Effect.sync(() => world.wake),
           list: Effect.sync(() => world.bots.map(summary)),
         }),
         Layer.mock(BotService.BotService)({
@@ -97,9 +100,10 @@ const setup = (providers: ReadonlyArray<ServerProvider> = PROD) => {
         Layer.mock(Providers.ProviderRegistry)({ getProviders: Effect.succeed(providers) }),
         Layer.mock(Tasks.ScheduledTaskService)({
           list: () => Effect.sync(() => ({ tasks: world.tasks })),
-          upsert: (input) =>
+          upsert: (input, options) =>
             Effect.sync(() => {
               world.upserts.push(input);
+              world.byUser.push(options?.byUser);
               const task = {
                 ...input,
                 id: input.id ?? ScheduledTaskId.make(`task-${world.upserts.length}`),
@@ -137,7 +141,7 @@ it.effect("creates each template on the models this server serves", () => {
     Effect.gen(function* () {
       const service = yield* admin;
       for (const template of ["light", "opus", "lead"] as const)
-        yield* service.create(MAIN, { name: template, job: "Do the job.", template });
+        yield* service.create(MAIN, { name: template, job: "Do the job.", template }, false);
       assert.deepEqual(
         world.created.map((input) => ({
           template: input.modelTemplate,
@@ -172,13 +176,26 @@ it.effect("creates each template on the models this server serves", () => {
 
 it.effect("refuses other bots, unknown models, Codex unasked and missing templates readably", () =>
   Effect.gen(function* () {
-    const { run } = setup();
+    const { world, run } = setup();
     const opusOnly = setup([provider("claudeAgent", "claudeAgent", CATALOG)]);
     const create = (input: Partial<BotAdmin.BotAdminCreateInput>, caller = MAIN) =>
       Effect.flatMap(admin, (service) =>
-        service.create(caller, { name: "New", job: "Job.", template: "light", ...input }),
+        service.create(caller, { name: "New", job: "Job.", template: "light", ...input }, false),
       );
-    assert.match(yield* run(failure(create({}, ThreadId.make("other")))), /Only the main bot/);
+    const other = ThreadId.make("other");
+    assert.match(yield* run(failure(create({}, other))), /Only the main bot/);
+    // Of Main's wakes only the one that goes on with the user's request after a sign-in may.
+    for (const [taskId, botThreadId, allowed] of [
+      ["accounts:user:1", MAIN, true],
+      ["accounts:user:1", ThreadId.make("bot-1"), false],
+      ["accounts:server:1", MAIN, false],
+      ["task-1", MAIN, false],
+    ] as const) {
+      world.wake = { threadId: other, botThreadId, taskId, title: "t", byUser: true, startedAt: 0 };
+      if (allowed) yield* run(create({}, other));
+      else assert.match(yield* run(failure(create({}, other))), /Only the main bot/);
+    }
+    world.wake = undefined;
     assert.match(
       yield* run(failure(create({ model: { instanceId: "nope", model: "x" } }))),
       /No provider "nope" here\. Models: .*claudeDeepseek: deepseek-v4\.1-flash/,
@@ -208,35 +225,47 @@ it.effect("updates only what is given, by the bot's name", () => {
   return run(
     Effect.gen(function* () {
       const service = yield* admin;
-      yield* service.create(MAIN, {
-        name: "Digest",
-        job: "Old job.",
-        icon: "film",
-        template: "light",
-        schedules: [
-          {
-            title: "Morning",
-            prompt: "Send the digest.",
-            schedule: { type: "fixed_time", timeOfDay: "08:00" },
-          },
-        ],
-      });
-      yield* service.update(MAIN, { bot: "digest", job: "New job.", icon: "newspaper" });
-      yield* service.update(MAIN, {
-        bot: "Digest",
-        template: "lead",
-        schedules: [
-          {
-            title: "morning",
-            prompt: "Send it.",
-            schedule: { type: "fixed_time", timeOfDay: "09:00" },
-          },
-        ],
-      });
-      yield* service.update(MAIN, {
-        bot: "Digest",
-        model: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
-      });
+      yield* service.create(
+        MAIN,
+        {
+          name: "Digest",
+          job: "Old job.",
+          icon: "film",
+          template: "light",
+          schedules: [
+            {
+              title: "Morning",
+              prompt: "Send the digest.",
+              schedule: { type: "fixed_time", timeOfDay: "08:00" },
+            },
+          ],
+        },
+        true,
+      );
+      yield* service.update(MAIN, { bot: "digest", job: "New job.", icon: "newspaper" }, false);
+      yield* service.update(
+        MAIN,
+        {
+          bot: "Digest",
+          template: "lead",
+          schedules: [
+            {
+              title: "morning",
+              prompt: "Send it.",
+              schedule: { type: "fixed_time", timeOfDay: "09:00" },
+            },
+          ],
+        },
+        false,
+      );
+      yield* service.update(
+        MAIN,
+        {
+          bot: "Digest",
+          model: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+        },
+        false,
+      );
       const [kept, lead, sonnet] = world.updated;
       assert.deepEqual(
         [kept?.persona, kept?.modelTemplate, kept?.modelSelection.model, kept?.workerModel],
@@ -258,12 +287,15 @@ it.effect("updates only what is given, by the bot's name", () => {
         world.tasks.map((task) => [task.title, task.prompt]),
         [["morning", "Send it."]],
       );
+      assert.deepEqual(world.byUser, [true, false]);
       assert.match(
-        yield* failure(service.update(MAIN, { bot: "Digest", removeSchedules: ["Evening"] })),
+        yield* failure(
+          service.update(MAIN, { bot: "Digest", removeSchedules: ["Evening"] }, false),
+        ),
         /no schedule "Evening"/,
       );
       assert.match(
-        yield* failure(service.update(MAIN, { bot: "Ghost", job: "x" })),
+        yield* failure(service.update(MAIN, { bot: "Ghost", job: "x" }, false)),
         /No bot named Ghost\. Bots: Digest/,
       );
     }),
@@ -292,11 +324,15 @@ it.effect("a template switch keeps the options of the model the bot already runs
   return run(
     Effect.gen(function* () {
       const service = yield* admin;
-      yield* service.update(MAIN, { bot: "Deep", template: "lead" });
-      yield* service.update(MAIN, {
-        bot: "Deep",
-        model: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
-      });
+      yield* service.update(MAIN, { bot: "Deep", template: "lead" }, false);
+      yield* service.update(
+        MAIN,
+        {
+          bot: "Deep",
+          model: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
+        },
+        false,
+      );
       const [lead, sonnet] = world.updated;
       assert.deepEqual(
         [lead?.modelTemplate, lead?.modelSelection, lead?.workerModel?.model],

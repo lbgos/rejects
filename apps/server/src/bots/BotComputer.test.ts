@@ -15,6 +15,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import type { Page } from "playwright-core";
 import * as Config from "../config.ts";
 import { ComputerShellToolkit } from "../mcp/toolkits/computer/tools.ts";
 import * as Computer from "./BotComputer.ts";
@@ -238,6 +239,8 @@ it("checks tool arguments and reads the remote shell result", () => {
       browserInputProblem({ action: "type", ref: "e2", text: "" }),
       browserInputProblem({ action: "press" }),
       browserInputProblem({ action: "snapshot", ref: "e9" }),
+      browserInputProblem({ action: "screenshot", share: true }),
+      browserInputProblem({ action: "snapshot", share: true }),
     ].map((problem) => problem ?? "ok"),
     [
       "ok",
@@ -248,6 +251,8 @@ it("checks tool arguments and reads the remote shell result", () => {
       "ok",
       "press needs text naming a key, such as Enter.",
       "ok",
+      "ok",
+      "share works only with screenshot.",
     ],
   );
   assert.notInclude(
@@ -324,5 +329,30 @@ it.effect("shows the running task while a navigating tab cannot be captured", ()
       yield* Deferred.succeed(gate("news https://slow.test"), undefined);
       yield* Fiber.join(task);
     }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect.each([
+  { before: "code 4821", after: "Sent" },
+  { before: "Form", after: "code 4821" },
+])("a shared picture answers with the page's text $before before it and $after after it", (row) =>
+  Effect.gen(function* () {
+    let text = row.before;
+    const frame = { evaluate: async () => text, isDetached: () => false, locator: () => ({}) };
+    const page = {
+      on: () => undefined,
+      off: () => undefined,
+      url: () => "https://form.test/",
+      title: async () => "Form",
+      frames: () => [frame],
+      screenshot: async () => {
+        text = row.after;
+        return Buffer.alloc(24);
+      },
+    } as unknown as Page;
+    const outcome = yield* Effect.promise((signal) =>
+      Machine.act(page, { action: "screenshot", share: true }, signal),
+    );
+    assert.equal(outcome.text, `${row.before}\n${row.after}`);
   }),
 );

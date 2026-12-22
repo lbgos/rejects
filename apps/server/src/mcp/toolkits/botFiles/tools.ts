@@ -16,6 +16,7 @@ import * as HtmlRender from "../../../htmlRender/HtmlRender.ts";
 import * as BotSetup from "../../../bots/BotSetup.ts";
 import * as Threads from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Invocation from "../../McpInvocationContext.ts";
+import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 
 const dependencies = [
   BotAdmin.BotAdmin,
@@ -23,6 +24,7 @@ const dependencies = [
   BotFiles.BotFiles,
   BotSetup.BotSetup,
   HtmlRender.HtmlRender,
+  OrchestratorMcpService.OrchestratorMcpService,
   Threads.ThreadManagementService,
   Invocation.McpInvocationContext,
 ];

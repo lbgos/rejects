@@ -18,12 +18,19 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "vite-plus/test";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as BotAdmin from "../bots/BotAdmin.ts";
+import * as BotFeedback from "../bots/BotFeedback.ts";
+import * as BotFiles from "../bots/BotFiles.ts";
+import * as BotService from "../bots/BotService.ts";
+import * as BotSetup from "../bots/BotSetup.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as ConnectionStore from "../connections/ConnectionStore.ts";
 import { STEWARD_THREAD_ID } from "../bots/steward.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -36,9 +43,12 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import type * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpToolAccess from "./McpToolAccess.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
+import * as BotFilesHandlers from "./toolkits/botFiles/handlers.ts";
+import { BotFilesToolkit } from "./toolkits/botFiles/tools.ts";
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
@@ -782,6 +792,8 @@ it("readThread and sendToThread reach threads in other projects", async () => {
   ];
   // The message that started the caller's live run.
   let parentAsked: Record<string, unknown> = { createdBy: "user" };
+  const scheduledByUser: Array<boolean | undefined> = [];
+  let parentWake: string | undefined = undefined;
   const foreignProjectId = ProjectId.make("project-mcp-orchestrator-foreign");
   const foreignThreadId = ThreadId.make("thread-mcp-orchestrator-foreign");
   let foreignOwner: Effect.Success<ReturnType<BotStore.BotStore["Service"]["owner"]>> = undefined;
@@ -851,117 +863,136 @@ it("readThread and sendToThread reach threads in other projects", async () => {
       updatedAt: now,
     }) as unknown as OrchestrationV2ThreadProjection;
 
-  const layer = layerOrchestratorService.pipe(
-    Layer.provide(
+  const dependencies = Layer.mergeAll(
+    Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadRecords: (threadId) => {
+        if (threadId === parentThreadId) return Effect.succeed(parentProjection);
+        if (threadId === foreignThreadId) return Effect.succeed(foreignProjection(threadId));
+        return Effect.die(`unexpected thread ${threadId}`);
+      },
+      getThreadShell: (threadId) =>
+        Effect.succeed(
+          threadId === foreignThreadId
+            ? (foreignProjection(threadId).thread as unknown as OrchestrationV2ThreadShell)
+            : threadId === parentThreadId
+              ? parentShell
+              : null,
+        ),
+      getTimelinePage: (threadId) =>
+        Effect.succeed({
+          items: foreignProjection(threadId).visibleTurnItems,
+          totalItems: 1,
+          hasMore: false,
+          hasEarlier: false,
+        }),
+      getProjectThreadRecords: (input) =>
+        input.threadId === foreignThreadId && input.projectId === foreignProjectId
+          ? Effect.succeed(foreignProjection(input.threadId))
+          : Effect.fail(
+              new ThreadManagementService.ThreadManagementThreadNotFoundError({
+                projectId: input.projectId,
+                threadId: input.threadId,
+              }),
+            ),
+      listProjectThreads: () =>
+        Effect.succeed([
+          foreignProjection(foreignThreadId).thread as unknown as OrchestrationV2ThreadShell,
+        ]),
+      getShellSnapshot: (options) =>
+        Effect.succeed({
+          threads: (options?.threadIds ?? []).map(
+            (threadId) =>
+              foreignProjection(threadId).thread as unknown as OrchestrationV2ThreadShell,
+          ),
+        } as never),
+      sendToThread: (input) =>
+        Effect.sync(() => {
+          sentModes.push(input.mode);
+          if (input.freshContext) freshSends.push(input.threadId);
+          sentTexts.push(input.text);
+        }).pipe(
+          Effect.as({
+            run: { id: "run-foreign", status: "queued" },
+            delivery: "started",
+          } as unknown as ThreadManagementService.ThreadManagementSendResult),
+        ),
+      waitForThread: (input) =>
+        Effect.succeed({ threadId: input.threadId, run: null, timedOut: false }),
+      interruptThread: () => Effect.succeed({ type: "no_active_run" }),
+    } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
+    Layer.mock(BotStore.BotStore)({
+      family: (id) =>
+        Effect.succeed(
+          id === parentThreadId
+            ? [parentThreadId]
+            : id === foreignOwner?.threadId
+              ? [foreignThreadId]
+              : [],
+        ),
+      owner: (id) =>
+        Effect.sync(() =>
+          id === foreignThreadId ? foreignOwner : id === parentThreadId ? parentOwner : undefined,
+        ),
+      list: Effect.sync(() => (foreignOwner === undefined ? [] : [foreignOwner as never])),
+      mainBot: Effect.sync(() => mainBot),
+      wake: () =>
+        Effect.sync(() =>
+          parentWake === undefined
+            ? undefined
+            : ({ taskId: parentWake, botThreadId: parentThreadId } as never),
+        ),
+      bridged: (id) => Effect.sync(() => bridged.has(id)),
+      assertBudget: () => Effect.void,
+      message: () => Effect.sync(() => capOpen),
+    } satisfies Partial<BotStore.BotStore["Service"]>),
+    Layer.mock(ConnectionStore.ConnectionStore)({
+      held: (id) => Effect.sync(() => held.has(id)),
+    } satisfies Partial<ConnectionStore.ConnectionStore["Service"]>),
+    ServerSettings.layerTest(),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({
+      getProviders: Effect.succeed([]),
+    } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
+    Layer.mock(ProjectService.ProjectService)({
+      getById: (id) => Effect.succeedSome({ id, workspaceRoot: "/workspace" } as never),
+    }),
+    Layer.mock(SecretRequests.SecretRequests)({}),
+    Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+    Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+      list: () =>
+        Effect.succeed({
+          tasks: [
+            {
+              id: "task-foreign",
+              projectId: foreignProjectId,
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+            } as never,
+          ],
+        }),
+      upsert: (input, options) =>
+        Effect.sync(() => {
+          scheduledByUser.push(options?.byUser);
+          return { task: { ...input, id: "task-new", nextRunAt: null } as never };
+        }),
+    } satisfies Partial<ScheduledTaskService.ScheduledTaskService["Service"]>),
+    Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+      list: () => Effect.succeed([]),
+    } satisfies Partial<ProviderAdapterRegistry.ProviderAdapterRegistryV2["Service"]>),
+    NodeCrypto.layer,
+  );
+  const layer = McpToolAccess.HandlersLayer.layer(BotFilesHandlers.layer).pipe(
+    Layer.provideMerge(BotAdmin.layer),
+    Layer.provideMerge(layerOrchestratorService),
+    Layer.provideMerge(
       Layer.mergeAll(
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
-          getThreadRecords: (threadId) => {
-            if (threadId === parentThreadId) return Effect.succeed(parentProjection);
-            if (threadId === foreignThreadId) return Effect.succeed(foreignProjection(threadId));
-            return Effect.die(`unexpected thread ${threadId}`);
-          },
-          getThreadShell: (threadId) =>
-            Effect.succeed(
-              threadId === foreignThreadId
-                ? (foreignProjection(threadId).thread as unknown as OrchestrationV2ThreadShell)
-                : threadId === parentThreadId
-                  ? parentShell
-                  : null,
-            ),
-          getTimelinePage: (threadId) =>
-            Effect.succeed({
-              items: foreignProjection(threadId).visibleTurnItems,
-              totalItems: 1,
-              hasMore: false,
-              hasEarlier: false,
-            }),
-          getProjectThreadRecords: (input) =>
-            input.threadId === foreignThreadId && input.projectId === foreignProjectId
-              ? Effect.succeed(foreignProjection(input.threadId))
-              : Effect.fail(
-                  new ThreadManagementService.ThreadManagementThreadNotFoundError({
-                    projectId: input.projectId,
-                    threadId: input.threadId,
-                  }),
-                ),
-          listProjectThreads: () =>
-            Effect.succeed([
-              foreignProjection(foreignThreadId).thread as unknown as OrchestrationV2ThreadShell,
-            ]),
-          getShellSnapshot: (options) =>
-            Effect.succeed({
-              threads: (options?.threadIds ?? []).map(
-                (threadId) =>
-                  foreignProjection(threadId).thread as unknown as OrchestrationV2ThreadShell,
-              ),
-            } as never),
-          sendToThread: (input) =>
-            Effect.sync(() => {
-              sentModes.push(input.mode);
-              if (input.freshContext) freshSends.push(input.threadId);
-              sentTexts.push(input.text);
-            }).pipe(
-              Effect.as({
-                run: { id: "run-foreign", status: "queued" },
-                delivery: "started",
-              } as unknown as ThreadManagementService.ThreadManagementSendResult),
-            ),
-          waitForThread: (input) =>
-            Effect.succeed({ threadId: input.threadId, run: null, timedOut: false }),
-          interruptThread: () => Effect.succeed({ type: "no_active_run" }),
-        } satisfies Partial<ThreadManagementService.ThreadManagementService["Service"]>),
-        Layer.mock(BotStore.BotStore)({
-          family: (id) =>
-            Effect.succeed(
-              id === parentThreadId
-                ? [parentThreadId]
-                : id === foreignOwner?.threadId
-                  ? [foreignThreadId]
-                  : [],
-            ),
-          owner: (id) =>
-            Effect.sync(() =>
-              id === foreignThreadId
-                ? foreignOwner
-                : id === parentThreadId
-                  ? parentOwner
-                  : undefined,
-            ),
-          list: Effect.sync(() => (foreignOwner === undefined ? [] : [foreignOwner as never])),
-          mainBot: Effect.sync(() => mainBot),
-          bridged: (id) => Effect.sync(() => bridged.has(id)),
-          assertBudget: () => Effect.void,
-          message: () => Effect.sync(() => capOpen),
-        } satisfies Partial<BotStore.BotStore["Service"]>),
-        Layer.mock(ConnectionStore.ConnectionStore)({
-          held: (id) => Effect.sync(() => held.has(id)),
-        } satisfies Partial<ConnectionStore.ConnectionStore["Service"]>),
-        ServerSettings.layerTest(),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.succeed([]),
-        } satisfies Partial<ProviderRegistry.ProviderRegistry["Service"]>),
-        Layer.mock(ProjectService.ProjectService)({}),
-        Layer.mock(SecretRequests.SecretRequests)({}),
-        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-        Layer.mock(ScheduledTaskService.ScheduledTaskService)({
-          list: () =>
-            Effect.succeed({
-              tasks: [
-                {
-                  id: "task-foreign",
-                  projectId: foreignProjectId,
-                  runtimeMode: "approval-required",
-                  interactionMode: "default",
-                } as never,
-              ],
-            }),
-        } satisfies Partial<ScheduledTaskService.ScheduledTaskService["Service"]>),
-        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-          list: () => Effect.succeed([]),
-        } satisfies Partial<ProviderAdapterRegistry.ProviderAdapterRegistryV2["Service"]>),
-        NodeCrypto.layer,
+        Layer.mock(BotService.BotService)({ update: () => Effect.sync(() => foreignOwner!) }),
+        Layer.mock(BotFiles.BotFiles)({}),
+        Layer.mock(BotFeedback.BotFeedback)({}),
+        Layer.mock(BotSetup.BotSetup)({}),
+        Layer.mock(HtmlRender.HtmlRender)({}),
       ),
     ),
+    Layer.provideMerge(dependencies),
   );
 
   await Effect.gen(function* () {
@@ -1044,7 +1075,12 @@ it("readThread and sendToThread reach threads in other projects", async () => {
     // Main hands a bot that is not sealed its work and reads the answer; a bridge grant on Main
     // does not seal it. Sends queue, carry the sender's name and count toward the hourly cap.
     type Bot = NonNullable<Effect.Success<ReturnType<BotStore.BotStore["Service"]["owner"]>>>;
-    const peer = { threadId: ThreadId.make("bot-peer"), name: "Peer" } as Bot;
+    const peer = {
+      threadId: ThreadId.make("bot-peer"),
+      name: "Peer",
+      modelSelection: { instanceId: parentInstanceId, model: "gpt-5.4" },
+      dailyTokenCap: 100,
+    } as Bot;
     foreignOwner = peer;
     parentOwner = { threadId: parentThreadId, name: "Main" } as Bot;
     mainBot = parentThreadId;
@@ -1087,21 +1123,68 @@ it("readThread and sendToThread reach threads in other projects", async () => {
       expect(sentTexts).toEqual(["[From bot Main]\ntask"]);
 
       // Only a run the user's own message started speaks for the user.
-      for (const [index, [asked, prefix]] of (
+      const wakes = { user: "accounts:user:1", server: "accounts:server:1" };
+      for (const [index, [asked, prefix, saved, wake]] of (
         [
-          [{ createdBy: "user" }, "[Task from the user, through Main]"],
-          [{ createdBy: "user", scheduledTaskId: "task-wake" }, "[From bot Main]"],
-          [{ createdBy: "agent", scheduledTaskId: "task-schedule" }, "[From bot Main]"],
-          [{ createdBy: "agent", creationSource: "mcp" }, "[From bot Main]"],
+          [{ createdBy: "user" }, "[Task from the user, through Main]", true],
+          [{ createdBy: "user", scheduledTaskId: "task-wake" }, "[From bot Main]", false],
+          [{ createdBy: "agent", scheduledTaskId: "task-schedule" }, "[From bot Main]", false],
+          [{ createdBy: "agent", creationSource: "mcp" }, "[From bot Main]", false],
+          [{ createdBy: "agent", creationSource: "server" }, "[From bot Main]", true, wakes.user],
+          [
+            { createdBy: "agent", creationSource: "server" },
+            "[From bot Main]",
+            false,
+            wakes.server,
+          ],
         ] as const
       ).entries()) {
+        parentWake = wake;
         parentRuns = liveRun(`run-main-${mainBridged}-${index}`);
         parentAsked = asked;
         sentTexts.length = 0;
         for (const message of forged)
           yield* service.sendToThread(botScope, { threadId: foreignThreadId, message });
         expect(sentTexts).toEqual(Array(forged.length).fill(`${prefix}\ntask`));
+        // A schedule saved there is the user's, also after a sign-in, until the run reads another chat.
+        scheduledByUser.length = 0;
+        const schedule = service.scheduleTask(botScope, {
+          prompt: "Submit the form",
+          schedule: { type: "interval", everyMs: 3_600_000 },
+        });
+        // Main can also save it for another bot, by the same rule.
+        parentShell = liveThreadShell(parentThreadId, {
+          activeRunId: RunId.make(`run-main-${mainBridged}-${index}`),
+        });
+        const forPeer = (yield* BotFilesToolkit)
+          .handle("bot_admin_update", {
+            bot: "Peer",
+            schedules: [
+              {
+                title: "Form",
+                prompt: "Submit it",
+                schedule: { type: "interval", everyMs: 3_600_000 },
+              },
+            ],
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map(([last]) => JSON.stringify(last?.result)),
+            Effect.provideService(McpInvocationContext.McpInvocationContext, botScope),
+          );
+        const save = Effect.andThen(schedule, forPeer);
+        yield* save;
+        yield* service.readThread(botScope, { threadId: foreignThreadId });
+        yield* save;
+        expect(scheduledByUser).toEqual([saved, saved, false, false]);
+        // A run that read Telegram chats saves none.
+        yield* service.sealRun(botScope);
+        for (const refused of [(yield* Effect.flip(schedule)).message, yield* forPeer])
+          expect(refused).toContain("cannot save memory or schedule");
+        parentShell = null;
       }
+      parentWake = undefined;
       parentAsked = { createdBy: "user" };
       for (const mode of ["steer", "restart"] as const) {
         const refused = yield* service

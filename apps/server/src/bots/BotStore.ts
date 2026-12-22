@@ -43,6 +43,8 @@ const Wake = Schema.Struct({
   botThreadId: ThreadId,
   taskId: Schema.String,
   title: Schema.String,
+  /** The user set up this wake's schedule, so what it asks for has their go-ahead. */
+  byUser: Schema.optional(Schema.Boolean),
   startedAt: Schema.Number,
   result: Schema.optional(Schema.String),
 });

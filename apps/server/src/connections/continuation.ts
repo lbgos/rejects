@@ -1,4 +1,4 @@
-/** A request from the user's own message continues as theirs, so it may write; any other only reads. */
+/** What the user asked for in their own message or schedule may write; any other run only reads. */
 import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as BotStore from "../bots/BotStore.ts";
@@ -11,9 +11,27 @@ import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 const CONTINUES_USER = "accounts:user:";
 const CONTINUES_SERVER = "accounts:server:";
 
+/** A wake that continues what the user asked for, after a sign-in, a passed check or a saved secret. */
+export const continuesUser = (wake: BotStore.Wake) => wake.taskId.startsWith(CONTINUES_USER);
+
 /** @public */
 export const continuationText = (title: string, line: string, language: ChatLanguage) =>
   `[${title}] ${line}\nContinue that task now. Reply with the result for the user and send its gist with notify_user.\n${wakeLanguageLine(language)}`;
+
+/** Whether the user's own message started the run that is active in this chat; unknown counts as no. */
+const askedInChat = Effect.fn("Continuations.askedInChat")(
+  function* (threads: Threads.ThreadManagementService["Service"], threadId: ThreadId) {
+    const runId = (yield* threads.getThreadShell(threadId))?.activeRunId;
+    if (!runId) return false;
+    const run = (yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] })).runs[0];
+    if (!run) return false;
+    const message = (yield* threads.getThreadRecords(threadId, ["messages"], {
+      messageIds: [run.userMessageId],
+    })).messages[0];
+    return message?.createdBy === "user" && message.scheduledTaskId === undefined;
+  },
+  Effect.orElseSucceed(() => false),
+);
 
 export const makeContinuations = Effect.gen(function* () {
   const bots = yield* BotStore.BotStore;
@@ -24,18 +42,9 @@ export const makeContinuations = Effect.gen(function* () {
   const startedByUser = Effect.fn("Continuations.startedByUser")(
     function* (scope: McpInvocationContext.McpInvocationScope, botThreadId: ThreadId) {
       const wake = scope.thread && (yield* bots.wake(scope.thread.threadId));
-      if (wake) return wake.botThreadId === botThreadId && wake.taskId.startsWith(CONTINUES_USER);
-      if (scope.thread?.threadId !== botThreadId) return false;
-      const shell = yield* threads.getThreadShell(botThreadId);
-      const runId = shell?.activeRunId;
-      if (!runId) return false;
-      const run = (yield* threads.getThreadRecords(botThreadId, ["runs"], { runIds: [runId] }))
-        .runs[0];
-      if (!run) return false;
-      const message = (yield* threads.getThreadRecords(botThreadId, ["messages"], {
-        messageIds: [run.userMessageId],
-      })).messages[0];
-      return message?.createdBy === "user" && message.scheduledTaskId === undefined;
+      if (wake)
+        return wake.botThreadId === botThreadId && (wake.byUser === true || continuesUser(wake));
+      return scope.thread?.threadId === botThreadId && (yield* askedInChat(threads, botThreadId));
     },
     Effect.orElseSucceed(() => false),
   );

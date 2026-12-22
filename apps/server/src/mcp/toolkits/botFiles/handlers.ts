@@ -8,6 +8,7 @@ import * as BotSetup from "../../../bots/BotSetup.ts";
 import type { BotAttachmentError } from "../../../bots/attachments.ts";
 import * as Invocation from "../../McpInvocationContext.ts";
 import * as Access from "../../McpToolAccess.ts";
+import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import { toFailure } from "../html/handlers.ts";
 import { BotFilesToolkit } from "./tools.ts";
 
@@ -37,13 +38,17 @@ const asMain = Effect.fn("BotFilesTools.asMain")(function* <A>(
   use: (
     admin: BotAdmin.BotAdmin["Service"],
     caller: Invocation.McpThreadCaller["threadId"],
+    byUser: boolean,
   ) => Effect.Effect<A, OrchestratorMcpFailure>,
+  schedules: ReadonlyArray<unknown> = [],
 ) {
   const scope = yield* Invocation.requireThreadScope(
     yield* Invocation.McpInvocationContext,
     "bot admin",
   );
-  return yield* use(yield* BotAdmin.BotAdmin, scope.thread.threadId);
+  const orchestrator = yield* OrchestratorMcpService.OrchestratorMcpService;
+  const byUser = schedules.length > 0 && (yield* orchestrator.schedulesForUser(scope));
+  return yield* use(yield* BotAdmin.BotAdmin, scope.thread.threadId, byUser);
 });
 
 /** Telegram shows 800 CSS px at 2x as 1600 px; with the 4000 px capture cap that stays under its 10000 px sum. */
@@ -96,8 +101,12 @@ export const layer = Access.toLayer(BotFilesToolkit, {
     }),
   ),
   bot_admin_skill: Access.actsAsCaller(() => asMain((admin, id) => admin.skill(id))),
-  bot_admin_create: Access.actsAsCaller((input) => asMain((admin, id) => admin.create(id, input))),
-  bot_admin_update: Access.actsAsCaller((input) => asMain((admin, id) => admin.update(id, input))),
+  bot_admin_create: Access.actsAsCaller((input) =>
+    asMain((admin, id, byUser) => admin.create(id, input, byUser), input.schedules),
+  ),
+  bot_admin_update: Access.actsAsCaller((input) =>
+    asMain((admin, id, byUser) => admin.update(id, input, byUser), input.schedules),
+  ),
   propose_bots: Access.actsAsCaller(({ templates }) =>
     Effect.gen(function* () {
       const scope = yield* Invocation.McpInvocationContext;
