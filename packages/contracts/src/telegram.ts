@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { ThreadId } from "./baseSchemas.ts";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
@@ -18,6 +19,10 @@ export const TelegramState = Schema.Struct({
   /** A paid cloud API transcribes voice when Nemotron is down. Never on for a ZDR instance. */
   cloudVoice: Schema.Boolean,
   cloudVoiceKey: Schema.Boolean,
+  /** The host that receives cloud audio; older servers omit it. */
+  cloudVoiceHost: Schema.String.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed("api.openai.com")),
+  ),
 });
 export type TelegramState = typeof TelegramState.Type;
 

@@ -185,7 +185,8 @@ export function TelegramDetail({
       <Section
         title={t("Voice")}
         footer={t(
-          "Voice notes are transcribed on your network, by Nemotron or else Whisper, and wait while both are down. The cloud fallback sends audio to OpenAI and is skipped while zero data retention is on.",
+          "Voice notes are transcribed on your network, and wait while no speech engine there answers. The cloud fallback sends audio to {service} and is skipped while zero data retention is on.",
+          { service: state.cloudVoiceHost },
         )}
       >
         {state.voiceQueued > 0 ? (
@@ -206,6 +207,7 @@ export function TelegramDetail({
         {state.cloudVoice ? (
           <li>
             <KeyField
+              service={state.cloudVoiceHost}
               isSet={state.cloudVoiceKey}
               onSave={(cloudVoiceKey) => configure({ cloudVoiceKey })}
             />
@@ -275,9 +277,11 @@ export function TokenField({
 }
 
 function KeyField({
+  service,
   isSet,
   onSave,
 }: {
+  service: string;
   isSet: boolean;
   onSave: (key: string) => Promise<unknown>;
 }) {
@@ -290,11 +294,11 @@ function KeyField({
         void onSave(key.trim()).finally(() => setKey(""));
       }}
     >
-      <span className="shrink-0">{t("OpenAI key")}</span>
+      <span className="min-w-0 truncate">{t("Key for {service}", { service })}</span>
       <Input
         type="password"
         autoComplete="off"
-        aria-label={t("OpenAI key for voice")}
+        aria-label={t("Key for {service}", { service })}
         placeholder={isSet ? t("Saved") : t("Not set")}
         className="min-w-0 flex-1"
         value={key}

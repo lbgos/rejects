@@ -307,6 +307,7 @@ const makeWorld = () => ({
   answer: "" as string | ReadonlyArray<string>,
   failSends: 0,
   speech: [] as Array<ReturnType<Speech.SpeechToText["Service"]["transcribe"]>>,
+  speechInputs: [] as Array<Speech.SpeechInput>,
   telegramTurns: [] as ThreadId[],
   onboarding: {} as BotStore.Onboarding,
 });
@@ -362,9 +363,17 @@ const mocks = (world: ReturnType<typeof makeWorld>) =>
       getThreadShell: () => Effect.succeed(null),
     }),
     Layer.mock(Speech.SpeechToText)({
-      transcribe: () =>
-        world.speech.shift() ??
-        Effect.fail(new Speech.SpeechError({ reason: "unavailable", detail: "Nemotron is down." })),
+      cloudHost: Effect.succeed("api.openai.com"),
+      transcribe: (input) =>
+        Effect.suspend(() => {
+          world.speechInputs.push(input);
+          return (
+            world.speech.shift() ??
+            Effect.fail(
+              new Speech.SpeechError({ reason: "unavailable", detail: "Nemotron is down." }),
+            )
+          );
+        }),
     }),
   );
 
@@ -428,10 +437,18 @@ it.live("brings the owner's files into the main bot and queues voice while speec
       );
       yield* telegram.poll(0);
       assert.strictEqual((yield* telegram.state).voiceQueued, 1);
+      // The queued audio stays with Telegram, never on this server's disk.
+      const fs = yield* FileSystem.FileSystem;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      assert.isFalse(yield* fs.exists(`${stateDir}/telegram-voice`));
 
       world.speech.push(Effect.succeed({ text: "Привет", backend: "nemotron" }));
       yield* telegram.retryVoice;
 
+      assert.deepEqual(
+        world.speechInputs.map(({ projectId }) => projectId),
+        [ProjectId.make("bots"), ProjectId.make("bots")],
+      );
       assert.strictEqual((yield* telegram.state).voiceQueued, 0);
       assert.deepEqual(
         world.sent.map(({ messageId, text, attachments }) => ({

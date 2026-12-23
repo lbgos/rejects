@@ -481,15 +481,14 @@ export const UK = {
     "Вимкнено: файл чекає наступного повідомлення бота в Telegram.",
   "Send files at once": "Надсилати файли одразу",
   Voice: "Голос",
-  "Voice notes are transcribed on your network, by Nemotron or else Whisper, and wait while both are down. The cloud fallback sends audio to OpenAI and is skipped while zero data retention is on.":
-    "Голосові розпізнаються у вашій мережі: Nemotron, інакше Whisper; поки обидва недоступні, голосові чекають. Хмарний резерв надсилає аудіо в OpenAI і пропускається, поки ввімкнено нульове зберігання даних.",
+  "Voice notes are transcribed on your network, and wait while no speech engine there answers. The cloud fallback sends audio to {service} and is skipped while zero data retention is on.":
+    "Голосові розпізнаються у вашій мережі й чекають, поки там не відповідає жоден рушій. Хмарний резерв надсилає аудіо в {service} і пропускається, поки ввімкнено нульове зберігання даних.",
   Waiting: "У черзі",
   "Cloud fallback": "Хмарний резерв",
   Token: "Токен",
   "Bot token": "Токен бота",
   Saved: "Збережено",
-  "OpenAI key": "Ключ OpenAI",
-  "OpenAI key for voice": "Ключ OpenAI для голосу",
+  "Key for {service}": "Ключ для {service}",
   "Transcribing…": "Розпізнаю…",
   "Stop dictation": "Зупинити диктування",
   Dictate: "Диктувати",
