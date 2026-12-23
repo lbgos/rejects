@@ -651,17 +651,9 @@ const make = Effect.gen(function* () {
     Stream.runForEach(() => settle().pipe(moving.withPermit)),
     Effect.forkScoped,
   );
-  yield* Stream.concat(Stream.fromEffect(registry.getProviders), registry.streamChanges).pipe(
-    Stream.map((providers) =>
-      JSON.stringify(
-        providers.map(({ instanceId, enabled, models }) => [
-          instanceId,
-          enabled,
-          models.map(({ slug, aliases }) => [slug, aliases]),
-        ]),
-      ),
-    ),
-    Stream.changes,
+  yield* Stream.merge(Stream.make(undefined), connections.changes).pipe(
+    // Signals that come during a look become one more look.
+    Stream.buffer({ capacity: 1, strategy: "sliding" }),
     Stream.runForEach(() => refresh()),
     Effect.forkScoped,
   );

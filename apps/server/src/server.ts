@@ -1,5 +1,6 @@
 import * as AiConnections from "./ai/AiConnections.ts";
 import * as AiHttp from "./ai/http.ts";
+import * as AiPresets from "./ai/AiPresets.ts";
 import * as AiStore from "./ai/AiStore.ts";
 import * as KeyServers from "./ai/KeyServers.ts";
 import * as BotHttp from "./bots/http.ts";
@@ -856,6 +857,8 @@ const layerRuntimeDependencies = Layer.merge(BotReactor.layer, BotSegments.layer
   Layer.provideMerge(BotComputer.layer.pipe(Layer.provideMerge(BotSandbox.layer))),
   Layer.provideMerge(BotNotifications.layer),
   Layer.provideMerge(WebPush.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+  // Below everything that picks a model for a bot; without it they silently pick as before.
+  Layer.provideMerge(AiPresets.layer),
   Layer.provideMerge(AiConnections.layer.pipe(Layer.provide(BotSandbox.layer))),
   Layer.provideMerge(layerBotMemory),
   Layer.provideMerge(layerRuntimeCoreDependencies),

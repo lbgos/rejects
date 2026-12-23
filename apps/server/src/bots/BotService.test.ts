@@ -42,6 +42,7 @@ const layerConnections = Layer.mock(AiConnections)({
   state: Effect.succeed({
     connections: [{ id: "claudeAgent", name: "Claude", uses: ["bots"] }],
   } as never),
+  changes: Stream.empty,
   models: () =>
     Effect.succeed({
       models: ["claude-sonnet-5-5", "claude-opus-5-6"].map((id) => ({ id, name: id, efforts: [] })),
@@ -79,7 +80,6 @@ const setup = () => {
         }),
         Layer.mock(Providers.ProviderRegistry)({
           getProviders: Effect.succeed([provider]),
-          streamChanges: Stream.empty,
         }),
         Layer.mock(Tasks.ScheduledTaskService)({
           list: () => Effect.succeed({ tasks: [] } as never),

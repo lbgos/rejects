@@ -122,7 +122,7 @@ const makeWorld = Effect.gen(function* () {
     /** One entry each time the engine reads what Anthropic offers. */
     asked: yield* Queue.unbounded<void>(),
     events: yield* Queue.unbounded<OrchestrationV2DomainEvent>(),
-    modelLists: yield* Queue.unbounded<ReadonlyArray<ServerProvider>>(),
+    changes: yield* Queue.unbounded<void>(),
   };
 });
 type World = Effect.Success<typeof makeWorld>;
@@ -146,6 +146,8 @@ const start = (world: World) => {
         signIn: refuse,
         complete: refuse,
         open: refuse,
+        privateTarget: refuse,
+        changes: Stream.fromQueue(world.changes),
       });
     }),
   );
@@ -169,7 +171,6 @@ const start = (world: World) => {
     }),
     Layer.mock(Providers.ProviderRegistry)({
       getProviders: Effect.sync(() => world.providers),
-      streamChanges: Stream.fromQueue(world.modelLists),
     }),
   );
   return Layer.build(
@@ -599,20 +600,18 @@ describe("AiPresets", () => {
       yield* seedFixture;
       const world = yield* makeWorld;
       const engine = yield* start(world);
-      const lists = (name: string) =>
-        [{ instanceId: "anthropic-key", enabled: true, models: [{ slug: name }] }] as never;
       const anthropic = world.offers["anthropic-key"]!;
 
       yield* Queue.take(world.asked);
       anthropic.families = [latestOpus("5.7")];
-      // Lists are handled one by one, so the second is read only after the first is done with.
-      for (const name of ["announced", "still announced"]) {
-        yield* Queue.offer(world.modelLists, lists(name));
+      // Changes are handled one by one, so the second is read only after the first is done with.
+      for (const _announced of [1, 2]) {
+        yield* Queue.offer(world.changes, undefined);
         yield* Queue.take(world.asked);
       }
 
       anthropic.models = [opus("5.6"), opus("5.7")];
-      yield* Queue.offer(world.modelLists, lists("offered"));
+      yield* Queue.offer(world.changes, undefined);
       assert.deepStrictEqual(
         [yield* Queue.take(world.moved), yield* Queue.take(world.moved)],
         [
