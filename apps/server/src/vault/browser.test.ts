@@ -23,6 +23,7 @@ import {
   makeBrowsers,
   onSecretHost,
   profileOf,
+  refusedAddress,
   requestAllowedBy,
   sshLaunchArgs,
   type PageAction,
@@ -50,6 +51,20 @@ it("applies the pin to every network request type", () => {
     assert.isFalse(requestAllowedBy(pin, url));
   assert.isTrue(requestAllowedBy(pin, "https://cdn.example/script.js"));
   assert.isTrue(allowedBy(pin, "https://account.example/login"));
+});
+
+it.each([
+  ["https://bots.example.com/", true],
+  ["https://www.bots.example.com:8443/login", true],
+  ["wss://BOTS.example.com./ws", true],
+  ["https://example.com/", true],
+  ["https://auth.example.net/", true],
+  ["https://oauth.telegram.org/auth", true],
+  ["https://shop.example.com/", false],
+  ["https://notbots.example.com.shop.example/", false],
+  ["about:blank", false],
+])("the sheet refuses %s: %s", (url, refused) => {
+  assert.equal(refusedAddress(url, ["bots.example.com", "auth.example.net"]), refused);
 });
 
 it.each([

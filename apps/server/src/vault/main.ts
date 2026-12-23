@@ -103,7 +103,12 @@ const VaultRequests = {
     }),
   }),
   "/oauth/disconnect": Schema.Struct({ accountId: Schema.String }),
-  "/sheet/open": Schema.Struct({ site: AccountSite, url: Schema.String }),
+  "/sheet/open": Schema.Struct({
+    site: AccountSite,
+    url: Schema.String,
+    /** Hosts that load on no page of this browser. Optional, as this service and the engine update apart. */
+    refuse: Optional(Schema.Array(Schema.String)),
+  }),
   "/sheet/frame": Schema.Struct({ site: AccountSite, after: Schema.Int }),
   "/sheet/viewport": Schema.Struct({
     site: AccountSite,
@@ -218,7 +223,7 @@ const handlers = (
   "/link/open": ({ handle }) => vault.linkOpen(handle),
   "/oauth/op": (input) => vault.accountOp(input),
   "/oauth/disconnect": ({ accountId }) => vault.accountDisconnect(accountId),
-  "/sheet/open": ({ site, url }) => vault.sheetOpen(site, url),
+  "/sheet/open": ({ site, url, refuse }) => vault.sheetOpen(site, url, refuse),
   "/sheet/frame": ({ site, after }) => vault.sheetFrame(site, after),
   "/sheet/viewport": ({ site, width, height }) => vault.sheetViewport(site, { width, height }),
   "/sheet/input": ({ site, input }) => vault.sheetInput(site, input),

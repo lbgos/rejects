@@ -536,9 +536,17 @@ const make = Effect.gen(function* () {
       yield* refuseOwnHostsHere([site]);
       const request = (yield* store.read).loginRequests.find((r) => r.id === requestId);
       yield* asFailure(
-        vault.call("/sheet/open", { site, url: request?.url ?? sheetUrl(site, undefined) }, Ok, {
-          timeoutMs: 90_000,
-        }),
+        vault.call(
+          "/sheet/open",
+          {
+            site,
+            url: request?.url ?? sheetUrl(site, undefined),
+            // Names the server cannot learn by itself, such as those of a hub in front of it, join here.
+            refuse: yield* bots.appHosts,
+          },
+          Ok,
+          { timeoutMs: 90_000 },
+        ),
       );
     }),
     sheetFrame: Effect.fn("Accounts.sheetFrame")((site, after) =>

@@ -783,7 +783,11 @@ export const makeVault = (deps: {
       return result;
     }),
 
-    sheetOpen: Effect.fn("Vault.sheetOpen")(function* (site: string, url: string) {
+    sheetOpen: Effect.fn("Vault.sheetOpen")(function* (
+      site: string,
+      url: string,
+      refuse: ReadonlyArray<string> = [],
+    ) {
       const at = yield* now;
       yield* store
         .updateAccount(
@@ -792,7 +796,7 @@ export const makeVault = (deps: {
         )
         .pipe(Effect.mapError((e) => fail(e.message)));
       yield* browsers
-        .openSheet(profileOf(site), onSite(url, site) ? url : `https://${site}/`)
+        .openSheet(profileOf(site), onSite(url, site) ? url : `https://${site}/`, refuse)
         .pipe(Effect.mapError((e) => fail(e.message)));
       yield* audit(site, "sheet", "user", "ok", null);
     }),

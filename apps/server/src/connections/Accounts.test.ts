@@ -94,6 +94,7 @@ const setup = (
               id === research.threadId ? research : id === second.threadId ? second : undefined,
             ),
           wake: (id) => Effect.succeed(wakes.get(id)),
+          appHosts: Effect.succeed(["bots.example.com"]),
           signInRefusal: (site) =>
             Effect.succeed(site === "bots.example.com" ? "Bots get no sign-in there." : undefined),
           startWake: (wake) =>

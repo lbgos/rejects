@@ -10,6 +10,7 @@ import {
   type PageSignals,
   waitOutChallenge,
 } from "../bots/challenge.ts";
+import { signInRefusal } from "../bots/signInRefusal.ts";
 import { type EgressProxy, startEgressProxy } from "./egress.ts";
 import { jpegSizeOfBase64 } from "./jpeg.ts";
 import type { ProfileLease } from "./lease.ts";
@@ -162,6 +163,18 @@ export const requestAllowedBy = (
     allowedBy(pin, comparable) ||
     (options?.topLevel !== true && (pin.assets ?? []).some((asset) => onSite(comparable, asset)))
   );
+};
+
+/** Whether an address is on a host no bot may hold a sign-in for; `refuse` names this app's own hosts. */
+export const refusedAddress = (url: string, refuse: ReadonlyArray<string>) => {
+  let host: string;
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return false;
+  }
+  // The dot that ends a full DNS name leads to the same host.
+  return signInRefusal(host.replace(/\.$/, "").replace(/^www\./, ""), refuse) !== undefined;
 };
 
 /** Clicks never execute a non-HTTP anchor scheme; a `#fragment` link on a page stays on it. */
@@ -546,6 +559,9 @@ export const makeBrowsers = (
     if (pin !== null) session.lastPin = pin;
   };
 
+  const mayReach = (session: Session, url: string, options?: { readonly topLevel?: boolean }) =>
+    !refusedAddress(url, session.refuse) && requestAllowedBy(session.pin, url, options);
+
   const settlePopup = (session: Session, popupSession: string, url: string) => {
     const targetId = session.popups.get(popupSession);
     session.popups.delete(popupSession);
@@ -819,7 +835,7 @@ export const makeBrowsers = (
         params.resourceType === "Document" &&
         from === session.pageSession &&
         params.frameId === session.mainFrame;
-      const offSite = !requestAllowedBy(session.pin, url, { topLevel });
+      const offSite = !mayReach(session, url, { topLevel });
       if (offSite && topLevel) session.blocked = url;
       void send(
         session,
@@ -833,7 +849,7 @@ export const makeBrowsers = (
     }
     if (message.method === "Network.webSocketCreated" && from === session.pageSession) {
       const url = String(params.url ?? "");
-      if (!requestAllowedBy(session.pin, url)) session.blocked ??= url;
+      if (!mayReach(session, url)) session.blocked ??= url;
     }
     if (message.method === "Page.screencastFrame") {
       // Acked first, in the session it came from: Chromium sends the next frame only after this one.
@@ -889,8 +905,8 @@ export const makeBrowsers = (
     const egress = await startEgressProxy(
       {
         allows: ({ scheme, host, port }) =>
-          requestAllowedBy(
-            session.pin,
+          mayReach(
+            session,
             `${scheme}://${host.includes(":") ? `[${host}]` : host}${port === (scheme === "http" ? 80 : 443) ? "" : `:${port}`}/`,
           ),
         permitPrivate: options.permitPrivate,
@@ -1385,6 +1401,7 @@ export const makeBrowsers = (
       run("Open", async () => {
         const session = await ensure(profile);
         return serial(session, async () => {
+          session.refuse = refuse;
           repin(session, null);
           session.sheet = true;
           session.leaving = false;
