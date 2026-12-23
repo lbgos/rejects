@@ -3,6 +3,7 @@ import {
   BOT_MEMORY_NOTES_MAX,
   BOTS_ENDPOINTS,
   BOTS_OFF_MESSAGE,
+  BOTS_SETUP_WITH_CHOICE,
   AuthOrchestrationOperateScope,
   STUCK_CONTROL_ENDPOINT,
   TAB_TRANSITION_ENDPOINT,
@@ -25,6 +26,8 @@ import {
   HttpServerRespondable,
 } from "effect/http";
 import { authenticateHttpScope } from "../auth/http.ts";
+import { AiError } from "../ai/AiError.ts";
+import { refusal } from "../ai/http.ts";
 import * as WebPush from "../push/WebPush.ts";
 import * as BotBridge from "./BotBridge.ts";
 import * as Bots from "./BotService.ts";
@@ -104,6 +107,48 @@ export const route = <P extends Schema.Top, S extends Schema.Top, E extends Rout
   endpoint: Endpoint<P, S>,
   handle: (payload: P["Type"]) => Effect.Effect<S["Type"], E>,
 ) => routeWithScopes(endpoint, (payload) => handle(payload));
+
+const decodeSetup = Schema.decodeUnknownEffect(Schema.fromJsonString(BOTS_ENDPOINTS.setup.payload));
+const decodeSetupWithChoice = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(BOTS_SETUP_WITH_CHOICE.payload),
+);
+const decodeAnyChoice = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ choice: Schema.Unknown })),
+);
+
+/** One path, two callers: with a `choice` it writes a preset, so it asks for the settings scope. */
+export const setupRoute = (setup: BotSetup.BotSetup["Service"]) =>
+  HttpRouter.add(
+    "POST",
+    BOTS_ENDPOINTS.setup.path,
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const body = yield* request.text.pipe(Effect.orElseSucceed(() => ""));
+      if (Option.isNone(yield* decodeAnyChoice(body).pipe(Effect.option))) {
+        yield* authenticateHttpScope(BOTS_ENDPOINTS.setup.scope);
+        const payload = yield* decodeSetup(body).pipe(Effect.option);
+        if (Option.isNone(payload)) return failure(400, "Invalid request payload.");
+        return HttpServerResponse.jsonUnsafe(yield* setup.setup(payload.value));
+      }
+      yield* authenticateHttpScope(BOTS_SETUP_WITH_CHOICE.scope);
+      const payload = yield* decodeSetupWithChoice(body).pipe(Effect.option);
+      if (Option.isNone(payload)) return refusal(new AiError({ code: "invalid" }));
+      return HttpServerResponse.jsonUnsafe(yield* setup.setupWithChoice(payload.value));
+    }).pipe(
+      Effect.catchTags({
+        BotsOffError: () => Effect.succeed(botsOff),
+        BotServiceError: ({ message }) => Effect.succeed(failure(500, message)),
+        BotStoreError: ({ message }) => Effect.succeed(failure(500, message)),
+        AiError: (error) => Effect.succeed(refusal(error)),
+        AiChangedElsewhereError: (error) => Effect.succeed(refusal(error)),
+        AiStoreUnreadableError: (error) => Effect.succeed(refusal(error)),
+        AiStoreWriteError: (error) => Effect.succeed(refusal(error)),
+        EnvironmentAuthInvalidError: HttpServerRespondable.toResponse,
+        EnvironmentInternalError: HttpServerRespondable.toResponse,
+        EnvironmentScopeRequiredError: HttpServerRespondable.toResponse,
+      }),
+    ),
+  );
 
 /** A note request names the user's notes (no thread), a bot's own, or a memory group's. */
 const noteScope = (
@@ -198,7 +243,7 @@ export const layer = Layer.unwrap(
       route(BOTS_ENDPOINTS.create, bots.create),
       route(BOTS_ENDPOINTS.preferences, () => botStore.preferences),
       route(BOTS_ENDPOINTS.setPreferences, botStore.setPreferences),
-      route(BOTS_ENDPOINTS.setup, setup.setup),
+      setupRoute(setup),
       route(BOTS_ENDPOINTS.readiness, () =>
         sandbox.state.pipe(
           Effect.flatMap((state) => collectReadiness(config, state)),

@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { AiPresets } from "../ai/AiPresets.ts";
 import * as Memory from "../bots/BotMemoryStore.ts";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
@@ -168,6 +169,7 @@ const make = Effect.gen(function* () {
   );
   const memory = yield* Effect.serviceOption(Memory.BotMemoryStore);
   const replies = yield* Effect.serviceOption(Replies);
+  const presets = yield* AiPresets;
   const bursts = new Map<string, Burst>();
   const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 
@@ -230,7 +232,10 @@ const make = Effect.gen(function* () {
       ? yield* ownerNotes(memory, (yield* bots.get(botThreadId)) ?? { threadId: botThreadId })
       : undefined;
     const output = yield* textGeneration.generateStructured({
-      modelSelection: (yield* BotStore.standingBot(bots))?.modelSelection ?? STEWARD_MODEL,
+      modelSelection:
+        (yield* presets.chosenFor("sorting"))?.selection ??
+        (yield* BotStore.standingBot(bots))?.modelSelection ??
+        STEWARD_MODEL,
       prompt: inboundPrompt({ title: burst.chat.title, today, recent, fresh, draft: notes }),
       outputSchema: InboundOutput,
       cwd: config.stateDir,

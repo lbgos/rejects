@@ -26,6 +26,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
+import { AiPresets } from "../ai/AiPresets.ts";
 import * as ServerConfig from "../config.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { nextScheduledRunAt, scheduleTimeZone } from "../scheduledTasks/Schedule.ts";
@@ -197,6 +198,7 @@ const BACKUP_DAYS = 14;
 
 const make = Effect.gen(function* () {
   const botSwitch = yield* BotSwitch;
+  const presets = yield* AiPresets;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
@@ -249,7 +251,8 @@ const make = Effect.gen(function* () {
       enabled: stored.enabled,
       running,
       nextRunAt: stored.enabled ? DateTime.formatIso(yield* nextRun) : null,
-      modelSelection: stored.modelSelection ?? null,
+      modelSelection:
+        (yield* presets.chosenFor("nightly"))?.selection ?? stored.modelSelection ?? null,
       fallbackModelSelection: (yield* Store.standingBot(bots))?.modelSelection ?? STEWARD_MODEL,
       lastRun: stored.lastRun ?? null,
       changes: stored.changes.slice(0, CHANGES_SHOWN),
@@ -371,7 +374,10 @@ const make = Effect.gen(function* () {
     const since =
       stored.lastRunAt ?? DateTime.formatIso(DateTime.makeUnsafe(nowMs - FIRST_WINDOW_MS));
     const model =
-      stored.modelSelection ?? (yield* Store.standingBot(bots))?.modelSelection ?? STEWARD_MODEL;
+      (yield* presets.chosenFor("nightly"))?.selection ??
+      stored.modelSelection ??
+      (yield* Store.standingBot(bots))?.modelSelection ??
+      STEWARD_MODEL;
     // A standalone bot's chat never reaches notes, its own or the shared ones every bot gets.
     const roster = (yield* bots.list.pipe(Effect.orElseSucceed(() => []))).filter(
       (bot) => bot.kind !== "music" && !bot.standalone,
@@ -767,7 +773,10 @@ const make = Effect.gen(function* () {
         ...stored,
         ...(change.enabled === undefined ? {} : { enabled: change.enabled }),
         ...(change.modelSelection === undefined ? {} : { modelSelection: change.modelSelection }),
-      }).pipe(Effect.andThen(state)),
+      }).pipe(
+        Effect.andThen(change.modelSelection === undefined ? Effect.void : presets.clearNightly),
+        Effect.andThen(state),
+      ),
     check: runOnce.pipe(Effect.andThen(state)),
     runNow: Effect.suspend(() => {
       if (running) return Effect.fail(new BotDreamsError({ operation: "busy" }));

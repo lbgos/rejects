@@ -19,6 +19,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { AiPresets } from "../ai/AiPresets.ts";
 import { continuesUser } from "../connections/continuation.ts";
 import * as Providers from "../provider/ProviderRegistry.ts";
 import * as Tasks from "../scheduledTasks/ScheduledTaskService.ts";
@@ -142,6 +143,7 @@ const make = Effect.gen(function* () {
   const service = yield* BotService.BotService;
   const registry = yield* Providers.ProviderRegistry;
   const tasks = yield* Tasks.ScheduledTaskService;
+  const presets = yield* AiPresets;
   const invalid = (message: string) =>
     new OrchestratorMcpFailure({ code: "invalid_request", message });
 
@@ -176,7 +178,7 @@ const make = Effect.gen(function* () {
 
   const check = Effect.fn("BotAdmin.check")(function* (
     providers: ReadonlyArray<ServerProvider>,
-    ref: { readonly instanceId: string; readonly model: string },
+    ref: ModelSelection | { readonly instanceId: string; readonly model: string },
     allowCodex: boolean,
   ) {
     const provider = providers.find((p) => p.instanceId === ref.instanceId);
@@ -192,7 +194,11 @@ const make = Effect.gen(function* () {
       return yield* invalid(
         `"${ref.instanceId}" has no model "${ref.model}". It has: ${offered(provider).join(", ")}.`,
       );
-    return { instanceId: provider.instanceId, model: ref.model } satisfies ModelSelection;
+    return {
+      instanceId: provider.instanceId,
+      model: ref.model,
+      ...("options" in ref && ref.options !== undefined ? { options: ref.options } : {}),
+    } satisfies ModelSelection;
   });
 
   const resolveModels = Effect.fn("BotAdmin.resolveModels")(function* (input: {
@@ -223,6 +229,8 @@ const make = Effect.gen(function* () {
   ) {
     const providers = yield* configured;
     const cheap = role === "worker" || template === "light";
+    const preset = yield* presets.forTemplate(cheap ? "light" : "opus");
+    if (preset !== undefined) return preset.selection;
     const found = findBotModel(providers, cheap ? BOT_CHEAP_MODELS : [BOT_OPUS_MODEL]);
     if (found) return found;
     return yield* invalid(
@@ -339,9 +347,13 @@ const make = Effect.gen(function* () {
     create: Effect.fn("BotAdmin.create")(function* (caller, input, byUser) {
       yield* callerForUser(caller, byUser);
       const icon = input.icon === undefined ? undefined : yield* iconOf(input.icon);
+      const chosen =
+        input.model === undefined && input.template !== "lead"
+          ? yield* presets.chosenFor("newBots")
+          : undefined;
       const models = yield* resolveModels({
         template: input.template,
-        model: input.model ?? (yield* templateModel(input.template, "main")),
+        model: input.model ?? chosen?.selection ?? (yield* templateModel(input.template, "main")),
         workerModel:
           input.template !== "lead"
             ? undefined
@@ -355,7 +367,7 @@ const make = Effect.gen(function* () {
           ...(input.description === undefined ? {} : { description: input.description }),
           ...(icon === undefined ? {} : { icon }),
           ...models,
-          modelTemplate: input.template,
+          ...(chosen === undefined ? { modelTemplate: input.template } : {}),
           dailyTokenCap: input.dailyTokenCap ?? DEFAULT_BOT_DAILY_TOKEN_CAP,
         })
         .pipe(Effect.mapError(serviceError(input.name)));
@@ -363,7 +375,9 @@ const make = Effect.gen(function* () {
       return saved(
         bot,
         schedules,
-        `Created. Say in one line what you made and its template (${input.template}).`,
+        chosen === undefined
+          ? `Created. Say in one line what you made and its template (${input.template}).`
+          : `Created. Say in one line what you made and that it runs on ${chosen.name}, which the user chose for new bots.`,
       );
     }),
 

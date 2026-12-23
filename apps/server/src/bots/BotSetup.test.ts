@@ -21,12 +21,14 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { AiPresets } from "../ai/AiPresets.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { BotFilesToolkit } from "../mcp/toolkits/botFiles/tools.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as BotService from "./BotService.ts";
 import * as BotSetup from "./BotSetup.ts";
 import * as BotStore from "./BotStore.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import { STEWARD_THREAD_ID } from "./steward.ts";
 
 const model = { instanceId: ProviderInstanceId.make("deepseek"), model: "deepseek-v4.1-flash" };
@@ -445,4 +447,63 @@ it.effect("the main bot's first show_ui ends a pending tour, and only the main b
     yield* setupBots.showUi(scope(MAIN.threadId), { target: "accounts", text: "Tap" });
     assert.deepEqual(state.onboarding, { kickoff: "done", tour: "done" });
   }).pipe(Effect.provide(layer));
+});
+
+it.effect("a first run with a choice puts Main and Steward on the preset it makes, once", () => {
+  const { layer, created, state } = setup({ main: null, others: [STEWARD] });
+  const selection = { ...model, model: "claude-opus-5-6" };
+  const joined: Array<readonly [string, string]> = [];
+  let on = false;
+  let made = 0;
+  return Effect.gen(function* () {
+    const setupBots = yield* BotSetup.BotSetup;
+    const request = {
+      language: "en",
+      experience: "experienced",
+      choice: { connectionId: "anthropic-key", family: "opus", effort: "high" },
+    } as const;
+    const refused = yield* setupBots.setupWithChoice(request).pipe(Effect.flip);
+    assert.equal(refused._tag, "BotsOffError");
+    assert.deepEqual([state.preferences, made], [{}, 0]);
+
+    on = true;
+    const first = yield* setupBots.setupWithChoice(request);
+    const again = yield* setupBots.setupWithChoice({ ...request, language: "uk" });
+    assert.deepEqual([first.created, again], [true, { threadId: first.threadId, created: false }]);
+    assert.equal(made, 1);
+    assert.equal(state.preferences.language, "uk");
+    assert.deepEqual(
+      created.map((input) => input.modelSelection),
+      [selection],
+    );
+    assert.deepEqual(joined, [
+      [STEWARD_THREAD_ID, "smart"],
+      [first.threadId, "smart"],
+    ]);
+  }).pipe(
+    Effect.provide(
+      layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(AiPresets, {
+              ...AiPresets.defaultValue(),
+              first: () =>
+                Effect.sync(() => {
+                  made += 1;
+                  return { id: "smart", selection } as never;
+                }),
+              join: (threadId, presetId) =>
+                Effect.sync(() => {
+                  joined.push([threadId, presetId]);
+                }),
+            }),
+            Layer.succeed(BotSwitch, {
+              ...BotSwitch.defaultValue(),
+              enabled: Effect.sync(() => on),
+            }),
+          ),
+        ),
+      ),
+    ),
+  );
 });

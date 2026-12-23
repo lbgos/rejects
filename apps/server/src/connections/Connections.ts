@@ -28,6 +28,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+import { AiPresets } from "../ai/AiPresets.ts";
 import * as BotBridge from "../bots/BotBridge.ts";
 import * as BotNotifications from "../bots/BotNotifications.ts";
 import * as BotMemoryStore from "../bots/BotMemoryStore.ts";
@@ -176,6 +177,7 @@ const make = Effect.gen(function* () {
   const vault = yield* Vault.VaultClient;
   const bots = yield* BotStore.BotStore;
   const botSwitch = yield* BotSwitch;
+  const presets = yield* AiPresets;
   const memory = yield* BotMemoryStore.BotMemoryStore;
   const secrets = yield* BotSecrets.BotSecrets;
   const notifications = yield* BotNotifications.BotNotifications;
@@ -279,7 +281,10 @@ const make = Effect.gen(function* () {
     items: ReadonlyArray<FeedItem>,
     preferences: ReadonlyArray<string>,
   ) {
-    const model = settings.model ?? cheapestModel(yield* usableProviders);
+    const model =
+      (yield* presets.chosenFor("sorting"))?.selection ??
+      settings.model ??
+      cheapestModel(yield* usableProviders);
     if (model === null) return Option.none();
     return yield* textGeneration
       .generateStructured({

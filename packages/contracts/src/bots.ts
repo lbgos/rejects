@@ -2,6 +2,7 @@ import { ComputerAction } from "./botComputer.ts";
 import { BotReadiness } from "./botReadiness.ts";
 import { BOT_ICON_NAMES } from "./botIcons.ts";
 import * as Schema from "effect/Schema";
+import { AiModelChoice } from "./ai.ts";
 import { MessageId, ThreadId, ProjectId } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import type { ProviderInstanceId } from "./providerInstance.ts";
@@ -534,6 +535,23 @@ export const BotPreferences = Schema.Struct({
   timeZone: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
 });
 export type BotPreferences = typeof BotPreferences.Type;
+/**
+ * The hub's form of `BOTS_ENDPOINTS.setup`, on the same path. Its `choice` writes the first preset,
+ * so it needs the settings scope.
+ */
+export const BOTS_SETUP_WITH_CHOICE = {
+  payload: Schema.Struct({
+    language: Schema.Literals(["en", "uk", "ru"]),
+    experience: Schema.Literals(["new", "experienced"]),
+    choice: AiModelChoice,
+  }),
+  success: Schema.Struct({
+    threadId: ThreadId,
+    /** False: there was a main bot already, and `choice` was not used. */
+    created: Schema.Boolean,
+  }),
+  scope: AuthSettingsWriteScope,
+} as const;
 export const BOTS_ENDPOINTS = {
   list: {
     path: "/api/bots/list",

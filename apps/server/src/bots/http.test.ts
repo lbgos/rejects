@@ -26,7 +26,7 @@ import * as BotService from "./BotService.ts";
 import * as BotSetup from "./BotSetup.ts";
 import * as BotStore from "./BotStore.ts";
 import { BotsOffError, BotSwitch } from "./BotSwitch.ts";
-import { layer, route, routeWithScopes } from "./http.ts";
+import { layer, route, routeWithScopes, setupRoute } from "./http.ts";
 import * as StuckControls from "./StuckControls.ts";
 
 const record = Schema.decodeSync(BotRecord)({
@@ -85,6 +85,46 @@ const serve = () => {
   const post = (path: string, scopes: string, body: object) => handler(request(path, scopes, body));
   return { calls, post, [Symbol.asyncDispose]: dispose };
 };
+
+describe("First run", () => {
+  it("a choice of model needs the settings scope; the older form keeps the operate one", async () => {
+    const calls: Array<string> = [];
+    const { handler, dispose } = HttpRouter.toWebHandler(
+      setupRoute({
+        setup: () => Effect.sync(() => (calls.push("setup"), record)),
+        setupWithChoice: () =>
+          Effect.sync(() => (calls.push("choice"), { threadId: record.threadId, created: true })),
+      } as never).pipe(Layer.provideMerge(layerAuth)),
+      { disableLogger: true },
+    );
+    const older = { language: "en", experience: "new" };
+    const chosen = { ...older, choice: { connectionId: "anthropic-key", family: "opus" } };
+    const post = async (scopes: string, body: object) => {
+      const response = await handler(request(BOTS_ENDPOINTS.setup.path, scopes, body));
+      return [response.status, await response.json()] as const;
+    };
+
+    expect((await post("orchestration:operate", chosen))[0]).toBe(403);
+    expect((await post("settings:write", older))[0]).toBe(403);
+    expect(calls).toEqual([]);
+    expect(await post("settings:write", { ...chosen, language: "xx" })).toEqual([
+      400,
+      {
+        error: {
+          code: "invalid",
+          message: "Something here is not valid. Check it and try again.",
+        },
+      },
+    ]);
+    expect(await post("settings:write", chosen)).toEqual([
+      200,
+      { threadId: record.threadId, created: true },
+    ]);
+    expect((await post("orchestration:operate", older))[1]).toMatchObject({ name: "Homelab" });
+    expect(calls).toEqual(["choice", "setup"]);
+    await dispose();
+  });
+});
 
 describe("Local network access", () => {
   it("only a session with the settings scope sets it; a bot edit cannot carry it", async () => {

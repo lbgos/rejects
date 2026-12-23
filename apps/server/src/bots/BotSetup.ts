@@ -2,7 +2,8 @@
 import {
   BOT_EXAMPLE_MESSAGE_PREFIX,
   BOT_KICKOFF_MESSAGE_PREFIX,
-  BOTS_ENDPOINTS,
+  type BOTS_ENDPOINTS,
+  type BOTS_SETUP_WITH_CHOICE,
   isBotKickoffMessage,
   type BotInput,
   type BotRecord,
@@ -25,11 +26,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import type { AiWriteError } from "../ai/AiConnections.ts";
+import { AiPresets } from "../ai/AiPresets.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import type { BotToolName } from "../mcp/BotTools.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as BotService from "./BotService.ts";
 import * as BotStore from "./BotStore.ts";
+import { BotsOffError, BotSwitch } from "./BotSwitch.ts";
 import { userTaskPrefix, wakeLanguageLine } from "./instructions.ts";
 import { chatLanguageOf } from "./language.ts";
 import { STEWARD_MODEL, STEWARD_THREAD_ID } from "./steward.ts";
@@ -192,6 +196,13 @@ export class BotSetup extends Context.Service<
     readonly setup: (
       preferences: typeof BOTS_ENDPOINTS.setup.payload.Type,
     ) => Effect.Effect<BotRecord, BotService.BotServiceError | BotStore.BotStoreError>;
+    /** Makes the first preset from the choice and puts the main bot on it. */
+    readonly setupWithChoice: (
+      request: typeof BOTS_SETUP_WITH_CHOICE.payload.Type,
+    ) => Effect.Effect<
+      typeof BOTS_SETUP_WITH_CHOICE.success.Type,
+      BotService.BotServiceError | BotStore.BotStoreError | BotsOffError | AiWriteError
+    >;
     /** `show_ui`: the main bot points at a place in the app; its first call ends a pending tour. */
     readonly showUi: (
       scope: McpInvocationContext.McpInvocationScope,
@@ -206,6 +217,8 @@ const make = Effect.gen(function* () {
   const service = yield* BotService.BotService;
   const threads = yield* Threads.ThreadManagementService;
   const crypto = yield* SecureRandom.SecureRandom;
+  const presets = yield* AiPresets;
+  const botSwitch = yield* BotSwitch;
   const refuse = (message: string) =>
     new OrchestratorMcpFailure({ code: "capability_denied", message });
   const invalid = (message: string) =>
@@ -252,6 +265,7 @@ const make = Effect.gen(function* () {
   const createMain = Effect.fn("BotSetup.createMain")(function* (
     language: BotTextLanguage,
     picked: ModelSelection | undefined,
+    presetId: string | undefined,
   ) {
     const model = picked ?? (yield* BotStore.standingBot(bots))?.modelSelection ?? STEWARD_MODEL;
     const input = templateBot(botTemplate("main"), language, model);
@@ -262,7 +276,39 @@ const make = Effect.gen(function* () {
           bots.named(input.name).pipe(Effect.filterOrFail(Predicate.isNotUndefined, () => error)),
       ),
     );
+    if (presetId !== undefined) yield* presets.join(main.threadId, presetId);
     yield* bots.setMainBot(main.threadId);
+    return main;
+  });
+
+  const prepare = Effect.fn("BotSetup.prepare")(function* (
+    { language, experience, modelSelection }: typeof BOTS_ENDPOINTS.setup.payload.Type,
+    presetId?: string,
+  ) {
+    yield* bots.setPreferences({ language, experience });
+    const current = yield* bots.mainBot;
+    const existing = current === undefined ? undefined : yield* bots.get(current);
+    const firstRun =
+      existing === undefined &&
+      (yield* bots.list).every((bot) => bot.threadId === STEWARD_THREAD_ID);
+    // Only a fresh instance's first run greets and tours; one that already had a main bot never
+    // does. The greeting stays due until its wake starts, so a cut-off first run resumes it.
+    yield* bots.updateOnboarding((onboarding) =>
+      firstRun && onboarding.kickoff === undefined
+        ? { ...onboarding, kickoff: "pending", tour: "pending" }
+        : onboarding,
+    );
+    // The first run's pick also moves Steward off its default model, which a new machine lacks.
+    if (firstRun && modelSelection !== undefined && (yield* bots.get(STEWARD_THREAD_ID))) {
+      if (presetId !== undefined) yield* presets.join(STEWARD_THREAD_ID, presetId);
+      else
+        yield* presets.handEdit(STEWARD_THREAD_ID, { modelSelection }, () =>
+          bots.edit(STEWARD_THREAD_ID, (steward) => ({ ...steward, modelSelection })),
+        );
+    }
+    const main = existing ?? (yield* createMain(language, modelSelection, presetId));
+    // A greeting that did not start stays due; the next start or first run tries again.
+    yield* greet(main).pipe(Effect.ignore({ log: true }));
     return main;
   });
 
@@ -308,8 +354,15 @@ const make = Effect.gen(function* () {
       )
         return yield* refuse(CREATE_REFUSED);
       const language = yield* chatLanguageOf(threads, main.threadId);
+      const preset = (yield* presets.chosenFor("newBots")) ?? (yield* presets.of(main.threadId));
       const record = yield* service
-        .create(templateBot(botTemplate(id), language, main.modelSelection))
+        .create(
+          templateBot(
+            botTemplate(id),
+            language,
+            preset === undefined ? main.modelSelection : preset.selection,
+          ),
+        )
         .pipe(
           Effect.mapError((error) =>
             error._tag === "BotStoreError" && error.operation === "duplicate"
@@ -317,6 +370,7 @@ const make = Effect.gen(function* () {
               : invalid(error.message),
           ),
         );
+      if (preset !== undefined) yield* presets.join(record.threadId, preset.id);
       yield* updateOnboarding(({ proposal: current, ...rest }) => {
         const left = current?.bots.filter((bot) => bot.template !== id) ?? [];
         return current === undefined || left.length === 0
@@ -361,27 +415,16 @@ const make = Effect.gen(function* () {
       };
     }),
 
-    setup: Effect.fn("BotSetup.setup")(function* ({ language, experience, modelSelection }) {
-      yield* bots.setPreferences({ language, experience });
-      const current = yield* bots.mainBot;
-      const existing = current === undefined ? undefined : yield* bots.get(current);
-      const firstRun =
-        existing === undefined &&
-        (yield* bots.list).every((bot) => bot.threadId === STEWARD_THREAD_ID);
-      // Only a fresh instance's first run greets and tours; one that already had a main bot never
-      // does. The greeting stays due until its wake starts, so a cut-off first run resumes it.
-      yield* bots.updateOnboarding((onboarding) =>
-        firstRun && onboarding.kickoff === undefined
-          ? { ...onboarding, kickoff: "pending", tour: "pending" }
-          : onboarding,
-      );
-      // The first run's pick also moves Steward off its default model, which a new machine lacks.
-      if (firstRun && modelSelection !== undefined && (yield* bots.get(STEWARD_THREAD_ID)))
-        yield* bots.edit(STEWARD_THREAD_ID, (steward) => ({ ...steward, modelSelection }));
-      const main = existing ?? (yield* createMain(language, modelSelection));
-      // A greeting that did not start stays due; the next start or first run tries again.
-      yield* greet(main).pipe(Effect.ignore({ log: true }));
-      return main;
+    setup: (preferences) => prepare(preferences),
+
+    setupWithChoice: Effect.fn("BotSetup.setupWithChoice")(function* ({ choice, ...preferences }) {
+      if (!(yield* botSwitch.enabled)) return yield* new BotsOffError();
+      const mainId = yield* bots.mainBot;
+      if (mainId !== undefined && (yield* bots.get(mainId)))
+        return { threadId: (yield* prepare(preferences)).threadId, created: false };
+      const preset = yield* presets.first(choice);
+      const main = yield* prepare({ ...preferences, modelSelection: preset.selection }, preset.id);
+      return { threadId: main.threadId, created: true };
     }),
 
     showUi: Effect.fn("BotSetup.showUi")(function* (scope, input) {

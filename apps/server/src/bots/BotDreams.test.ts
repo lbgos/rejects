@@ -21,6 +21,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as TestClock from "effect/testing/TestClock";
+import { AiPresets } from "../ai/AiPresets.ts";
 import * as Config from "../config.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
@@ -273,8 +274,11 @@ it.effect(
     }).pipe(Effect.provide(layerStores("bot-dreams-store-"))),
 );
 
-it.effect("runs on its own model when one is picked, else on the Steward's", () =>
+it.effect("runs on the preset for it, else on its own model, else on the Steward's", () =>
   Effect.gen(function* () {
+    let nightly: { readonly selection: typeof DEEPSEEK } | undefined = {
+      selection: { ...DEEPSEEK, model: "oak-8b" },
+    };
     const prompts = yield* Ref.make<ReadonlyArray<string>>([]);
     const store = yield* Store.BotStore;
     const memory = yield* Memory.BotMemoryStore;
@@ -298,6 +302,13 @@ it.effect("runs on its own model when one is picked, else on the Steward's", () 
                         : [],
                   }),
               }),
+              Layer.succeed(AiPresets, {
+                ...AiPresets.defaultValue(),
+                chosenFor: () => Effect.sync(() => nightly as never),
+                clearNightly: Effect.sync(() => {
+                  nightly = undefined;
+                }),
+              }),
               Layer.mock(TextGeneration.TextGeneration)({
                 generateStructured: (input) =>
                   Effect.gen(function* () {
@@ -314,7 +325,13 @@ it.effect("runs on its own model when one is picked, else on the Steward's", () 
       ),
     );
 
-    const before = yield* dreams.state;
+    yield* dreams.check;
+    assert.equal((yield* dreams.state).modelSelection?.model, "oak-8b");
+    assert.deepEqual(yield* Ref.getAndSet(prompts, []), ["oak-8b", "oak-8b"]);
+    yield* memory.edit(HOMELAB, (all) => [...all, note("n2", "NAS has 8 disks.", "Homelab", "m1")]);
+    yield* memory.edit("you", (all) => [...all, note("u2", "Has a cat.", "user")]);
+    // An older page that knows no presets clears the choice, and later picks a model itself.
+    const before = yield* dreams.set({ modelSelection: null });
     assert.isNull(before.modelSelection);
     assert.equal(before.fallbackModelSelection.model, DEEPSEEK.model);
     const picked = yield* dreams.set({

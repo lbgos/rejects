@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import { AiPresets } from "../ai/AiPresets.ts";
 import * as Config from "../config.ts";
 import * as Memory from "./BotMemoryStore.ts";
 import { BotSwitch } from "./BotSwitch.ts";
@@ -107,6 +108,7 @@ const make = Effect.gen(function* () {
   const textGeneration = yield* TextGeneration.TextGeneration;
   const lock = yield* Semaphore.make(1);
   const botSwitch = yield* BotSwitch;
+  const presets = yield* AiPresets;
   /** Fills a custom bot's missing description and starters once; a failure leaves them empty. */
   const fillEmptyChat = Effect.fn("BotService.fillEmptyChat")(
     function* (bot: BotRecord) {
@@ -227,6 +229,7 @@ const make = Effect.gen(function* () {
           notifiedAt: null,
         };
         yield* store.put(bot);
+        yield* presets.created(bot);
         yield* threads.dispatch({
           type: "thread.pin",
           commandId: CommandId.make(`bots:pin:${uuid}`),
@@ -355,6 +358,7 @@ const make = Effect.gen(function* () {
           for (const task of (yield* tasks.list()).tasks)
             if (task.threadId === bot.threadId) yield* tasks.delete({ id: task.id });
           yield* store.remove(bot.threadId);
+          yield* presets.forget(bot.threadId);
           yield* memory.drop(bot.threadId).pipe(Effect.ignore({ log: true }));
           if (bot.localNetwork?.length) yield* sandbox.publishNetwork;
           // Its tab closes in the background; an unreachable computer must not hold up the delete.
@@ -381,28 +385,36 @@ const make = Effect.gen(function* () {
           )
             return yield* new Store.BotStoreError({ operation: "duplicate" });
           const id = yield* crypto.uuidV4();
-          yield* threads.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make(`bots:model:${id}`),
-            threadId: bot.threadId,
-            modelSelection: input.modelSelection,
+          const save = Effect.fn("BotService.saveEdit")(function* (modelSelection: ModelSelection) {
+            yield* threads.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make(`bots:model:${id}`),
+              threadId: bot.threadId,
+              modelSelection,
+            });
+            yield* threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`bots:name:${id}`),
+              threadId: bot.threadId,
+              title: input.name,
+            });
+            const used =
+              (yield* store.list).find((b) => b.threadId === bot.threadId)?.tokensToday ?? 0;
+            return yield* store.edit(bot.threadId, (current) => {
+              // The input sets the models whole: a model picked by hand drops the template.
+              const {
+                stopReason,
+                modelTemplate: _template,
+                workerModel: _worker,
+                ...rest
+              } = current;
+              // A stop reason describes the cap that was hit; raising the cap above usage clears it.
+              const kept =
+                input.dailyTokenCap > used || stopReason === undefined ? {} : { stopReason };
+              return { ...rest, ...kept, ...input, modelSelection };
+            });
           });
-          yield* threads.dispatch({
-            type: "thread.metadata.update",
-            commandId: CommandId.make(`bots:name:${id}`),
-            threadId: bot.threadId,
-            title: input.name,
-          });
-          const used =
-            (yield* store.list).find((b) => b.threadId === bot.threadId)?.tokensToday ?? 0;
-          return yield* store.edit(bot.threadId, (current) => {
-            // The input sets the models whole: a model picked by hand drops the template.
-            const { stopReason, modelTemplate: _template, workerModel: _worker, ...rest } = current;
-            // A stop reason describes the cap that was hit; raising the cap above usage clears it.
-            const kept =
-              input.dailyTokenCap > used || stopReason === undefined ? {} : { stopReason };
-            return { ...rest, ...kept, ...input };
-          });
+          return yield* presets.handEdit(bot.threadId, input, save);
         }).pipe(
           Effect.mapError((cause) =>
             isStoreError(cause) || isServiceError(cause) ? cause : new BotServiceError({ cause }),
