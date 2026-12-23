@@ -287,3 +287,12 @@ export const PHONE_BROWSER_SCRIPT = `(() => {
     Object.defineProperty(Navigator.prototype, 'deviceMemory', { get: () => 8, configurable: true });
   } catch {}
 })()`;
+
+/** For chrome://settings: turns off the profile's form filling, card filling and password saving. */
+export const FORM_DATA_OFF_SCRIPT = `(async () => {
+  const settings = globalThis.chrome?.settingsPrivate;
+  if (!settings) return;
+  for (const name of ['autofill.profile_enabled', 'autofill.credit_card_enabled', 'credentials_enable_service', 'credentials_enable_autosignin']) {
+    try { await settings.setPref(name, false); } catch {}
+  }
+})()`;

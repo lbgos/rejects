@@ -387,6 +387,8 @@ export const layerOtlpTracesProxyRoute = HttpRouter.add(
   ),
 );
 
+/** Each request there is a few typed letters, and its trace would keep their time and length. */
+const SIGN_IN_SHEET_ROUTE_PREFIX = "/api/connections/sheet";
 const UNTRACED_REQUEST_PATHS: ReadonlySet<string> = new Set([OTLP_TRACES_PROXY_PATH]);
 
 // HttpRouter.serve builds routes privately; provide the server-wide TracerDisabledWhen to the served layer.
@@ -396,6 +398,7 @@ const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)((
   // Signed URLs carry bearer tokens in the path, so they never reach a trace.
   return (
     UNTRACED_REQUEST_PATHS.has(path) ||
+    path.startsWith(`${SIGN_IN_SHEET_ROUTE_PREFIX}/`) ||
     path.startsWith(`${WEBHOOK_ROUTE_PREFIX}/`) ||
     path.startsWith(`${ASSET_ROUTE_PREFIX}/`) ||
     path.startsWith(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`)

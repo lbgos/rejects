@@ -17,6 +17,7 @@ import { issueReasons, traceResponse, traceSummary, tracedText, tracedUrl } from
 import {
   CLICK_GUARD_SCRIPT,
   focusScript,
+  FORM_DATA_OFF_SCRIPT,
   PHONE_BROWSER_SCRIPT,
   SHEET_FOCUS_SCRIPT,
   SNAPSHOT_SCRIPT,
@@ -1109,6 +1110,17 @@ export const makeBrowsers = (
     }
   };
 
+  /**
+   * Chromium stores what is typed into forms, sign-in names included, and offers to save passwords. Only its
+   * settings page switches that off for a profile. The headless shell has neither the page nor the storing.
+   */
+  const keepNoFormData = async (session: Session) => {
+    await page(session, "Page.enable");
+    await page(session, "Page.navigate", { url: "chrome://settings/help" });
+    await evaluate(session, FORM_DATA_OFF_SCRIPT);
+    await emptyWithin(session, CALL_TIMEOUT_MS);
+  };
+
   const attach = async (session: Session, profile: string) => {
     await send(session, "Target.setDiscoverTargets", { discover: true });
     const { targetInfos } = (await send(session, "Target.getTargets")) as {
@@ -1127,6 +1139,7 @@ export const makeBrowsers = (
     session.mainSession = sessionId;
     session.mainTarget = targetId;
     session.activeTarget = targetId;
+    await keepNoFormData(session);
     const { product } = (await send(session, "Browser.getVersion")) as { product: string };
     session.agent = browserAgent(product, profile);
     // New pages (popups, new tabs) attach held, before any of their script runs.

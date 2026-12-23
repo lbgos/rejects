@@ -143,7 +143,7 @@ describe("browser API CORS", () => {
 });
 
 describe("untraced requests", () => {
-  it.effect("keeps signed asset and upload URLs out of HTTP server spans", () =>
+  it.effect("keeps signed URLs and typing on the sign-in sheet out of HTTP server spans", () =>
     Effect.gen(function* () {
       const serverSpans: Array<string> = [];
       const layerTracer = Layer.succeed(
@@ -164,6 +164,7 @@ describe("untraced requests", () => {
             `${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/*`,
             HttpServerResponse.empty(),
           );
+          yield* router.add("POST", "/api/connections/sheet/*", HttpServerResponse.empty());
           yield* router.add("GET", "/api/environment", HttpServerResponse.empty());
         }),
       );
@@ -176,13 +177,14 @@ describe("untraced requests", () => {
       );
       const client = Context.get(services, HttpClient.HttpClient);
 
-      // Each URL is a bearer credential: url.full and url.path would carry it.
+      // A signed URL is a bearer credential; the sheet's spans would time each typed letter.
       for (const request of [
         HttpClientRequest.get(`${ASSET_ROUTE_PREFIX}/payload.signature/image.png`),
         HttpClientRequest.get(`${ASSET_ROUTE_PREFIX}/payload.signature/image.png?v=1`),
         HttpClientRequest.post(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/payload.signature`),
         HttpClientRequest.post(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/payload.signature?v=1`),
         HttpClientRequest.head(`${ASSET_ROUTE_PREFIX}/payload.signature/image.png`),
+        HttpClientRequest.post("/api/connections/sheet/input"),
       ]) {
         expect((yield* client.execute(request)).status).toBe(204);
       }

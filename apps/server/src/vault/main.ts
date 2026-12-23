@@ -307,6 +307,7 @@ export function runVault(argv: ReadonlyArray<string>) {
   const sessionsHost = flag(argv, "sessions-host", "127.0.0.1");
   const sessionsUser = flag(argv, "sessions-user", "rejects-sessions");
   const sessionStore = flag(argv, "session-store", "");
+  const sheetTrace = argv.includes("--sheet-trace");
   const egressPorts = portRange(flag(argv, "egress-ports", EGRESS_PORTS.join("-")));
   const sshTarget = {
     host: sessionsHost,
@@ -319,6 +320,10 @@ export function runVault(argv: ReadonlyArray<string>) {
     yield* FileSystem.FileSystem.pipe(Effect.flatMap((fs) => fs.remove(socket, { force: true })));
     const store = yield* VaultStore.make(stateDir);
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
+    if (sheetTrace)
+      yield* Effect.logWarning(
+        "--sheet-trace is on: paths, messages and errors of the sites on the sign-in sheet go to this log. For tests only.",
+      );
     const vault = makeVault({
       store,
       flows: yield* makeFlows,
@@ -327,7 +332,7 @@ export function runVault(argv: ReadonlyArray<string>) {
       slack: yield* makeSlack,
       browsers: makeBrowsers(sshTarget, undefined, {
         proxyPorts: egressPorts,
-        trace: (line) => runFork(Effect.logInfo(line)),
+        ...(sheetTrace ? { trace: (line) => runFork(Effect.logInfo(line)) } : {}),
         ...(sessionStore ? { lease: makeSshLease(sshTarget, sessionStore) } : {}),
       }),
     });
