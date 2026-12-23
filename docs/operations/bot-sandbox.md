@@ -94,7 +94,7 @@ The server checks the rule before every launch: a process in the cgroup must fai
 
 Bots reach the server's port, so being on this machine proves nothing once there are bots. A server bound to loopback signs in a local browser by itself only until the first bot is added or the built-in Steward first runs. It never starts again, not even after the last bot is deleted, since a deleted bot can leave a process or a browser tab behind. Browsers signed in before stay signed in; another one uses the link `rejects pair` prints.
 
-A trusted proxy's headers are refused from loopback unless `T3CODE_TRUSTED_PROXY_CIDRS` names it. No bot gets an account on the app's own addresses (learned from the owner's signed-in browsers), on the host of `T3CODE_TRUSTED_PROXY_SIGN_IN_URL`, or on `telegram.org`: signed in there, it could answer its own cards. This refusal covers account cards only: never sign in to the app on a bot's screen, and never give a bot that password. A site that shares a sign-in with the app under another name is not known to the server.
+A trusted proxy's headers are refused from loopback unless `T3CODE_TRUSTED_PROXY_CIDRS` names it. No bot gets an account on the app's own addresses (learned from the owner's signed-in browsers), on the host of `T3CODE_TRUSTED_PROXY_SIGN_IN_URL`, or on `telegram.org`: signed in there, it could answer its own cards. The sign-in sheet loads none of them either. This refusal covers account cards only: never sign in to the app on a bot's screen, and never give a bot that password. A site that shares a sign-in with the app under another name is not known to the server.
 
 ## Computer
 
