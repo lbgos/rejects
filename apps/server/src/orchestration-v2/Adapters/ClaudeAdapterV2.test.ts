@@ -671,6 +671,99 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     assert.isUndefined(ClaudeAdapterV2.makeClaudeQueryOptions(base).title);
   });
 
+  it.each([
+    ["--tools default", { tools: "default" }],
+    ["--tools=Read", { tools: "Read" }],
+    ["--mcp-config /owner/mcp.json", { "mcp-config": "/owner/mcp.json" }],
+    ["--tools Read --tools=default -t Bash", { tools: "default" }],
+    ["--thinking-display=--tools=default", { "thinking-display": "--tools=default" }],
+    ["--add-dir /owner --dangerously-skip-permissions", {}],
+    ["--permission-mode=bypassPermissions --append-system-prompt-file rules.md", {}],
+  ] as const)("ignores %s for a bot with no built-in tools", (launchArgs, normalExtraArgs) => {
+    const base = {
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "tools-off-launch-args",
+      resume: false,
+      cwd: "/workspace",
+      settings: { ...DEFAULT_CLAUDE_SETTINGS, launchArgs },
+      appendSystemPromptFileText: "File sentinel",
+    } as const;
+    const toolsOff = (settings: typeof base.settings | typeof DEFAULT_CLAUDE_SETTINGS) =>
+      ClaudeAdapterV2.makeClaudeQueryOptions({
+        ...base,
+        settings,
+        tools: [],
+        builtinTools: "none",
+      });
+    const options = toolsOff(base.settings);
+    assert.deepEqual(options, toolsOff(DEFAULT_CLAUDE_SETTINGS));
+    assert.deepEqual(options.extraArgs, { "thinking-display": "summarized" });
+    assert.notInclude(JSON.stringify(options.systemPrompt), "File sentinel");
+    const normal = ClaudeAdapterV2.makeClaudeQueryOptions(base);
+    assert.deepInclude(normal.extraArgs, normalExtraArgs);
+    assert.include(JSON.stringify(normal.systemPrompt), "File sentinel");
+  });
+
+  it("closes host file mentions, the owner's MCP servers and hooks when a bot has no built-in tools", () => {
+    const base = {
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "tools-off-bot",
+      resume: false,
+      cwd: "/workspace",
+      standingInstructions: "You are Ada.",
+      mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1:43123/mcp" } },
+      environment: {
+        CLAUDE_CODE_DISABLE_FILE_MENTIONS: "0",
+        ENABLE_CLAUDEAI_MCP_SERVERS: "true",
+        CLAUDE_CODE_DISABLE_CLAUDE_MDS: "0",
+        KEPT: "1",
+      },
+      sdkSettings: {
+        disableAllHooks: false,
+        env: {
+          CLAUDE_CODE_DISABLE_FILE_MENTIONS: "0",
+          ENABLE_CLAUDEAI_MCP_SERVERS: "true",
+          CLAUDE_CODE_DISABLE_CLAUDE_MDS: "0",
+          KEPT: "2",
+        },
+      },
+    } as const;
+    const open = ClaudeAdapterV2.makeClaudeQueryOptions({ ...base, builtinTools: "none" });
+    assert.equal(open.env?.CLAUDE_CODE_DISABLE_FILE_MENTIONS, "1");
+    assert.equal(open.env?.ENABLE_CLAUDEAI_MCP_SERVERS, "false");
+    assert.equal(open.env?.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1");
+    assert.equal(open.env?.KEPT, "1");
+    assert.equal(open.strictMcpConfig, true);
+    assert.equal(
+      open.settings && typeof open.settings === "object"
+        ? open.settings.disableAllHooks
+        : undefined,
+      true,
+    );
+    const settingsEnv =
+      open.settings && typeof open.settings === "object" ? open.settings.env : undefined;
+    assert.equal(settingsEnv?.CLAUDE_CODE_DISABLE_FILE_MENTIONS, "1");
+    assert.equal(settingsEnv?.ENABLE_CLAUDEAI_MCP_SERVERS, "false");
+    assert.equal(settingsEnv?.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1");
+    assert.equal(settingsEnv?.KEPT, "2");
+    assert.isDefined(open.mcpServers?.["t3-code"]);
+
+    const normal = ClaudeAdapterV2.makeClaudeQueryOptions(base);
+    assert.isUndefined(normal.strictMcpConfig);
+    assert.equal(normal.env?.CLAUDE_CODE_DISABLE_FILE_MENTIONS, "0");
+    assert.equal(normal.env?.ENABLE_CLAUDEAI_MCP_SERVERS, "true");
+    assert.equal(normal.env?.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "0");
+    assert.equal(
+      normal.settings && typeof normal.settings === "object"
+        ? normal.settings.disableAllHooks
+        : undefined,
+      false,
+    );
+    const noWeb = ClaudeAdapterV2.makeClaudeQueryOptions({ ...base, builtinTools: "noWeb" });
+    assert.isUndefined(noWeb.strictMcpConfig);
+    assert.equal(noWeb.env?.CLAUDE_CODE_DISABLE_FILE_MENTIONS, "0");
+  });
+
   it("reopens a live query when a bot's standing instructions change", () => {
     const policy = ClaudeAdapterV2.claudeRuntimeQueryPolicyForRuntimePolicy(
       ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
@@ -1255,8 +1348,12 @@ describe("ClaudeAdapterV2 Auto-accept edits", () => {
   );
 });
 
-describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
-  const startTurnWithLaunchArgs = Effect.fnUntraced(function* (launchArgs: string, cwd: string) {
+describe("ClaudeAdapterV2 turn launch", () => {
+  const startTurnWithLaunchArgs = Effect.fnUntraced(function* (
+    launchArgs: string,
+    cwd: string,
+    builtinTools?: "none",
+  ) {
     const fileSystem = yield* FileSystem.FileSystem;
     const opened: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
     const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
@@ -1299,6 +1396,7 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
       runtimeMode: "full-access",
       interactionMode: "default",
       cwd,
+      ...(builtinTools === undefined ? {} : { builtinTools }),
     });
     const threadId = ThreadId.make("thread-claude-append-file");
     const runtime = yield* adapter.openSession({
@@ -1490,6 +1588,41 @@ describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
         makeProviderFailure({ cause: exit.cause, class: "provider_error" }).message,
         expectedMessage(cwd),
       );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  // Claude Code refuses --strict-mcp-config next to a managed MCP file.
+  it.effect("refuses only a bot with no built-in tools next to a managed MCP file", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-managed-mcp-" });
+      const onManagedHost = Effect.provideService(FileSystem.FileSystem, {
+        ...fileSystem,
+        exists: (filePath) =>
+          filePath.endsWith("managed-mcp.json")
+            ? Effect.succeed(true)
+            : fileSystem.exists(filePath),
+      });
+      const refused = yield* startTurnWithLaunchArgs("", cwd, "none").pipe(onManagedHost);
+      assert.lengthOf(refused.opened, 0);
+      assert.isTrue(Exit.isFailure(refused.exit));
+      if (!Exit.isFailure(refused.exit)) return;
+      const message = makeProviderFailure({
+        cause: refused.exit.cause,
+        class: "provider_error",
+      }).message;
+      assert.include(message, "managed-mcp.json");
+      const normal = yield* startTurnWithLaunchArgs("", cwd).pipe(onManagedHost);
+      assert.lengthOf(normal.opened, 1);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

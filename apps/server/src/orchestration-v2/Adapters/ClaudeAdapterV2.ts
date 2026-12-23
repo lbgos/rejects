@@ -192,6 +192,7 @@ import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import {
   claudeLocalSettingsDirectory,
   claudeSignedOutMessage,
+  hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
@@ -655,6 +656,7 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
+  readonly requireClaudeCodeVersion?: string;
 }
 
 export interface ClaudeAgentSdkQuerySession {
@@ -720,6 +722,29 @@ export class ClaudeCodeRootRefusalError extends Schema.TaggedError<ClaudeCodeRoo
 ) {
   override get message(): string {
     return `Claude Code exited before it started: ${CLAUDE_ROOT_REFUSAL}`;
+  }
+}
+
+export class ClaudeCodeToolsOffVersionError extends Schema.TaggedError<ClaudeCodeToolsOffVersionError>()(
+  "ClaudeCodeToolsOffVersionError",
+  {
+    required: Schema.String,
+    found: Schema.optional(Schema.String),
+  },
+) {
+  override get message(): string {
+    return this.found === undefined
+      ? `Claude Code did not report its version; a bot with its built-in tools turned off needs Claude Code ${this.required} or later. Run \`claude update\`, then send the message again.`
+      : `Claude Code ${this.found} is too old for a bot with its built-in tools turned off; it needs ${this.required} or later. Run \`claude update\`, then send the message again.`;
+  }
+}
+
+export class ClaudeCodeToolsOffManagedMcpError extends Schema.TaggedError<ClaudeCodeToolsOffManagedMcpError>()(
+  "ClaudeCodeToolsOffManagedMcpError",
+  {},
+) {
+  override get message(): string {
+    return "This machine has a Claude Code managed-mcp.json, which adds MCP servers T3 Code cannot turn off, so a bot with its built-in tools turned off cannot run here. Remove that file or turn the bot's built-in tools on, then send the message again.";
   }
 }
 
@@ -1554,6 +1579,18 @@ export const layerQueryRunner: Layer.Layer<
             });
             return child;
           };
+          const startupError = Effect.fnUntraced(function* (cause: unknown, method: string) {
+            if (!answered) {
+              yield* Effect.promise(() => stderrClosed).pipe(
+                Effect.timeoutOption(CLAUDE_STDERR_DRAIN_TIMEOUT),
+              );
+            }
+            const refusedRoot = !answered && stderrTail.includes(CLAUDE_ROOT_REFUSAL);
+            return yield* queryRunnerError(
+              refusedRoot ? new ClaudeCodeRootRefusalError({ cause }) : cause,
+              method,
+            );
+          });
           const queryRuntime = yield* Effect.uninterruptibleMask((restore) =>
             Effect.try({
               try: () =>
@@ -1566,52 +1603,76 @@ export const layerQueryRunner: Layer.Layer<
               Effect.tap((queryRuntime) =>
                 restore(
                   Effect.gen(function* () {
-                    if (mcpServers !== undefined) {
-                      const timedOut = (phase: ClaudeMcpRegistrationTimeoutError["phase"]) => () =>
-                        Effect.logWarning("orchestration-v2.claude-mcp-registration-timeout", {
-                          threadId: input.threadId,
-                          providerSessionId: input.providerSessionId,
-                          phase,
-                        }).pipe(
-                          Effect.andThen(
-                            Effect.fail(
-                              queryRunnerError(
-                                new ClaudeMcpRegistrationTimeoutError({ phase }),
-                                phase,
-                              ),
+                    const timedOut = (phase: ClaudeMcpRegistrationTimeoutError["phase"]) => () =>
+                      Effect.logWarning("orchestration-v2.claude-mcp-registration-timeout", {
+                        threadId: input.threadId,
+                        providerSessionId: input.providerSessionId,
+                        phase,
+                      }).pipe(
+                        Effect.andThen(
+                          Effect.fail(
+                            queryRunnerError(
+                              new ClaudeMcpRegistrationTimeoutError({ phase }),
+                              phase,
                             ),
                           ),
-                        );
+                        ),
+                      );
+                    if (mcpServers !== undefined || input.requireClaudeCodeVersion !== undefined) {
                       // The SDK leaves query() boot unbounded, and it takes about a minute on a host
                       // with CPUs 12x oversubscribed, so it gets its own, longer deadline.
-                      yield* Effect.promise(() =>
-                        queryRuntime.initializationResult().catch(() => undefined),
-                      ).pipe(
+                      const initialized = yield* Effect.tryPromise({
+                        try: () => queryRuntime.initializationResult(),
+                        catch: (cause) => queryRunnerError(cause, "initialize"),
+                      }).pipe(
+                        // Without a version requirement the message stream reports this failure.
+                        Effect.catch((error) =>
+                          input.requireClaudeCodeVersion === undefined
+                            ? Effect.undefined
+                            : startupError(error.cause, "initialize"),
+                        ),
                         Effect.timeoutOrElse({
                           duration: CLAUDE_BOOT_TIMEOUT,
                           orElse: timedOut("initialize"),
                         }),
                       );
-                      // Errors and mcp_status can echo headers; log only server names.
-                      const failed = yield* Effect.tryPromise({
-                        try: () => queryRuntime.setMcpServers(mcpServers),
-                        catch: (cause) => queryRunnerError(cause, "setMcpServers"),
-                      }).pipe(
-                        Effect.map((result) => Object.keys(result.errors)),
-                        Effect.orElseSucceed(() => Object.keys(mcpServers)),
-                        Effect.timeoutOrElse({
-                          duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
-                          orElse: timedOut("setMcpServers"),
-                        }),
-                      );
-                      if (failed.length > 0) {
-                        yield* Effect.logWarning(
-                          "orchestration-v2.claude-mcp-servers-unavailable",
-                          {
-                            threadId: input.threadId,
-                            servers: failed,
-                          },
+                      if (input.requireClaudeCodeVersion !== undefined) {
+                        const found = initialized?.claude_code_version;
+                        if (
+                          found === undefined ||
+                          compareSemverVersions(found, input.requireClaudeCodeVersion) < 0
+                        ) {
+                          return yield* queryRunnerError(
+                            new ClaudeCodeToolsOffVersionError({
+                              required: input.requireClaudeCodeVersion,
+                              ...(found === undefined ? {} : { found }),
+                            }),
+                            "initialize",
+                          );
+                        }
+                      }
+                      if (mcpServers !== undefined) {
+                        // Errors and mcp_status can echo headers; log only server names.
+                        const failed = yield* Effect.tryPromise({
+                          try: () => queryRuntime.setMcpServers(mcpServers),
+                          catch: (cause) => queryRunnerError(cause, "setMcpServers"),
+                        }).pipe(
+                          Effect.map((result) => Object.keys(result.errors)),
+                          Effect.orElseSucceed(() => Object.keys(mcpServers)),
+                          Effect.timeoutOrElse({
+                            duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
+                            orElse: timedOut("setMcpServers"),
+                          }),
                         );
+                        if (failed.length > 0) {
+                          yield* Effect.logWarning(
+                            "orchestration-v2.claude-mcp-servers-unavailable",
+                            {
+                              threadId: input.threadId,
+                              servers: failed,
+                            },
+                          );
+                        }
                       }
                     }
                     yield* logProtocolEvent({
@@ -1657,22 +1718,7 @@ export const layerQueryRunner: Layer.Layer<
               claudeQueryMessages(queryRuntime),
               (cause) => cause,
             ).pipe(
-              Stream.catch((cause) =>
-                Stream.fromEffect(
-                  Effect.gen(function* () {
-                    if (!answered) {
-                      yield* Effect.promise(() => stderrClosed).pipe(
-                        Effect.timeoutOption(CLAUDE_STDERR_DRAIN_TIMEOUT),
-                      );
-                    }
-                    const refusedRoot = !answered && stderrTail.includes(CLAUDE_ROOT_REFUSAL);
-                    return yield* queryRunnerError(
-                      refusedRoot ? new ClaudeCodeRootRefusalError({ cause }) : cause,
-                      "fromAsyncIterable",
-                    );
-                  }),
-                ),
-              ),
+              Stream.catch((cause) => Stream.fromEffect(startupError(cause, "fromAsyncIterable"))),
               Stream.tap(() =>
                 Effect.sync(() => {
                   answered = true;
@@ -2111,8 +2157,10 @@ export function makeClaudeQueryOptions(input: {
   readonly settingsPinned?: boolean;
   // Flag settings, because a user's settings.json env beats the process env in Claude Code.
   readonly toolSearchOverride?: "true";
+  readonly builtinTools?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["builtinTools"];
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
+  const toolsOff = input.builtinTools === "none";
   const {
     // claudeLaunchArgDirectories reads every --add-dir into additionalDirectories.
     "add-dir": _launchArgAddDir,
@@ -2122,13 +2170,19 @@ export function makeClaudeQueryOptions(input: {
     "append-system-prompt-file": _launchArgAppendSystemPromptFile,
     // The SDK replaces this flag with options.settings, so it arrives read as sdkSettings.
     settings: _launchArgSettings,
-    ...extraArgs
+    ...launchExtraArgs
   } = input.settings === undefined ? {} : parseCliArgs(input.settings.launchArgs).flags;
+  // An allowlist: any other launch argument could give a tools-off bot its tools back.
+  const extraArgs: typeof launchExtraArgs = !toolsOff
+    ? launchExtraArgs
+    : launchExtraArgs["thinking-display"] === "omitted"
+      ? { "thinking-display": "omitted" }
+      : {};
   // Claude Code overwrites its CLI append text with the SDK's initialize
   // appendSystemPrompt, so launch-argument text has to travel in that value.
   // The CLI puts file text before inline text and trims one trailing newline.
   const launchAppendSystemPrompt = [
-    input.appendSystemPromptFileText?.replace(/\r?\n$/, ""),
+    toolsOff ? undefined : input.appendSystemPromptFileText?.replace(/\r?\n$/, ""),
     launchArgAppendSystemPrompt,
   ].filter((text): text is string => typeof text === "string" && text.length > 0);
   const requestThinkingSummaries =
@@ -2171,17 +2225,31 @@ export function makeClaudeQueryOptions(input: {
           [`ANTHROPIC_DEFAULT_${compiledSelection.pinnedAlias.toUpperCase()}_MODEL`]:
             compiledSelection.pinnedAlias,
         };
+  // Claude Code reads settings env over the process env, so a tools-off bot's guard is set in both.
+  const toolsOffEnv = toolsOff
+    ? {
+        CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+        ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+        CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+      }
+    : undefined;
   // A settings file path cannot take extra keys, so it goes through unchanged.
   const effectiveQuerySettings =
-    (input.toolSearchOverride === undefined &&
+    !toolsOff &&
+    ((input.toolSearchOverride === undefined &&
       aliasOverrideEnv === undefined &&
       autoCompactWindow === undefined) ||
-    typeof compactQuerySettings === "string"
+      typeof compactQuerySettings === "string")
       ? compactQuerySettings
       : ({
-          ...compactQuerySettings,
+          ...(typeof compactQuerySettings === "object" && compactQuerySettings !== null
+            ? compactQuerySettings
+            : {}),
+          ...(toolsOff ? { disableAllHooks: true } : {}),
           env: {
-            ...compactQuerySettings?.env,
+            ...(typeof compactQuerySettings === "object" && compactQuerySettings !== null
+              ? compactQuerySettings.env
+              : {}),
             ...aliasOverrideEnv,
             // Claude Code ranks this env var above the autoCompactWindow setting.
             ...(autoCompactWindow === undefined
@@ -2190,19 +2258,27 @@ export function makeClaudeQueryOptions(input: {
             ...(input.toolSearchOverride === undefined
               ? {}
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
+            ...toolsOffEnv,
           },
         } as ClaudeSdkSettings);
+  const environment =
+    input.environment === undefined
+      ? toolsOffEnv
+      : toolsOffEnv === undefined
+        ? input.environment
+        : { ...input.environment, ...toolsOffEnv };
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
     ...(input.title === undefined ? {} : { title: input.title }),
     tools: claudeAgentSdkQueryToolsForSdk(selectedTools),
-    permissionMode:
-      (launchArgPermissionMode as PermissionMode | null | undefined) ??
-      (launchArgSkipPermissions === null || launchArgSkipPermissions === "true"
-        ? "bypassPermissions"
-        : (input.permissionMode ?? "default")),
+    permissionMode: toolsOff
+      ? (input.permissionMode ?? "default")
+      : ((launchArgPermissionMode as PermissionMode | null | undefined) ??
+        (launchArgSkipPermissions === null || launchArgSkipPermissions === "true"
+          ? "bypassPermissions"
+          : (input.permissionMode ?? "default"))),
     includePartialMessages: true,
     promptSuggestions: input.promptSuggestions === true,
     ...(compiledSelection.effort === undefined
@@ -2240,8 +2316,9 @@ export function makeClaudeQueryOptions(input: {
     ...(input.settings?.binaryPath
       ? { pathToClaudeCodeExecutable: input.settings.binaryPath }
       : {}),
-    ...(input.environment === undefined ? {} : { env: input.environment }),
+    ...(environment === undefined ? {} : { env: environment }),
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
+    ...(toolsOff ? { strictMcpConfig: true } : {}),
     systemPrompt: {
       type: "preset" as const,
       preset: "claude_code" as const,
@@ -2281,7 +2358,7 @@ export function makeClaudeQueryOptions(input: {
   const additionalDirectories = [
     ...(input.cwd === null ? [] : [input.cwd]),
     ...(input.attachmentsDir === undefined ? [] : [input.attachmentsDir]),
-    ...claudeLaunchArgDirectories(input.settings?.launchArgs),
+    ...(toolsOff ? [] : claudeLaunchArgDirectories(input.settings?.launchArgs)),
   ];
   const withDirectories =
     additionalDirectories.length === 0 ? options : { ...options, additionalDirectories };
@@ -3273,6 +3350,9 @@ export interface ClaudeRuntimeQueryPolicy {
   readonly allowDangerouslySkipPermissions?: true;
   readonly installPermissionCallback: boolean;
 }
+
+// CLAUDE_CODE_DISABLE_FILE_MENTIONS, the guard for a tools-off bot, needs this Claude Code.
+const CLAUDE_TOOLS_OFF_MIN_VERSION = "2.1.299";
 
 // Claude Code built-ins a bot does not use: it has web_search, read_skill (Skill takes the same
 // names and fails), schedule_task, notify_user and share_file, and the rest drive a coding session.
@@ -12432,6 +12512,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         ) {
           const { turnInput, nativeThreadId, queryPolicy, mcpSession, mcpOverrides } = options;
           const { launchArgSettings } = options;
+          // Claude Code refuses the strictMcpConfig a tools-off bot needs next to a managed MCP file.
+          if (
+            turnInput.runtimePolicy.builtinTools === "none" &&
+            (yield* hasClaudeManagedMcpConfig().pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+            ))
+          ) {
+            return yield* new ClaudeCodeToolsOffManagedMcpError();
+          }
           const [appendSystemPromptFileText, toolSearchOverride] = yield* Effect.all(
             [
               readClaudeAppendSystemPromptFile({
@@ -12472,6 +12561,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               options.resume,
             ),
             tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
+            builtinTools: turnInput.runtimePolicy.builtinTools,
             ...(mcpOverrides.allowedTools === undefined
               ? {}
               : { allowedTools: mcpOverrides.allowedTools }),
@@ -12643,6 +12733,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             threadId: turnInput.threadId,
             providerSessionId: input.providerSessionId,
             options: queryOptions,
+            ...(turnInput.runtimePolicy.builtinTools === "none"
+              ? { requireClaudeCodeVersion: CLAUDE_TOOLS_OFF_MIN_VERSION }
+              : {}),
             ...(turnInput.resume ? { resume: true } : {}),
           });
           // The SDK spawns the CLI per turn, so only the open waits for a provider update.

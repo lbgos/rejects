@@ -2837,6 +2837,30 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect(
+    "denies every built-in tool and allows only T3's MCP tools when built-in tools are off",
+    () =>
+      Effect.gen(function* () {
+        const runtime = yield* openCode2ReplayRuntimeWithInstructions([
+          ...opening,
+          out("session.get", { sessionID: SESSION }),
+          replyData("session.get", sessionInfo()),
+          ...noOpenRequests,
+          out("session.update", {
+            sessionID: SESSION,
+            permissions: [{ action: "*", resource: "*", effect: "deny" }, ...mcpRules],
+          }),
+          reply("session.update", null),
+        ]);
+        yield* runtime.resumeThread({
+          providerThread: providerThread(yield* DateTime.now),
+          threadId,
+          modelSelection: bigPickle,
+          runtimePolicy: { ...policy(), builtinTools: "none" },
+        });
+      }),
+  );
+
   it.effect("gives a resumed session T3's rules when it was made with others", () =>
     Effect.gen(function* () {
       const runtime = yield* openCode2ReplayRuntimeWithInstructions([
@@ -3476,6 +3500,29 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       assert.include(texts, "HELLO WORLD");
       assert.deepInclude(collected.at(-1), { type: "turn.terminal", status: "completed" });
     }),
+  );
+
+  it.effect("sends a slash command as plain text when built-in tools are off", () =>
+    Effect.gen(function* () {
+      const { runtime, thread } = yield* resumed([
+        out("session.update", {
+          sessionID: SESSION,
+          permissions: [{ action: "*", resource: "*", effect: "deny" }, ...mcpRules],
+        }),
+        reply("session.update", null),
+        out("session.prompt", { sessionID: SESSION, text: "/git/hello WORLD" }),
+        promptAccepted,
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ]);
+      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+      const input = turnInput(thread);
+      yield* runtime.startTurn({
+        ...input,
+        message: { ...input.message, text: "/git/hello WORLD" },
+        runtimePolicy: { ...input.runtimePolicy, builtinTools: "none" },
+      });
+      assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+    }).pipe(Effect.scoped),
   );
 
   it.effect("sends a $skill that appears once OpenCode finishes scanning the directory", () =>
