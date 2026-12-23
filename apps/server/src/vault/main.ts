@@ -337,6 +337,7 @@ export function runVault(argv: ReadonlyArray<string>) {
       slack: yield* makeSlack,
       browsers: makeBrowsers(sshTarget, undefined, {
         proxyPorts: egressPorts,
+        warn: (line) => runFork(Effect.logWarning(line)),
         ...(sheetTrace ? { trace: (line) => runFork(Effect.logInfo(line)) } : {}),
         ...(sessionStore ? { lease: makeSshLease(sshTarget, sessionStore) } : {}),
       }),

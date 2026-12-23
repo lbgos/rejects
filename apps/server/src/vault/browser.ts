@@ -54,8 +54,9 @@ const FRAME_WAIT_MS = 10_000;
 const SETTLE_MS = 10_000;
 /** A focus read on a page that is busy is dropped; the next tap or settle reads again. */
 const FOCUS_READ_MS = 1_000;
-/** Emptying the tab takes milliseconds; a browser that needs longer after a sheet is closed instead. */
-const EMPTY_TAB_MS = 5_000;
+/** Closing the sheet takes milliseconds; a page that holds it up longer is closed with its browser. */
+const SHEET_CLOSE_MS = 5_000;
+const SETTINGS_MS = 3_000;
 const EMPTY_PAGE = "about:blank";
 const SHEET_OPEN = "The user has the sign-in sheet open. Try again later.";
 
@@ -222,11 +223,10 @@ interface Session {
   adopt: string | null;
   navigated: boolean;
   sheet: boolean;
-  /** The sheet is closing: a message box the page opens is answered, or it would keep the page. */
+  /** While the sheet closes, message boxes are cancelled and no window is shown. */
   leaving: boolean;
-  /** The shown page is the empty one; `onEmptyLoaded` is called once that has loaded. */
-  empty: boolean;
-  onEmptyLoaded: (() => void) | null;
+  /** While tabs are replaced, the pages that attach, by target; they stay paused. */
+  arrivals: Map<string, string> | null;
   refuse: ReadonlyArray<string>;
   viewport: Viewport;
   /** `seq` also moves when only the focus changes; `imageSeq` is the seq of the newest picture. */
@@ -336,7 +336,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 interface NavigationHistory {
   readonly currentIndex: number;
-  readonly entries: ReadonlyArray<{ readonly id: number; readonly url?: string }>;
+  readonly entries: ReadonlyArray<{ readonly id: number }>;
 }
 
 export const historyEntry = (history: NavigationHistory, direction: "back" | "forward") =>
@@ -406,6 +406,8 @@ export const makeBrowsers = (
     /** Private IP literals the proxy may reach; none in production, loopback fixtures in tests. */
     readonly permitPrivate?: (host: string, port: number) => boolean;
     readonly trace?: (line: string) => void;
+    /** Takes a line for the operator. It never names a site. */
+    readonly warn?: (line: string) => void;
     /** Profiles live on the sessions host only while their browser runs; the vault stores them. */
     readonly lease?: ProfileLease;
   } = {},
@@ -716,33 +718,11 @@ export const makeBrowsers = (
     session.viewport = viewport;
   };
 
-  const answerDialog = (session: Session, sessionId: string | undefined) =>
-    send(session, "Page.handleJavaScriptDialog", { accept: true }, sessionId).catch(
+  /** Closing must confirm nothing for the person. */
+  const cancelDialog = (session: Session, sessionId: string | undefined) =>
+    send(session, "Page.handleJavaScriptDialog", { accept: false }, sessionId).catch(
       () => undefined,
     );
-
-  /** Leaves the shown page for an empty one without a history, which would bring back typed text. */
-  const emptyTab = async (session: Session) => {
-    // Chromium answers the navigation before it has swapped pages, and refuses a reset until then.
-    session.empty = false;
-    const loaded = new Promise<void>((resolve) => {
-      session.onEmptyLoaded = resolve;
-    });
-    await page(session, "Page.navigate", { url: EMPTY_PAGE });
-    await loaded;
-    await page(session, "Page.resetNavigationHistory");
-    const { entries } = (await page(session, "Page.getNavigationHistory")) as NavigationHistory;
-    if (entries.length !== 1 || entries[0]?.url !== EMPTY_PAGE)
-      throw new Error("The page did not close.");
-    session.url = EMPTY_PAGE;
-    session.title = "";
-  };
-
-  const emptyWithin = (session: Session, ms: number) =>
-    Promise.race([
-      emptyTab(session),
-      sleep(ms).then(() => Promise.reject(new Error("The page did not close."))),
-    ]);
 
   const onEvent = (session: Session, message: Record<string, unknown>) => {
     const params = (message.params ?? {}) as Record<string, unknown>;
@@ -762,6 +742,10 @@ export const makeBrowsers = (
       }
       if (info.type === "iframe" || info.type === "worker" || info.type === "shared_worker") {
         void releaseTarget(session, attached, info.type).catch(() => undefined);
+        return;
+      }
+      if (info.type === "page" && session.arrivals !== null) {
+        session.arrivals.set(info.targetId ?? "", attached);
         return;
       }
       if (info.targetId === session.mainTarget || info.type !== "page") {
@@ -795,7 +779,7 @@ export const makeBrowsers = (
       return;
     }
     if (message.method === "Page.javascriptDialogOpening" && session.leaving) {
-      void answerDialog(session, from ?? undefined);
+      void cancelDialog(session, from ?? undefined);
       return;
     }
     if (message.method === "Fetch.requestPaused" && from !== null && session.popups.has(from)) {
@@ -822,13 +806,10 @@ export const makeBrowsers = (
       from === session.pageSession &&
       (params.frame as { parentId?: string } | undefined)?.parentId === undefined
     ) {
-      session.empty = (params.frame as { url?: string } | undefined)?.url === EMPTY_PAGE;
       session.navigated = true;
       // The old document's fields would place the keyboard on the new page.
       session.focus = null;
     }
-    if (message.method === "Page.loadEventFired" && from === session.pageSession && session.empty)
-      session.onEmptyLoaded?.();
     // Read as soon as the page has loaded, before it rests, so a quick tap on a field finds it.
     if (message.method === "Page.loadEventFired" && from === session.pageSession && session.sheet)
       void readFocus(session);
@@ -947,8 +928,7 @@ export const makeBrowsers = (
       navigated: false,
       sheet: false,
       leaving: false,
-      empty: false,
-      onEmptyLoaded: null,
+      arrivals: null,
       refuse: [],
       viewport: VIEWPORT,
       sharpTimer: null,
@@ -1030,6 +1010,8 @@ export const makeBrowsers = (
 
   const switchTo = async (session: Session, sessionId: string, targetId: string) => {
     await page(session, "Page.stopScreencast").catch(() => undefined);
+    // The sheet may have closed meanwhile, and with it this window.
+    if (!session.sheet || session.leaving) throw new Error("The sheet is closed.");
     session.pageSession = sessionId;
     session.activeTarget = targetId;
     const info = session.pageInfo.get(targetId);
@@ -1041,7 +1023,9 @@ export const makeBrowsers = (
 
   /** Not queued: the opener's script waits for the new window, so a tap that opened it is still in flight, and the queue would wait for that tap. */
   const showPopup = async (session: Session, attached: string, targetId: string) => {
-    if (!session.sheet || session.agent === null) {
+    if (!session.sheet || session.leaving || session.agent === null) {
+      // Released first: while a new window is held, the tap that opened it is never answered.
+      void send(session, "Runtime.runIfWaitingForDebugger", {}, attached).catch(() => undefined);
       void send(session, "Target.closeTarget", { targetId }).catch(() => undefined);
       return;
     }
@@ -1131,15 +1115,89 @@ export const makeBrowsers = (
     }
   };
 
+  const openPages = async (session: Session) => {
+    const { targetInfos } = (await send(session, "Target.getTargets")) as {
+      targetInfos: Array<{ targetId: string; type: string }>;
+    };
+    return targetInfos.filter((info) => info.type === "page").map((info) => info.targetId);
+  };
+
+  /**
+   * Puts a new empty tab in the place of every open one. No page a person used is kept: it can load itself
+   * again at any moment, and its tab still has a history, a name and a session storage. Chromium closes a
+   * tab without asking its page, also a frozen one.
+   */
+  const replaceTabs = async (session: Session, agent: ReturnType<typeof browserAgent>) => {
+    const arrivals = new Map<string, string>();
+    session.arrivals = arrivals;
+    try {
+      const { targetId } = (await send(session, "Target.createTarget", { url: EMPTY_PAGE })) as {
+        targetId: string;
+      };
+      const sessionId = arrivals.get(targetId);
+      if (sessionId === undefined) throw new Error("The new tab did not attach.");
+      // A page can open another window until it is gone, so this ends only when none is left.
+      const deadline = Date.now() + CALL_TIMEOUT_MS;
+      for (;;) {
+        const others = (await openPages(session)).filter((id) => id !== targetId);
+        if (others.length === 0) break;
+        if (Date.now() > deadline) throw new Error("A tab did not close.");
+        await Promise.all(
+          others.map((id) =>
+            send(session, "Target.closeTarget", { targetId: id }).catch(() => undefined),
+          ),
+        );
+        await sleep(20);
+      }
+      session.sheetPopups.length = 0;
+      session.popups.clear();
+      session.pageSession = sessionId;
+      session.mainSession = sessionId;
+      session.mainTarget = targetId;
+      session.activeTarget = targetId;
+      session.url = EMPTY_PAGE;
+      session.title = "";
+      await preparePage(session, sessionId, agent);
+      const { frameTree } = (await page(session, "Page.getFrameTree")) as {
+        frameTree: { frame: { id: string } };
+      };
+      session.mainFrame = frameTree.frame.id;
+      await applyViewport(session, VIEWPORT);
+      await page(session, "Runtime.runIfWaitingForDebugger");
+    } finally {
+      session.arrivals = null;
+    }
+  };
+
   /**
    * Chromium stores what is typed into forms, sign-in names included, and offers to save passwords. Only its
    * settings page switches that off for a profile. The headless shell has neither the page nor the storing.
    */
-  const keepNoFormData = async (session: Session) => {
-    await page(session, "Page.enable");
-    await page(session, "Page.navigate", { url: "chrome://settings/help" });
-    await evaluate(session, FORM_DATA_OFF_SCRIPT);
-    await emptyWithin(session, CALL_TIMEOUT_MS);
+  const keepNoFormData = async (session: Session, sessionId: string) => {
+    const switchOff = async () => {
+      const { errorText } = (await send(
+        session,
+        "Page.navigate",
+        { url: "chrome://settings/help" },
+        sessionId,
+      )) as { errorText?: string };
+      if (errorText === "net::ERR_INVALID_URL") return true;
+      const { result } = (await send(
+        session,
+        "Runtime.evaluate",
+        { expression: FORM_DATA_OFF_SCRIPT, returnByValue: true, awaitPromise: true },
+        sessionId,
+      )) as { result?: { value?: unknown } };
+      return result?.value === true;
+    };
+    const off = await Promise.race([
+      switchOff().catch(() => false),
+      sleep(SETTINGS_MS).then(() => false),
+    ]);
+    if (!off)
+      options.warn?.(
+        "An account browser did not switch off form filling and password saving; it opened anyway.",
+      );
   };
 
   const attach = async (session: Session, profile: string) => {
@@ -1156,24 +1214,17 @@ export const makeBrowsers = (
       targetId,
       flatten: true,
     })) as { sessionId: string };
-    session.pageSession = sessionId;
-    session.mainSession = sessionId;
-    session.mainTarget = targetId;
-    session.activeTarget = targetId;
-    await keepNoFormData(session);
+    await keepNoFormData(session, sessionId);
     const { product } = (await send(session, "Browser.getVersion")) as { product: string };
-    session.agent = browserAgent(product, profile);
+    const agent = browserAgent(product, profile);
+    session.agent = agent;
+    session.mainTarget = targetId;
     // New pages (popups, new tabs) attach held, before any of their script runs.
     await send(session, "Target.setAutoAttach", {
       ...AUTO_ATTACH,
       filter: [{ type: "page", exclude: false }, ...CHILD_TARGETS],
     });
-    await preparePage(session, sessionId, session.agent);
-    const { frameTree } = (await page(session, "Page.getFrameTree")) as {
-      frameTree: { frame: { id: string } };
-    };
-    session.mainFrame = frameTree.frame.id;
-    await applyViewport(session, VIEWPORT);
+    await replaceTabs(session, agent);
   };
 
   /** Browsers still starting, so a second caller waits for the first instead of starting another. */
@@ -1400,16 +1451,50 @@ export const makeBrowsers = (
     }
   };
 
+  /** The end of every sheet: Done, Cancel and one that did not open. A lost client's ends with its browser. */
+  const endSheet = async (profile: string, session: Session) => {
+    // Not queued: a tap that opened a message box is answered only once the box is gone.
+    if (session.sheet) {
+      session.leaving = true;
+      for (const popup of session.sheetPopups) void cancelDialog(session, popup.session);
+      void cancelDialog(session, session.mainSession ?? undefined);
+    }
+    const replaced = serial(session, async () => {
+      // Ended before, so a bot may be using the tab again.
+      if (!session.sheet || session.agent === null) return;
+      session.sheet = false;
+      session.focus = null;
+      session.frame = { ...session.frame, image: null };
+      session.recentMotion = [null, null];
+      if (session.sharpTimer !== null) clearTimeout(session.sharpTimer);
+      session.sharpTimer = null;
+      // The sheet let the page reach any public host; cut what it left open and pin the browser
+      // again, to the last bot action's pin or to nothing.
+      repin(session, session.lastPin ?? NO_SITES);
+      await replaceTabs(session, session.agent);
+    });
+    // The browser stays, so the profile keeps its session cookies. One that still holds the page is
+    // closed: the next bot action starts a new one, on an empty page.
+    const left = await Promise.race([
+      replaced.then(
+        () => true,
+        () => false,
+      ),
+      sleep(SHEET_CLOSE_MS).then(() => false),
+    ]);
+    session.leaving = false;
+    if (!left && sessions.get(profile) === session) close(profile);
+  };
+
   return {
     /** `refuse` names hosts that load on no page, window or frame, now and after the sheet closes. */
     openSheet: (profile: string, url: string, refuse: ReadonlyArray<string> = []) =>
       run("Open", async () => {
         const session = await ensure(profile);
-        return serial(session, async () => {
+        const opened = serial(session, async () => {
           session.refuse = refuse;
           repin(session, null);
           session.sheet = true;
-          session.leaving = false;
           session.lastUsed = Date.now();
           session.focus = null;
           session.tap = null;
@@ -1419,6 +1504,10 @@ export const makeBrowsers = (
           await startScreencast(session);
           await page(session, "Page.navigate", { url });
           session.url = url;
+        });
+        await opened.catch(async (error: unknown) => {
+          await endSheet(profile, session);
+          throw error;
         });
       }),
     frame: (profile: string, after: number) =>
@@ -1542,38 +1631,7 @@ export const makeBrowsers = (
     closeSheet: (profile: string) =>
       run("Close", async () => {
         const session = sessions.get(profile);
-        if (!session) return;
-        // Not queued: a tap that opened a message box is answered only once the box is gone.
-        session.leaving = true;
-        for (const popup of session.sheetPopups) void answerDialog(session, popup.session);
-        void answerDialog(session, session.mainSession ?? undefined);
-        return serial(session, async () => {
-          // Ended before, so a bot may be using the tab again.
-          if (!session.sheet) {
-            session.leaving = false;
-            return;
-          }
-          session.sheet = false;
-          session.focus = null;
-          session.frame = { ...session.frame, image: null };
-          session.recentMotion = [null, null];
-          if (session.sharpTimer !== null) clearTimeout(session.sharpTimer);
-          session.sharpTimer = null;
-          await page(session, "Page.stopScreencast").catch(() => undefined);
-          await endPopups(session);
-          // The sheet let the page reach any public host; cut what it left open and pin the browser
-          // again, to the last bot action's pin or to nothing.
-          repin(session, session.lastPin ?? NO_SITES);
-          // The browser stays, so the profile keeps its session cookies. One that still holds the
-          // page is closed: the next bot action starts a new one, on an empty page.
-          const emptied = await emptyWithin(session, EMPTY_TAB_MS).then(
-            () => true,
-            () => false,
-          );
-          session.leaving = false;
-          if (!emptied) return close(profile);
-          await applyViewport(session, VIEWPORT).catch(() => undefined);
-        });
+        if (session) await endSheet(profile, session);
       }),
     sheetOpen: (profile: string) => sessions.get(profile)?.sheet === true,
     linkOf: (profile: string, pin: Pin, ref: string) =>

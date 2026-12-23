@@ -301,9 +301,25 @@ it.each([
   );
 });
 
-/** A browser with one tab, as far as the vault's CDP calls see it. */
-const fakeBrowsers = (page: { readonly asksToStay?: boolean; readonly keepsHistory?: boolean }) => {
+/** A browser with tabs, as far as the vault's CDP calls see it. A person's page is any https one. */
+const fakeBrowsers = (page: {
+  /** The page loads itself again whenever its tab loads another one. */
+  readonly comesBack?: boolean;
+  /** The kind of message box that is open when the sheet closes. */
+  readonly box?: "confirm" | "beforeunload";
+  /** A script of the page never ends, so no tap is answered. */
+  readonly stuck?: boolean;
+  readonly tabStays?: boolean;
+  readonly opensNothing?: boolean;
+  readonly settings?: "fails" | "hangs";
+}) => {
   const launched: Array<{ closed: boolean }> = [];
+  const answers: Array<string> = [];
+  const warnings: Array<string> = [];
+  let settingsAsked = () => {};
+  const askedSettings = new Promise<void>((resolve) => {
+    settingsAsked = resolve;
+  });
   const launch = () => {
     const state = { closed: false };
     launched.push(state);
@@ -319,43 +335,65 @@ const fakeBrowsers = (page: { readonly asksToStay?: boolean; readonly keepsHisto
       },
     }) as unknown as NodeChildProcess.ChildProcessWithoutNullStreams;
     const emit = (message: object) => stdout.write(`${JSON.stringify(message)}\0`);
-    let entries = [{ id: 1, url: "about:blank" }];
-    let leave = () => {};
-    const show = (url: string) => {
-      entries = [...entries, { id: entries.length + 1, url }];
-      emit({ method: "Page.frameNavigated", sessionId: "tab", params: { frame: { url } } });
-      emit({ method: "Page.loadEventFired", sessionId: "tab", params: {} });
-    };
-    const answer = (method: string, params: Record<string, string>): object | string => {
-      const url = entries.at(-1)!.url;
+    const tabs = new Map([["tab1", ["about:blank"]]]);
+    let opened = 1;
+    let box: string | undefined;
+    const answer = (
+      method: string,
+      params: Record<string, string>,
+      tab: string,
+    ): object | string | undefined => {
+      const history = tabs.get(tab) ?? [];
+      const url = history.at(-1) ?? "";
       switch (method) {
         case "Target.getTargets":
-          return { targetInfos: [{ targetId: "main", type: "page" }] };
+          return { targetInfos: [...tabs.keys()].map((targetId) => ({ targetId, type: "page" })) };
         case "Target.attachToTarget":
-          return { sessionId: "tab" };
+          return { sessionId: params.targetId };
+        case "Target.createTarget": {
+          const targetId = `tab${++opened}`;
+          tabs.set(targetId, [params.url!]);
+          emit({
+            method: "Target.attachedToTarget",
+            params: { sessionId: targetId, targetInfo: { targetId, type: "page" } },
+          });
+          return { targetId };
+        }
+        case "Target.closeTarget":
+          if (!page.tabStays || !tabs.get(params.targetId!)?.at(-1)?.startsWith("https:"))
+            tabs.delete(params.targetId!);
+          return { success: true };
         case "Browser.getVersion":
           return { product: "Chrome/156.0.0.0" };
         case "Page.getFrameTree":
-          return { frameTree: { frame: { id: "main" } } };
+          return { frameTree: { frame: { id: tab } } };
         case "Page.navigate":
-          if (page.asksToStay && url.startsWith("https:")) {
-            leave = () => show(params.url!);
-            emit({ method: "Page.javascriptDialogOpening", sessionId: "tab", params: {} });
-          } else show(params.url!);
+          if (page.settings === "fails" && params.url!.startsWith("chrome:")) return "No settings";
+          if (page.opensNothing && params.url!.startsWith("https:")) return "No answer";
+          history.push(params.url!);
+          if (page.comesBack && url.startsWith("https:")) history.push(url);
+          if (page.box && params.url!.startsWith("https:")) {
+            box = page.box;
+            emit({
+              method: "Page.javascriptDialogOpening",
+              sessionId: tab,
+              params: { type: page.box },
+            });
+          }
           return {};
         case "Page.handleJavaScriptDialog":
-          leave();
-          leave = () => {};
-          return {};
-        case "Page.resetNavigationHistory":
-          if (page.keepsHistory && entries.some((entry) => entry.url.startsWith("https:")))
-            return "Not attached to an active page";
-          entries = entries.slice(-1);
+          if (box === undefined) return "No dialog is showing";
+          answers.push(`${box}: ${String(params.accept)}`);
+          box = undefined;
           return {};
         case "Page.getNavigationHistory":
-          return { currentIndex: entries.length - 1, entries };
+          return { currentIndex: history.length - 1, entries: history.map((_, id) => ({ id })) };
+        case "Input.dispatchTouchEvent":
+          return page.stuck ? undefined : {};
         case "Runtime.evaluate":
-          return { result: { value: params.expression === "location.href" ? url : null } };
+          if (params.expression === "location.href") return { result: { value: url } };
+          settingsAsked();
+          return page.settings === "hangs" ? undefined : { result: { value: true } };
         default:
           return {};
       }
@@ -365,34 +403,104 @@ const fakeBrowsers = (page: { readonly asksToStay?: boolean; readonly keepsHisto
       const messages = (pending + chunk.toString("utf8")).split("\0");
       pending = messages.pop() ?? "";
       for (const text of messages) {
-        const { id, method, params } = JSON.parse(text);
-        const result = answer(method, params);
-        emit(typeof result === "string" ? { id, error: { message: result } } : { id, result });
+        const { id, method, params, sessionId } = JSON.parse(text);
+        const result = answer(method, params, sessionId);
+        if (result !== undefined)
+          emit(typeof result === "string" ? { id, error: { message: result } } : { id, result });
       }
     });
     return proc;
   };
-  return { launched, browsers: makeBrowsers(sessionsHost("127.0.0.1"), launch) };
+  const browsers = makeBrowsers(sessionsHost("127.0.0.1"), launch, {
+    warn: (line) => void warnings.push(line),
+  });
+  return { launched, answers, warnings, askedSettings, browsers };
 };
 
 const ACCOUNT: Pin = { site: "account.example", origins: [] };
+const SHEET = "https://account.example/login";
+type FakeBrowsers = ReturnType<typeof fakeBrowsers>["browsers"];
+
+/** What a bot finds on the tab, and one step back. */
+const nothingLeft = Effect.fnUntraced(function* (browsers: FakeBrowsers) {
+  const look = yield* Effect.flip(browsers.act("profile", ACCOUNT, { action: "snapshot" }));
+  assert.match(look.message, /The page is not on account\.example/);
+  const back = yield* Effect.flip(browsers.act("profile", ACCOUNT, { action: "back" }));
+  assert.match(back.message, /There is no earlier page/);
+});
+
+/** Lets `ms` pass for the vault's own limits once `task` has come to wait for them. */
+const passing = <A, E>(ms: number, task: Effect.Effect<A, E>, waiting = Promise.resolve()) =>
+  Effect.gen(function* () {
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        vi.useFakeTimers({ toFake: ["setTimeout", "Date"], shouldAdvanceTime: true }),
+      ),
+      () => Effect.sync(() => vi.useRealTimers()),
+    );
+    const running = yield* Effect.forkChild(task, { startImmediately: true });
+    yield* Effect.promise(() => waiting);
+    yield* Effect.promise(() => vi.advanceTimersByTimeAsync(ms));
+    return yield* Fiber.join(running);
+  }).pipe(Effect.scoped);
 
 it.live.each([
-  { page: "an ordinary page", browsersUsed: 1 },
-  { page: "a page that asks to stay", asksToStay: true, browsersUsed: 1 },
-  { page: "a page that cannot be emptied", keepsHistory: true, browsersUsed: 2 },
-])("a bot finds nothing of $page after the sheet", ({ browsersUsed, ...page }) =>
+  { page: "an ordinary page", answered: [] },
+  { page: "a page that loads itself again", comesBack: true, answered: [] },
+  { page: "a page with a question", box: "confirm", answered: ["confirm: false"] },
+  { page: "a page that asks to leave", box: "beforeunload", answered: ["beforeunload: false"] },
+] as const)("a bot finds nothing of $page after the sheet", ({ answered, ...page }) =>
+  Effect.gen(function* () {
+    const { browsers, launched, answers } = fakeBrowsers(page);
+    yield* Effect.addFinalizer(() => browsers.close("profile"));
+    yield* browsers.openSheet("profile", SHEET);
+    yield* browsers.closeSheet("profile");
+    yield* nothingLeft(browsers);
+    assert.lengthOf(launched, 1);
+    assert.deepEqual<ReadonlyArray<string>>(answers, answered);
+  }).pipe(Effect.scoped),
+);
+
+it.live.each([
+  { page: "a page that never answers a tap", stuck: true },
+  { page: "a tab that does not close", tabStays: true },
+])("$page is closed with its browser after 5 seconds", (page) =>
   Effect.gen(function* () {
     const { browsers, launched } = fakeBrowsers(page);
     yield* Effect.addFinalizer(() => browsers.close("profile"));
-    yield* browsers.openSheet("profile", "https://account.example/login");
-    yield* browsers.closeSheet("profile");
-    const look = yield* Effect.flip(browsers.act("profile", ACCOUNT, { action: "snapshot" }));
-    assert.match(look.message, /The page is not on account\.example/);
-    const back = yield* Effect.flip(browsers.act("profile", ACCOUNT, { action: "back" }));
-    assert.match(back.message, /There is no earlier page/);
-    assert.lengthOf(launched, browsersUsed);
+    yield* browsers.openSheet("profile", SHEET);
+    yield* Effect.forkChild(Effect.ignore(browsers.input("profile", { type: "tap", x: 1, y: 1 })), {
+      startImmediately: true,
+    });
+    yield* passing(5_000, browsers.closeSheet("profile"));
+    assert.deepEqual(launched, [{ closed: true }]);
+    yield* nothingLeft(browsers);
   }).pipe(Effect.scoped),
+);
+
+it.live("a sheet that fails to open is closed for bots", () =>
+  Effect.gen(function* () {
+    const { browsers, launched } = fakeBrowsers({ opensNothing: true });
+    yield* Effect.addFinalizer(() => browsers.close("profile"));
+    assert.match((yield* Effect.flip(browsers.openSheet("profile", SHEET))).message, /No answer/);
+    assert.isFalse(browsers.sheetOpen("profile"));
+    yield* nothingLeft(browsers);
+    assert.lengthOf(launched, 1);
+  }).pipe(Effect.scoped),
+);
+
+it.live.each(["fails", "hangs"] as const)(
+  "an account opens when the browser's settings page %s",
+  (settings) =>
+    Effect.gen(function* () {
+      const { browsers, warnings, askedSettings } = fakeBrowsers({ settings });
+      yield* Effect.addFinalizer(() => browsers.close("profile"));
+      const open = browsers.openSheet("profile", SHEET);
+      yield* settings === "hangs" ? passing(3_000, open, askedSettings) : open;
+      assert.isTrue(browsers.sheetOpen("profile"));
+      assert.lengthOf(warnings, 1);
+      assert.notInclude(warnings[0], "account.example");
+    }).pipe(Effect.scoped),
 );
 
 it.live("a sheet its client left closes with its browser, however often bots ask", () =>
@@ -403,7 +511,7 @@ it.live("a sheet its client left closes with its browser, however often bots ask
     );
     const { browsers, launched } = fakeBrowsers({});
     yield* Effect.addFinalizer(() => browsers.close("profile"));
-    yield* browsers.openSheet("profile", "https://account.example/login");
+    yield* browsers.openSheet("profile", SHEET);
     const ask = Effect.flip(browsers.act("profile", ACCOUNT, { action: "back" }));
     for (let minute = 0; minute < 3; minute++) {
       assert.match((yield* ask).message, /sign-in sheet open/);
