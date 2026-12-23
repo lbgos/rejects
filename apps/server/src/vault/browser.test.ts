@@ -57,14 +57,18 @@ it.each([
   ["https://bots.example.com/", true],
   ["https://www.bots.example.com:8443/login", true],
   ["wss://BOTS.example.com./ws", true],
-  ["https://example.com/", true],
+  ["https://example.com/", false],
   ["https://auth.example.net/", true],
+  ["https://www.login.example.org/", true],
   ["https://oauth.telegram.org/auth", true],
   ["https://shop.example.com/", false],
   ["https://notbots.example.com.shop.example/", false],
   ["about:blank", false],
 ])("the sheet refuses %s: %s", (url, refused) => {
-  assert.equal(refusedAddress(url, ["bots.example.com", "auth.example.net"]), refused);
+  assert.equal(
+    refusedAddress(url, ["bots.example.com", "auth.example.net", "www.login.example.org"]),
+    refused,
+  );
 });
 
 it.each([

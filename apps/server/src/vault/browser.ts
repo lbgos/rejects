@@ -10,7 +10,7 @@ import {
   type PageSignals,
   waitOutChallenge,
 } from "../bots/challenge.ts";
-import { signInRefusal } from "../bots/signInRefusal.ts";
+import { isTelegram } from "../bots/signInRefusal.ts";
 import { type EgressProxy, startEgressProxy } from "./egress.ts";
 import { jpegSizeOfBase64 } from "./jpeg.ts";
 import type { ProfileLease } from "./lease.ts";
@@ -165,16 +165,21 @@ export const requestAllowedBy = (
   );
 };
 
-/** Whether an address is on a host no bot may hold a sign-in for; `refuse` names this app's own hosts. */
+const withoutWww = (host: string) => host.replace(/^www\./, "");
+
+/**
+ * Whether an address loads nowhere on the sheet: Telegram, or a host in `refuse`, this app's own. Unlike for
+ * an account, a parent domain of one loads: other sites' sign-ins need `google.com` beside an own page there.
+ */
 export const refusedAddress = (url: string, refuse: ReadonlyArray<string>) => {
   let host: string;
   try {
-    host = new URL(url).hostname;
+    // The dot that ends a full DNS name leads to the same host.
+    host = withoutWww(new URL(url).hostname.replace(/\.$/, ""));
   } catch {
     return false;
   }
-  // The dot that ends a full DNS name leads to the same host.
-  return signInRefusal(host.replace(/\.$/, "").replace(/^www\./, ""), refuse) !== undefined;
+  return isTelegram(host) || refuse.some((own) => withoutWww(own) === host);
 };
 
 /** Clicks never execute a non-HTTP anchor scheme; a `#fragment` link on a page stays on it. */
