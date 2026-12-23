@@ -2,9 +2,12 @@ import {
   AiConnectionId,
   AiConnectionKind,
   AiJob,
+  AiOwnModel,
+  AiPreset,
   AiRevision,
   AiState,
   type AiUsedFor,
+  ModelSelection,
 } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Context from "effect/Context";
@@ -40,12 +43,26 @@ const StoredConnection = Schema.Struct({
 });
 export type StoredConnection = typeof StoredConnection.Type;
 
+/** `selection` is exactly what the preset's bots run on, so a start needs no model list. */
+const StoredPreset = Schema.Struct({ ...AiPreset.fields, selection: ModelSelection });
+export type StoredPreset = typeof StoredPreset.Type;
+
+const StoredOwnModel = Schema.Struct({
+  ...AiOwnModel.fields,
+  selection: ModelSelection,
+  /** The bot's model before the last change here. A bot still on it has that change ahead. */
+  previous: Schema.optionalKey(ModelSelection),
+});
+export type StoredOwnModel = typeof StoredOwnModel.Type;
+
 const AiFile = Schema.StructWithRest(
   Schema.Struct({
     revision: AiRevision,
     connections: Schema.Array(StoredConnection),
-    presets: AiState.fields.presets,
-    ownModel: AiState.fields.ownModel,
+    presets: Schema.Array(StoredPreset),
+    ownModel: Schema.Array(StoredOwnModel),
+    /** The bots there before presets were taken over; it happens once. */
+    presetsImported: Schema.optionalKey(Schema.Boolean),
     usedFor: AiState.fields.usedFor,
     speak: AiState.fields.speak,
     realtime: AiState.fields.realtime,

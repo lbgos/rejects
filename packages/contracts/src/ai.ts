@@ -78,7 +78,7 @@ export const AiModelChoice = Schema.Struct({
 );
 export type AiModelChoice = typeof AiModelChoice.Type;
 
-const AiPreset = Schema.Struct({
+export const AiPreset = Schema.Struct({
   id: PresetId,
   name: text(1, 60),
   choice: AiModelChoice,
@@ -88,8 +88,9 @@ const AiPreset = Schema.Struct({
   unattended: Schema.Boolean,
   bots: list(BotThreadId, 200),
 });
+export type AiPreset = typeof AiPreset.Type;
 
-const AiOwnModel = Schema.Struct({
+export const AiOwnModel = Schema.Struct({
   threadId: BotThreadId,
   choice: AiModelChoice,
   modelName: ModelName,
@@ -232,6 +233,57 @@ export const AiCompleteAnswer = Schema.Struct({
 });
 export type AiCompleteAnswer = typeof AiCompleteAnswer.Type;
 
+export const AiPresetSaveRequest = Schema.Struct({
+  revision: AiRevision,
+  id: Schema.optionalKey(PresetId),
+  name: text(1, 60),
+  choice: AiModelChoice,
+  fallbackId: Schema.NullOr(PresetId),
+  /** Missing: as it was, and false when the choice is new. */
+  unattended: Schema.optionalKey(Schema.Boolean),
+  /** Says what would happen and saves nothing. */
+  dryRun: Schema.optionalKey(Schema.Boolean),
+});
+export type AiPresetSaveRequest = typeof AiPresetSaveRequest.Type;
+
+const AiMoves = Schema.Struct({
+  bots: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 200 })),
+  from: Schema.optionalKey(ModelName),
+  to: Schema.optionalKey(ModelName),
+  /** Only when the new model lacks the level asked for; without `effortTo` it has no levels. */
+  effortFrom: Schema.optionalKey(Effort),
+  effortTo: Schema.optionalKey(Effort),
+});
+export type AiMoves = typeof AiMoves.Type;
+
+export const AiPresetSaveAnswer = Schema.Struct({ state: AiState, moves: AiMoves });
+export type AiPresetSaveAnswer = typeof AiPresetSaveAnswer.Type;
+
+export const AiPresetRemoveRequest = Schema.Struct({ revision: AiRevision, id: PresetId });
+export type AiPresetRemoveRequest = typeof AiPresetRemoveRequest.Type;
+
+export const AiUsedForSetRequest = Schema.Struct({
+  revision: AiRevision,
+  job: Schema.Literals(["newBots", "sorting", "nightly", "voice", "private"]),
+  presetId: Schema.NullOr(PresetId),
+});
+export type AiUsedForSetRequest = typeof AiUsedForSetRequest.Type;
+
+export const AiBotModelRequest = Schema.Struct({
+  revision: AiRevision,
+  threadId: BotThreadId,
+  /** Null: the bot's own model, which `choice` names. */
+  presetId: Schema.NullOr(PresetId),
+  choice: Schema.optionalKey(AiModelChoice),
+  unattended: Schema.optionalKey(Schema.Boolean),
+}).check(
+  Schema.makeFilter(
+    ({ presetId, choice }) =>
+      presetId !== null || choice !== undefined || "Needs a preset or a choice",
+  ),
+);
+export type AiBotModelRequest = typeof AiBotModelRequest.Type;
+
 export const AI_ENDPOINTS = {
   state: {
     path: "/api/ai/state",
@@ -274,5 +326,29 @@ export const AI_ENDPOINTS = {
     payload: AiCompleteRequest,
     success: AiCompleteAnswer,
     scope: AuthOrchestrationOperateScope,
+  },
+  savePreset: {
+    path: "/api/ai/presets/save",
+    payload: AiPresetSaveRequest,
+    success: AiPresetSaveAnswer,
+    scope: AuthSettingsWriteScope,
+  },
+  removePreset: {
+    path: "/api/ai/presets/remove",
+    payload: AiPresetRemoveRequest,
+    success: AiState,
+    scope: AuthSettingsWriteScope,
+  },
+  setUsedFor: {
+    path: "/api/ai/used-for/set",
+    payload: AiUsedForSetRequest,
+    success: AiState,
+    scope: AuthSettingsWriteScope,
+  },
+  setBotModel: {
+    path: "/api/ai/bot-model",
+    payload: AiBotModelRequest,
+    success: AiState,
+    scope: AuthSettingsWriteScope,
   },
 } as const;

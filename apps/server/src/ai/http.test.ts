@@ -55,10 +55,14 @@ const serve = Effect.gen(function* () {
     ),
     ({ dispose }) => Effect.promise(() => dispose()),
   );
-  const post = (body: object, scopes = "settings:write,providers:manage") =>
+  const post = (
+    body: object,
+    scopes = "settings:write,providers:manage",
+    path: string = AI_ENDPOINTS.saveConnection.path,
+  ) =>
     Effect.promise(async () => {
       const response = await handler(
-        new Request(`http://rejects.test${AI_ENDPOINTS.saveConnection.path}`, {
+        new Request(`http://rejects.test${path}`, {
           method: "POST",
           headers: { "x-scopes": scopes, "content-type": "application/json" },
           body: JSON.stringify(body),
@@ -74,8 +78,16 @@ describe("AI connection routes", () => {
     Effect.gen(function* () {
       const { post, reached } = yield* serve;
 
-      for (const scopes of ["orchestration:read,orchestration:operate", "settings:write"]) {
-        assert.strictEqual((yield* post(save, scopes)).status, 403);
+      for (const endpoint of [
+        "saveConnection",
+        "savePreset",
+        "removePreset",
+        "setUsedFor",
+        "setBotModel",
+      ] as const) {
+        const path = AI_ENDPOINTS[endpoint].path;
+        for (const scopes of ["orchestration:read,orchestration:operate", "settings:write"])
+          assert.strictEqual((yield* post(save, scopes, path)).status, 403, path);
       }
       assert.lengthOf(reached, 0);
 

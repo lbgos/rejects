@@ -121,7 +121,11 @@ interface AiPrivateTarget {
   readonly stillHolds: Effect.Effect<boolean>;
 }
 
-type AiWriteError = AiError | AiChangedElsewhereError | AiStoreUnreadableError | AiStoreWriteError;
+export type AiWriteError =
+  | AiError
+  | AiChangedElsewhereError
+  | AiStoreUnreadableError
+  | AiStoreWriteError;
 
 /** The person's connections to AI providers. A connection is a provider instance or text generator. */
 export class AiConnections extends Context.Service<

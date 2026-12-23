@@ -15,13 +15,9 @@ import {
   HttpServerResponse,
 } from "effect/http";
 import { authenticateHttpScope } from "../auth/http.ts";
-import { AiConnections } from "./AiConnections.ts";
+import { AiConnections, type AiWriteError } from "./AiConnections.ts";
 import { AiError, type AiErrorCode } from "./AiError.ts";
-import type {
-  AiChangedElsewhereError,
-  AiStoreUnreadableError,
-  AiStoreWriteError,
-} from "./AiStore.ts";
+import { AiPresets } from "./AiPresets.ts";
 
 const STATUS: Readonly<Record<AiErrorCode, number>> = {
   invalid: 400,
@@ -31,6 +27,7 @@ const STATUS: Readonly<Record<AiErrorCode, number>> = {
   name_taken: 409,
   managed_elsewhere: 409,
   connection_in_use: 409,
+  preset_in_use: 409,
   not_local: 409,
   sign_in_expired: 410,
   sign_in_failed: 422,
@@ -39,16 +36,16 @@ const STATUS: Readonly<Record<AiErrorCode, number>> = {
   connection_timeout: 422,
   wrong_api: 422,
   model_unavailable: 422,
+  cannot_run_bots: 422,
+  fallback_invalid: 422,
   busy: 429,
   model_down: 503,
 };
 
-type RouteError = AiError | AiChangedElsewhereError | AiStoreUnreadableError | AiStoreWriteError;
-
 const failure = (status: number, code: string, message: string) =>
   HttpServerResponse.jsonUnsafe({ error: { code, message } }, { status });
 
-const refusal = (error: RouteError) => {
+export const refusal = (error: AiWriteError) => {
   if (error._tag === "AiError") return failure(STATUS[error.code], error.code, error.message);
   if (error._tag === "AiChangedElsewhereError")
     return failure(409, "changed_elsewhere", error.message);
@@ -62,7 +59,7 @@ const route = <P extends Schema.Top, S extends Schema.Top>(
     readonly success: S;
     readonly scope: AuthEnvironmentScope;
   },
-  handle: (payload: P["Type"]) => Effect.Effect<S["Type"], RouteError>,
+  handle: (payload: P["Type"]) => Effect.Effect<S["Type"], AiWriteError>,
 ) => {
   const decode = Schema.decodeUnknownEffect(Schema.fromJsonString(endpoint.payload));
   const encode = Schema.encodeEffect(endpoint.success);
@@ -97,6 +94,7 @@ const route = <P extends Schema.Top, S extends Schema.Top>(
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const connections = yield* AiConnections;
+    const presets = yield* AiPresets;
     return Layer.mergeAll(
       route(AI_ENDPOINTS.state, () => connections.state),
       route(AI_ENDPOINTS.test, connections.test),
@@ -105,6 +103,10 @@ export const layer = Layer.unwrap(
       route(AI_ENDPOINTS.removeConnection, connections.remove),
       route(AI_ENDPOINTS.signIn, connections.signIn),
       route(AI_ENDPOINTS.complete, connections.complete),
+      route(AI_ENDPOINTS.savePreset, presets.save),
+      route(AI_ENDPOINTS.removePreset, presets.remove),
+      route(AI_ENDPOINTS.setUsedFor, presets.setUsedFor),
+      route(AI_ENDPOINTS.setBotModel, presets.setBotModel),
     );
   }),
 );

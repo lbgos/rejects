@@ -519,6 +519,7 @@ describe("AiConnections", () => {
       );
 
       const choice = { connectionId: "claude_two", model: "oak-27b" };
+      const selection = { instanceId: ProviderInstanceId.make("claude_two"), model: "oak-27b" };
       const smart = {
         id: "smart",
         name: "Smart",
@@ -528,8 +529,15 @@ describe("AiConnections", () => {
         fallbackId: null,
         unattended: false,
         bots: ["bot-Garden"],
+        selection,
       };
-      const own = { threadId: "bot-Ops", choice, modelName: "Oak 27B", unattended: false };
+      const own = {
+        threadId: "bot-Ops",
+        choice,
+        modelName: "Oak 27B",
+        unattended: false,
+        selection,
+      };
       yield* first.store.change(null, (file) =>
         Effect.succeed([undefined, { ...file, presets: [smart], ownModel: [own] }] as const),
       );

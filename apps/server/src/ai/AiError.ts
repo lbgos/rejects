@@ -18,6 +18,9 @@ const AiErrorCode = Schema.Literals([
   "not_local",
   "model_unavailable",
   "model_down",
+  "preset_in_use",
+  "cannot_run_bots",
+  "fallback_invalid",
 ]);
 export type AiErrorCode = typeof AiErrorCode.Type;
 
@@ -48,6 +51,7 @@ export class AiError extends Schema.TaggedError<AiError>()("AiError", {
       case "managed_elsewhere":
         return "This address is managed elsewhere. Change it there.";
       case "connection_in_use":
+      case "preset_in_use":
         return `Still used by ${subject}. Change that first.`;
       case "sign_in_expired":
         return "The code expired. Start again.";
@@ -67,6 +71,10 @@ export class AiError extends Schema.TaggedError<AiError>()("AiError", {
         return `${subject} is not available on ${this.connection ?? ""}.`;
       case "model_down":
         return `${subject} is not answering.`;
+      case "cannot_run_bots":
+        return `${subject} can't run bots yet.`;
+      case "fallback_invalid":
+        return "A preset can't fall back to itself.";
     }
   }
 }
