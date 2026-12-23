@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Stream from "effect/Stream";
 import { PrivateModel } from "../privateChat/PrivateModel.ts";
 import { AiConnections } from "./AiConnections.ts";
@@ -19,8 +20,10 @@ const target = {
   basePath: "/v1",
   key: undefined,
   local: true,
-  stillHolds: Effect.die("broken"),
+  readsPictures: (model: string) => Effect.succeed(model === "oak-27b"),
+  stillHolds: Effect.andThen(Effect.logWarning("A key was held back."), Effect.die("broken")),
 };
+const lines: Array<unknown> = [];
 const local = {
   id: "local",
   choice: { connectionId: "workshop", model: "oak-27b", effort: "high" },
@@ -57,11 +60,15 @@ it.effect("private chat gets the preset chosen for it, or why it can't have it",
       connectionName: "Workshop",
       model: "oak-27b",
       modelName: "Oak 27B",
+      pictures: true,
       address: "192.168.1.20",
       local: true,
       reasoningEffort: "high",
     });
-    assert.strictEqual(yield* found!.stillHolds, false);
+    // A log line would tell when somebody wrote.
+    const capture = Logger.layer([Logger.make(({ message }) => void lines.push(message))]);
+    assert.strictEqual(yield* found!.stillHolds.pipe(Effect.provide(capture)), false);
+    assert.lengthOf(lines, 0);
     assert.isUndefined((yield* chosen("none", "local", target))?.reasoningEffort);
 
     const refusals = [

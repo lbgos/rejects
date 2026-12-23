@@ -38,8 +38,17 @@ const StoredConnection = Schema.Struct({
   publicServer: Schema.optionalKey(Server),
   /** What the last change of server took away and the person has not given again. */
   missing: Schema.optionalKey(Schema.Array(Schema.Literals(["key", "statement"]))),
-  /** The jobs the engine found this server can do. */
-  offers: Schema.optionalKey(Schema.Struct({ server: Server, jobs: Schema.Array(AiJob) })),
+  /**
+   * The jobs the engine found this server can do, and whether it takes chat completions. An own
+   * server's record without `chat` may come from a probe that failed, so it counts as not asked.
+   */
+  offers: Schema.optionalKey(
+    Schema.Struct({
+      server: Server,
+      jobs: Schema.Array(AiJob),
+      chat: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
 });
 export type StoredConnection = typeof StoredConnection.Type;
 

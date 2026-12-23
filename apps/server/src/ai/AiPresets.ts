@@ -533,7 +533,8 @@ const make = Effect.gen(function* () {
       if (preset === undefined) return yield* new AiError({ code: "unknown_item" });
       if (job === "private") {
         const { connections: all } = yield* connections.state;
-        if (all.find((entry) => entry.id === preset.choice.connectionId)?.place !== "local")
+        const connection = all.find((entry) => entry.id === preset.choice.connectionId);
+        if (connection?.place !== "local" || !connection.uses.includes("private"))
           return yield* new AiError({ code: "not_local" });
       }
     }

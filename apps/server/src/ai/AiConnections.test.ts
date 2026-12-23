@@ -353,6 +353,80 @@ describe("AiConnections", () => {
     }).pipe(run(local));
   });
 
+  it.live("a server too busy to say what it does is asked again until it did", () => {
+    let busy: "cut" | "503" | undefined;
+    return Effect.gen(function* () {
+      const shed = yield* fakeServer({
+        key: undefined,
+        routes: ["/v1/messages", "/v1/chat/completions"],
+        isBusy: () => busy,
+      });
+      const request = {
+        kind: "server",
+        name: "Shed",
+        address: shed.at("gate.example"),
+        ownHardware: true,
+      } as const;
+      const uses: ReadonlyArray<AiJob> = ["bots", "ask", "sorting", "private"];
+      const first = yield* start();
+      for (const how of ["cut", "503"] as const) {
+        busy = how;
+        const { connections } = (yield* first.save({ ...request, name: how })).state;
+        assert.deepInclude(
+          connections.find(({ name }) => name === how),
+          { state: "ready", uses: [] },
+        );
+      }
+      assert.isTrue((yield* first.store.file).connections.every(({ offers }) => !offers));
+      busy = undefined;
+      // The person saves it again, or the server restarts.
+      yield* first.save({ ...request, id: "cut", name: "Cut" });
+      assert.deepStrictEqual((yield* first.connection("cut"))?.uses, uses);
+      const second = yield* start();
+      const id = (yield* second.ai.state).connections.find(({ name }) => name === "503")!.id;
+      assert.deepStrictEqual((yield* second.connection(id))?.uses, uses);
+
+      // What an earlier version kept of such a moment.
+      yield* second.store.change(null, (file) =>
+        Effect.succeed([
+          undefined,
+          {
+            ...file,
+            connections: file.connections.map((record) => ({
+              ...record,
+              offers: { server: `http://gate.example:${shed.port}`, jobs: [] },
+            })),
+          },
+        ] as const),
+      );
+      assert.deepStrictEqual((yield* (yield* start()).connection(id))?.uses, uses);
+    }).pipe(run(local));
+  });
+
+  it.live("private chat is offered only where chat completions are", () =>
+    Effect.gen(function* () {
+      const claudeOnly = yield* fakeServer({ key: KEY });
+      const both = yield* fakeServer({
+        key: KEY,
+        routes: ["/v1/messages", "/v1/chat/completions"],
+      });
+      const { ai, save, connection } = yield* start();
+      for (const [name, server, expected] of [
+        ["Shed", claudeOnly, ["bots", "ask", "sorting"]],
+        ["Barn", both, ["bots", "ask", "sorting", "private"]],
+      ] as const) {
+        const id = name.toLowerCase();
+        const address = server.at("gate.example");
+        yield* save({ kind: "key", service: "custom", name, address, key: KEY });
+        assert.notInclude((yield* connection(id))?.uses, "private");
+        yield* save({ id, kind: "key", name, ownHardware: true });
+        assert.deepStrictEqual((yield* connection(id))?.uses, [...expected]);
+      }
+      assert.strictEqual(yield* codeOf(ai.privateTarget("shed")), "model_down");
+      assert.isTrue((yield* ai.privateTarget("barn")).local);
+    }).pipe(run(local)),
+  );
+
   it.live("says when a server that only it asks has other models", () =>
     Effect.gen(function* () {
       const shed = yield* fakeServer({ key: undefined });
@@ -370,7 +444,10 @@ describe("AiConnections", () => {
   it.live("Local ends when the name leads to a public address, also for an open chat", () => {
     const names: Names = { "shed.example": ["127.0.0.1"] };
     return Effect.gen(function* () {
-      const shed = yield* fakeServer({ key: undefined });
+      const shed = yield* fakeServer({
+        key: undefined,
+        routes: ["/v1/messages", "/v1/chat/completions"],
+      });
       const { ai, save, connection } = yield* start();
       yield* save({
         kind: "server",

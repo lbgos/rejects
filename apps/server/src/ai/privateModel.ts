@@ -1,10 +1,18 @@
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as References from "effect/References";
 import { PrivateModel, PrivateTargetError } from "../privateChat/PrivateModel.ts";
 import { AiConnections } from "./AiConnections.ts";
 import { AiStore } from "./AiStore.ts";
 
 const NO_REASONING = ["none", "off"];
+
+/** The time of a span or a log line would tell when somebody wrote in a private chat. */
+const untold = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.withTracerEnabled(false),
+    Effect.provideService(References.MinimumLogLevel, "None"),
+  );
 
 /** Private chat's model: the preset under Used for, at its connection's checked address. */
 const make = Effect.gen(function* () {
@@ -20,6 +28,7 @@ const make = Effect.gen(function* () {
       const {
         api: _api,
         name,
+        readsPictures,
         ...target
       } = yield* connections.privateTarget(connectionId).pipe(
         Effect.mapError(
@@ -35,24 +44,22 @@ const make = Effect.gen(function* () {
         connectionName: name,
         modelName: preset.modelName,
         model: preset.modelId,
-        // No model list says yet whether a model reads pictures.
-        pictures: false,
+        pictures: yield* readsPictures(preset.modelId),
         sampling: {},
         reasoningEffort:
           effort === undefined || NO_REASONING.includes(effort.toLowerCase()) ? undefined : effort,
         stillHolds: target.stillHolds.pipe(
           Effect.catchCause(() => Effect.succeed(false)),
-          Effect.withTracerEnabled(false),
+          untold,
         ),
       };
-      // Even the time of a span would tell of a chat.
-    }).pipe(Effect.withTracerEnabled(false)),
+    }).pipe(untold),
     speakLocal: Effect.gen(function* () {
       const { speak } = yield* store.file;
       return speak !== null && (yield* connections.privateTarget(speak.connectionId)).local;
     }).pipe(
       Effect.orElseSucceed(() => false),
-      Effect.withTracerEnabled(false),
+      untold,
     ),
     changes: connections.changes,
   });

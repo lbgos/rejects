@@ -23,6 +23,9 @@ const ListedModel = Schema.Struct({
   name: Schema.optional(Schema.NullOr(Schema.String)),
   display_name: Schema.optional(Schema.NullOr(Schema.String)),
   capabilities: Schema.optional(Schema.Unknown),
+  modalities: Schema.optional(Schema.Unknown),
+  input_modalities: Schema.optional(Schema.Unknown),
+  architecture: Schema.optional(Schema.Unknown),
 });
 const ModelPage = Schema.Struct({
   data: Schema.Array(ListedModel),
@@ -115,22 +118,24 @@ export const provesKey = Effect.fn("modelApi.provesKey")(function* (
   );
 });
 
+/** A gateway that can't reach what is behind it, or a server with too much to do: ask again later. */
+const NO_ANSWER = [429, 502, 503, 504];
+
 /** An empty request costs nothing: a server that has the route answers it with a JSON error. */
-const hasRoute = (server: ModelServer, path: string) =>
-  inTime(
+const hasRoute = Effect.fnUntraced(function* (server: ModelServer, path: string) {
+  const { status, body } = yield* inTime(
     server,
     exchange(
       server,
       request(server, HttpClientRequest.post, path).pipe(HttpClientRequest.bodyJsonUnsafe({})),
     ),
-  ).pipe(
-    Effect.map(
-      ({ status, body }) =>
-        typeof body === "object" && body !== null && ![401, 403, 404, 405, 501].includes(status),
-    ),
-    Effect.orElseSucceed(() => false),
   );
+  if (NO_ANSWER.includes(status))
+    return yield* new AiError({ code: "connection_timeout", subject: server.address.host });
+  return typeof body === "object" && body !== null && ![401, 403, 404, 405, 501].includes(status);
+});
 
+/** Fails when any route got no HTTP answer: that says nothing about what the server can do. */
 export const offeredJobs = Effect.fn("modelApi.offeredJobs")(function* (
   server: ModelServer,
   prefix: string,
@@ -144,11 +149,51 @@ export const offeredJobs = Effect.fn("modelApi.offeredJobs")(function* (
     ],
     { concurrency: "unbounded" },
   );
-  return [
+  const jobs: ReadonlyArray<AiJob> = [
     ...(bots ? (["bots"] as const) : []),
     ...(bots || chat ? (["ask", "sorting"] as const) : []),
     ...(listen ? (["listen"] as const) : []),
-  ] satisfies ReadonlyArray<AiJob>;
+  ];
+  return { jobs, chat };
+});
+
+const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === "object" && value !== null;
+const field = (value: unknown, name: string) => (isObject(value) ? value[name] : undefined);
+
+/** The forms servers use to say what a model takes; undefined when this one says nothing. */
+const takesImages = (said: unknown): boolean | undefined => {
+  if (Array.isArray(said)) return said.includes("image") || said.includes("vision");
+  if (!isObject(said)) return undefined;
+  if (typeof said.vision === "boolean") return said.vision;
+  const image = field(said.image_input, "supported");
+  return typeof image === "boolean" ? image : takesImages(said.input);
+};
+
+/** Whether the server itself says that the model reads pictures. A name proves nothing. */
+export const readsPictures = Effect.fn("modelApi.readsPictures")(function* (
+  server: ModelServer,
+  id: string,
+) {
+  const { listed } = yield* listModels(server);
+  const model = listed.find((entry) => entry.id === id);
+  if (model === undefined) return false;
+  for (const said of [
+    model.input_modalities,
+    field(model.architecture, "input_modalities"),
+    model.modalities,
+    model.capabilities,
+  ]) {
+    const answer = takesImages(said);
+    if (answer !== undefined) return answer;
+  }
+  // llama.cpp describes the one model it runs here.
+  if (listed.length > 1) return false;
+  const { status, body } = yield* inTime(
+    server,
+    exchange(server, request(server, HttpClientRequest.get, "/props")),
+  );
+  return status === 200 && takesImages(field(body, "modalities")) === true;
 });
 
 const catalogEntry = (catalog: ReadonlyArray<ProviderCatalogModel>, id: string) => {

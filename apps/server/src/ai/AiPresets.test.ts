@@ -76,6 +76,7 @@ const CONNECTIONS = [
   connection("anthropic-key", "Anthropic", "cloud", ["bots", "ask", "sorting"]),
   connection("openrouter", "OpenRouter", "cloud", ["bots", "ask", "sorting"]),
   connection("workshop", "Workshop", "local", ["bots", "ask", "sorting", "private"]),
+  connection("attic", "Attic", "local", ["bots", "ask", "sorting"]),
 ];
 interface Offer {
   models: ReadonlyArray<AiModel>;
@@ -94,6 +95,7 @@ const latestOpus = (version: string): AiFamily => ({
 });
 const offers = (): Record<string, Offer> => ({
   "anthropic-key": { models: [opus("5.6")], families: [latestOpus("5.6")] },
+  attic: { models: [{ id: "elm-3b", name: "Elm 3B", efforts: [] }], families: [] },
   openrouter: {
     models: [{ id: "claude-haiku-5-5", name: "Haiku 5.5", efforts: ["low", "high"] }],
     families: [],
@@ -493,6 +495,19 @@ describe("AiPresets", () => {
           assert.deepStrictEqual(models[id.replace("bot-", "")], preset.selection);
       for (const own of file.ownModel)
         assert.deepStrictEqual(models[own.threadId.replace("bot-", "")], own.selection);
+    }).pipe(Effect.scoped, Effect.provide(layerFiles())),
+  );
+
+  it.effect("private chat takes no preset on a server that has no chat completions", () =>
+    Effect.gen(function* () {
+      yield* seedFixture;
+      const { presets } = yield* start(yield* makeWorld);
+      const choice = { connectionId: "attic", model: "elm-3b" };
+      yield* presets.save({ revision: 12, name: "Attic", choice, fallbackId: null });
+      const refused = yield* Effect.flip(
+        presets.setUsedFor({ revision: 13, job: "private", presetId: "attic" }),
+      );
+      assert.strictEqual(refused.message, "Choose a model on your own hardware.");
     }).pipe(Effect.scoped, Effect.provide(layerFiles())),
   );
 

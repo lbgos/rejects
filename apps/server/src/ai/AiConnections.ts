@@ -8,6 +8,7 @@ import {
   type AiJob,
   type AiModels,
   type AiModelsRequest,
+  type AiService,
   type AiSignInAnswer,
   type AiSignInRequest,
   type AiState,
@@ -70,6 +71,7 @@ import {
   type ModelServer,
   offeredJobs,
   provesKey,
+  readsPictures,
   shortModelName,
 } from "./modelApi.ts";
 import {
@@ -119,6 +121,8 @@ interface AiPrivateTarget {
   readonly basePath: string;
   readonly key: Redacted.Redacted<string> | undefined;
   readonly local: boolean;
+  /** Asks the server; false when it says nothing. */
+  readonly readsPictures: (model: string) => Effect.Effect<boolean>;
   /** False once the connection was edited in any way or removed, or its place changed. */
   readonly stillHolds: Effect.Effect<boolean>;
 }
@@ -167,6 +171,8 @@ const FAMILIES_ASKED_EVERY = "1 hour";
 const COMPLETIONS_AT_ONCE = 4;
 /** Claude Code's status takes a new process, so without a changed sign-in it is asked this often. */
 const CLAUDE_STATUS_EVERY_MS = 10_000;
+/** A server whose routes did not all answer is tried again after this. */
+const PROBE_AGAIN_MS = 30_000;
 
 interface Checked {
   /** The server and key this was found with; anything else makes it worthless. */
@@ -214,6 +220,21 @@ const statementOf = (record: StoredConnection | undefined, server: string | unde
 const isLocal = (record: StoredConnection | undefined, server: string | undefined) =>
   statementOf(record, server) === true && record?.publicServer !== server;
 
+/** What an own server was found to offer; undefined until all of its routes have answered. */
+const offersOf = (record: StoredConnection | undefined, server: string | undefined) =>
+  record?.offers?.server === server && record?.offers?.chat !== undefined
+    ? record.offers
+    : undefined;
+
+/** Whether this server's routes still have to be tried. Claude Code's own say what they run. */
+const needsProbe = ({ service = "custom", ...source }: AiSource, record?: StoredConnection) =>
+  source.address !== undefined &&
+  service === "custom" &&
+  (source.backing === "generator" ||
+    source.key === undefined ||
+    statementOf(record, source.address.server) === true) &&
+  offersOf(record, source.address.server) === undefined;
+
 const usersOf = (id: string, file: AiFile, bots: ReadonlyArray<BotSummary>) => {
   const onPreset = new Set(file.presets.flatMap((preset) => preset.bots));
   const ownModel = new Map(
@@ -244,6 +265,11 @@ const withVariable = (
   ...(value === undefined ? [] : [{ name, value, sensitive }]),
 ];
 
+const SERVICE_JOBS: Readonly<Record<Exclude<AiService, "custom">, ReadonlyArray<AiJob>>> = {
+  anthropic: ["bots", "ask", "sorting"],
+  openai: ["ask", "sorting"],
+  openrouter: ["bots", "ask", "sorting"],
+};
 const KEY_NAMES = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] as const;
 const decodeObject = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
@@ -280,6 +306,8 @@ const make = Effect.gen(function* () {
       yield* PubSub.publish(changed, undefined);
   });
   const checking = new Map<string, Fiber.Fiber<void>>();
+  /** When a connection's routes were last tried without an answer from all of them. */
+  const probeFailed = new Map<string, number>();
   const codexSignIns = new Map<string, CodexSignIn>();
   const claudeWaiting = new Set<string>();
   /** The sign-in a service refused, by the time Claude Code wrote it. */
@@ -361,7 +389,7 @@ const make = Effect.gen(function* () {
         ({ code }) => code === "wrong_api",
         (error) =>
           offeredJobs(server, "/v1").pipe(
-            Effect.flatMap((jobs) =>
+            Effect.flatMap(({ jobs }) =>
               jobs.length > 0 ? Effect.succeed({ prefix: "/v1", listed: [] }) : Effect.fail(error),
             ),
           ),
@@ -449,7 +477,7 @@ const make = Effect.gen(function* () {
     prefix: string,
     models: AiModels,
   ) {
-    const jobs = yield* offeredJobs(server, prefix);
+    const { jobs, chat } = yield* offeredJobs(server, prefix);
     yield* store
       .change(null, (file) =>
         Effect.gen(function* () {
@@ -480,7 +508,7 @@ const make = Effect.gen(function* () {
               ),
             );
           }
-          const offers = { server: server.address.server, jobs };
+          const offers = { server: server.address.server, jobs, chat };
           return [undefined, withRecord(file, { ...record, offers })] as const;
         }),
       )
@@ -491,10 +519,12 @@ const make = Effect.gen(function* () {
     const outcome = yield* Effect.gen(function* () {
       const server = yield* serverFor(source);
       const { prefix, models } = yield* inspect(server);
-      const record = recordOf(yield* store.file, source.id);
-      const tellsNothing = source.backing === "generator" || source.key === undefined;
-      if (tellsNothing && record?.offers?.server !== server.address.server)
-        yield* learn(source, server, prefix, models);
+      if (needsProbe(source, recordOf(yield* store.file, source.id)))
+        yield* learn(source, server, prefix, models).pipe(
+          Effect.andThen(Effect.sync(() => probeFailed.delete(source.id))),
+          // The list did answer, so the connection works; only its jobs stay unknown.
+          Effect.catch(() => Effect.map(nowMs, (at) => probeFailed.set(source.id, at))),
+        );
       return models;
     }).pipe(Effect.result);
     const at = yield* nowMs;
@@ -512,12 +542,23 @@ const make = Effect.gen(function* () {
     return outcome.success;
   });
 
-  const needsCheck = (file: AiFile, source: AiSource) =>
-    source.address !== undefined &&
-    source.keyAllowed &&
-    !source.keyUnread &&
-    !recordOf(file, source.id)?.missing?.includes("key") &&
-    checked.get(source.id)?.about !== aboutOf(source);
+  const needsCheck = (file: AiFile, source: AiSource, now: number) => {
+    const record = recordOf(file, source.id);
+    if (
+      source.address === undefined ||
+      !source.keyAllowed ||
+      source.keyUnread ||
+      record?.missing?.includes("key")
+    )
+      return false;
+    const known = checked.get(source.id);
+    if (known?.about !== aboutOf(source)) return true;
+    return (
+      known.state === "ready" &&
+      needsProbe(source, record) &&
+      now - (probeFailed.get(source.id) ?? Number.NEGATIVE_INFINITY) >= PROBE_AGAIN_MS
+    );
+  };
 
   const snapshotOf = (all: ReadonlyArray<ServerProvider>, id: string) =>
     all.find(({ instanceId }) => instanceId === id);
@@ -549,7 +590,10 @@ const make = Effect.gen(function* () {
           : offered.filter((job) => job === "ask" || job === "sorting");
     return [
       ...runs,
-      ...(runs.length > 0 && isLocal(record, server) ? (["private"] as const) : []),
+      // Private chat speaks chat completions only.
+      ...(isLocal(record, server) && offersOf(record, server)?.chat === true
+        ? (["private"] as const)
+        : []),
       // Dictation goes from the hub straight to the server, which gets no key from here.
       ...(source.kind === "server" && offered.includes("listen") ? (["listen"] as const) : []),
     ];
@@ -633,8 +677,9 @@ const make = Effect.gen(function* () {
 
   /** Tries what was not tried yet, and waits a little for it. Slower ones finish on their own. */
   const refresh = Effect.fnUntraced(function* ({ file, sources }: View) {
+    const now = yield* nowMs;
     for (const source of sources) {
-      if (!needsCheck(file, source) || checking.has(source.id)) continue;
+      if (!needsCheck(file, source, now) || checking.has(source.id)) continue;
       const fiber = yield* check(source).pipe(
         Effect.ignore,
         Effect.ensuring(Effect.sync(() => checking.delete(source.id))),
@@ -943,17 +988,17 @@ const make = Effect.gen(function* () {
       server !== undefined && (source === undefined || isMoved || !isSameKey)
         ? yield* inspect(server).pipe(Effect.option)
         : Option.none();
-    const jobs =
-      server !== undefined && Option.isSome(inspected)
-        ? service === "custom"
-          ? yield* offeredJobs(server, inspected.value.prefix)
-          : service === "openai"
-            ? (["ask", "sorting"] as const)
-            : (["bots", "ask", "sorting"] as const)
-        : undefined;
+    const learned =
+      server === undefined || Option.isNone(inspected)
+        ? undefined
+        : service === "custom"
+          ? yield* offeredJobs(server, inspected.value.prefix).pipe(
+              Effect.orElseSucceed(() => undefined),
+            )
+          : { jobs: SERVICE_JOBS[service] };
     const offers =
-      jobs !== undefined
-        ? { server: address.server, jobs }
+      learned !== undefined
+        ? { server: address.server, ...learned }
         : isOtherServer
           ? undefined
           : record?.offers;
@@ -970,7 +1015,7 @@ const make = Effect.gen(function* () {
         (source === undefined &&
           (service === "anthropic" ||
             service === "openrouter" ||
-            jobs?.some((job) => job === "bots") === true));
+            learned?.jobs.includes("bots") === true));
       if (runsBots) {
         const base =
           source === undefined
@@ -1115,6 +1160,8 @@ const make = Effect.gen(function* () {
           return [saved.dropped, saved.file] as const;
         }),
       );
+      // A Save is a person waiting, so what did not answer before is asked again at once.
+      if (request.id !== undefined) probeFailed.delete(request.id);
       yield* PubSub.publish(changed, undefined);
       return { state: yield* state, dropped };
     },
@@ -1154,6 +1201,7 @@ const make = Effect.gen(function* () {
                 : settingsService.updateProviderInstance({ operation: "remove", instanceId }),
           );
           checked.delete(source.id);
+          probeFailed.delete(source.id);
           return [
             undefined,
             { ...file, connections: file.connections.filter(({ id }) => id !== source.id) },
@@ -1425,8 +1473,10 @@ const make = Effect.gen(function* () {
       return yield* new AiError({ code: "not_local" });
     const down = new AiError({ code: "model_down", subject: nameOf(source) });
     if (source.address === undefined || !source.keyAllowed) return yield* down;
+    if (offersOf(record, source.address.server)?.chat === false) return yield* down;
     const { address } = source;
-    const { found } = yield* serverFor(source).pipe(Effect.mapError(() => down));
+    const server = yield* serverFor(source).pipe(Effect.mapError(() => down));
+    const { found } = server;
     const [ip] = found.addresses;
     if (ip === undefined) return yield* down;
     if (isInsecure(address, found)) return yield* new AiError({ code: "address_insecure" });
@@ -1445,6 +1495,11 @@ const make = Effect.gen(function* () {
       basePath: `${url.pathname.replace(/\/+$/, "")}${source.api.prefix}`,
       key: source.key === undefined ? undefined : Redacted.make(source.key),
       local,
+      readsPictures: (model) =>
+        readsPictures(server, model).pipe(
+          Effect.timeout("3 seconds"),
+          Effect.orElseSucceed(() => false),
+        ),
       stillHolds: Effect.gen(function* () {
         // A name that leads elsewhere by now can end Local; one without an answer ends nothing.
         yield* located(connectionId, address).pipe(Effect.ignore);
