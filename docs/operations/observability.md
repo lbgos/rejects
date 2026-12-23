@@ -728,6 +728,8 @@ open it, use the Memory tab in Chrome DevTools and select Load.
 
 Before you take one:
 
+- The server can refuse. It then writes no file and logs "No heap snapshot right now." Try again
+  later.
 - The server stops while it writes the file. For a large heap this can take a minute or more.
   Connected clients can reconnect during the pause, and an event loop monitor, if the server has
   one, records the pause as a stall. Send the signal once. A second signal sent during a write

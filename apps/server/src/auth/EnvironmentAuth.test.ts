@@ -516,6 +516,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
 
+    it.effect("keeps agents and linked servers out of every route but /mcp", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        for (const peerLink of [false, true]) {
+          const { token } = yield* serverAuth.issueMcpClientSession({
+            label: "agent",
+            access: "full-access",
+            peerLink,
+            client: requestMetadata,
+          });
+          const refused = yield* Effect.flip(
+            serverAuth.authenticateHttpRequest(makeBearerRequest(token)),
+          );
+          expect(refused._tag).toBe("ServerAuthInvalidCredentialError");
+        }
+      }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
+
     it.effect("narrows seeded desktop grants to the requested scopes", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

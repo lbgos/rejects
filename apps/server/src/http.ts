@@ -4,6 +4,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
+  PRIVATE_CHAT_ENDPOINTS,
 } from "@t3tools/contracts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { processSwapReturnPath } from "@t3tools/shared/processSwap";
@@ -27,6 +28,7 @@ import {
   HttpServerRequest,
   HttpServerRespondable,
 } from "effect/http";
+import * as FindMyWay from "effect/http/FindMyWay";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
@@ -388,26 +390,26 @@ export const layerOtlpTracesProxyRoute = HttpRouter.add(
   ),
 );
 
-const UNTRACED_REQUEST_PATHS: ReadonlySet<string> = new Set([
+// The router's own matcher, because it accepts more spellings of a path than the one it was given.
+const untracedRoutes = FindMyWay.make<true>({ maxParamLength: Number.MAX_SAFE_INTEGER });
+for (const path of [
   OTLP_TRACES_PROXY_PATH,
   // Their bodies hold keys and questions.
   AI_ENDPOINTS.test.path,
   AI_ENDPOINTS.saveConnection.path,
   AI_ENDPOINTS.complete.path,
-]);
+  ...Object.values(PRIVATE_CHAT_ENDPOINTS).map((endpoint) => endpoint.path),
+  // Signed URLs carry bearer tokens in the path, so they never reach a trace.
+  `${WEBHOOK_ROUTE_PREFIX}/*`,
+  `${ASSET_ROUTE_PREFIX}/*`,
+  `${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/*`,
+] as const)
+  untracedRoutes.on("GET", path, true);
 
 // HttpRouter.serve builds routes privately; provide the server-wide TracerDisabledWhen to the served layer.
-const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)((request) => {
-  const queryIndex = request.url.indexOf("?");
-  const path = queryIndex === -1 ? request.url : request.url.slice(0, queryIndex);
-  // Signed URLs carry bearer tokens in the path, so they never reach a trace.
-  return (
-    UNTRACED_REQUEST_PATHS.has(path) ||
-    path.startsWith(`${WEBHOOK_ROUTE_PREFIX}/`) ||
-    path.startsWith(`${ASSET_ROUTE_PREFIX}/`) ||
-    path.startsWith(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`)
-  );
-});
+const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)(
+  ({ url }) => untracedRoutes.find("GET", url) !== undefined,
+);
 
 export const withUntracedRequests = Layer.provide(layerUntracedRequests);
 

@@ -77,6 +77,7 @@ export * from "./clientRpcPermissions.ts";
 export * from "./botIcons.ts";
 export * from "./ai.ts";
 export * from "./botSwitch.ts";
+export * from "./privateChat.ts";
 export * from "./bots.ts";
 export * from "./botReadiness.ts";
 export * from "./stuckControl.ts";

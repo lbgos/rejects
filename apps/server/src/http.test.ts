@@ -25,7 +25,7 @@ import {
   injectMcpAppThemeBootstrap,
   MCP_APP_MAX_HTML_BYTES,
 } from "@t3tools/shared/mcpApp";
-import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
+import { ORCHESTRATION_PROTOCOL_HEADER, PRIVATE_CHAT_ENDPOINTS } from "@t3tools/contracts";
 
 import * as ServerConfig from "./config.ts";
 
@@ -143,7 +143,7 @@ describe("browser API CORS", () => {
 });
 
 describe("untraced requests", () => {
-  it.effect("keeps signed asset and upload URLs out of HTTP server spans", () =>
+  it.effect("keeps signed URLs and private chats out of HTTP server spans", () =>
     Effect.gen(function* () {
       const serverSpans: Array<string> = [];
       const layerTracer = Layer.succeed(
@@ -164,6 +164,7 @@ describe("untraced requests", () => {
             `${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/*`,
             HttpServerResponse.empty(),
           );
+          yield* router.add("POST", PRIVATE_CHAT_ENDPOINTS.open.path, HttpServerResponse.empty());
           yield* router.add("GET", "/api/environment", HttpServerResponse.empty());
         }),
       );
@@ -183,6 +184,17 @@ describe("untraced requests", () => {
         HttpClientRequest.post(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/payload.signature`),
         HttpClientRequest.post(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/payload.signature?v=1`),
         HttpClientRequest.head(`${ASSET_ROUTE_PREFIX}/payload.signature/image.png`),
+        HttpClientRequest.get(`/${ASSET_ROUTE_PREFIX}/payload.signature/image.png`),
+        HttpClientRequest.get(`${ASSET_ROUTE_PREFIX}/${"a".repeat(90)}/image.png`),
+        // Even the time of a private chat stays out, however the router lets its path be spelled.
+        ...[
+          "/api/private/open",
+          "/api//private/open",
+          "/api/private/open/",
+          "/API/private/open",
+          "/api/private/%6fpen",
+          "/api/private/open;x=1",
+        ].map((path) => HttpClientRequest.post(path)),
       ]) {
         expect((yield* client.execute(request)).status).toBe(204);
       }

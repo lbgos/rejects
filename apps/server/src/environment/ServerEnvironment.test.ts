@@ -21,6 +21,7 @@ import {
 } from "../cloud/config.ts";
 import { AiStore } from "../ai/AiStore.ts";
 import * as ServerConfig from "../config.ts";
+import { PrivateModel } from "../privateChat/PrivateModel.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 
 const layerServerEnvironment = (baseDir: string) =>
@@ -322,6 +323,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
           ]);
         }
       }).pipe(Effect.provide(layerTest));
+    }),
+  );
+
+  it.effect("tells a hub of private chat only when its model can be chosen", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-server-environment-private-test-",
+      });
+      const features = Effect.gen(function* () {
+        const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+        return (yield* serverEnvironment.getDescriptor).capabilities.superlab?.features;
+      });
+      expect(yield* features.pipe(Effect.provide(layerServerEnvironment(baseDir)))).toEqual([
+        "switch",
+      ]);
+      const layerOffered = Layer.succeed(PrivateModel, {
+        ...PrivateModel.defaultValue(),
+        offered: true,
+      });
+      expect(
+        yield* features.pipe(
+          Effect.provide(
+            Layer.fresh(layerServerEnvironment(baseDir)).pipe(Layer.provide(layerOffered)),
+          ),
+        ),
+      ).toEqual(["switch", "private"]);
     }),
   );
 });

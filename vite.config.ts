@@ -458,6 +458,46 @@ export default defineConfig({
         },
       },
       {
+        // A private chat lives only in memory, so nothing that stores, logs, traces or sends gets in.
+        files: ["apps/server/src/privateChat/**"],
+        excludeFiles: ["**/*.{test,testkit}.ts"],
+        rules: {
+          "eslint/no-restricted-imports": [
+            "error",
+            {
+              paths: [{ name: "effect", message: "Import the module you need from effect/*." }],
+              patterns: [
+                {
+                  group: [
+                    "../**",
+                    "!../auth/http.ts",
+                    "!../bots/BotSwitch.ts",
+                    "node:*",
+                    "node:*/**",
+                    "!node:crypto",
+                    "!node:http",
+                    "!node:https",
+                    "!node:net",
+                    "@effect/**",
+                    "@t3tools/**",
+                    "!@t3tools/contracts",
+                    "effect/FileSystem",
+                    "effect/Logger",
+                    "effect/Path",
+                    "effect/Tracer",
+                    "effect/process",
+                    "effect/observability",
+                    "effect/observability/*",
+                    "effect/sql/*",
+                  ],
+                  message: "Private chat keeps nothing: see docs/internals/private-chat.md.",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      {
         // Raw ResizeObserver state commits miss the paint; observeResize flushes derived layout together.
         files: ["apps/web/src/**"],
         excludeFiles: [

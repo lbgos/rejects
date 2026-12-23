@@ -22,6 +22,7 @@ import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import { AiStore } from "../ai/AiStore.ts";
 import { BotSwitch } from "../bots/BotSwitch.ts";
+import { PrivateModel } from "../privateChat/PrivateModel.ts";
 import * as ServerConfig from "../config.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -192,6 +193,7 @@ export const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const botSwitch = yield* BotSwitch;
   const aiStore = yield* Effect.serviceOption(AiStore);
+  const privateModel = yield* PrivateModel;
   const identity = yield* ServerEnvironmentIdentity;
   const hostPlatform = yield* HostProcess.Platform;
   const hostArchitecture = yield* HostProcess.Architecture;
@@ -325,6 +327,7 @@ export const make = Effect.gen(function* () {
               ...(ai === undefined ? [] : ["ai", "complete"]),
               // True once the presets have taken over the bots, so only where they really run.
               ...(ai?.presetsImported === true ? ["presets"] : []),
+              ...(privateModel.offered ? ["private"] : []),
             ],
             switchRevision: revision,
             switchEnabled: enabled,

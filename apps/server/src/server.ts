@@ -255,6 +255,8 @@ import * as BotMemoryStore from "./bots/BotMemoryStore.ts";
 import * as BotStore from "./bots/BotStore.ts";
 import * as BotSwitch from "./bots/BotSwitch.ts";
 import * as BotSwitchHttp from "./bots/botSwitchHttp.ts";
+import * as PrivateChat from "./privateChat/PrivateChat.ts";
+import * as PrivateChatHttp from "./privateChat/http.ts";
 import * as MemoryEmbedder from "./bots/MemoryEmbedder.ts";
 import * as BotBridge from "./bots/BotBridge.ts";
 import * as MusicLibrary from "./music/MusicLibrary.ts";
@@ -919,6 +921,7 @@ const layerMakeRoutesBase = Layer.mergeAll(
     BotHttp.layer,
     BotSwitchHttp.layer,
     AiHttp.layer,
+    PrivateChatHttp.layer,
     BotModelProxy.routeLayer,
     TelegramHttp.layer,
     VoiceHttp.layer,
@@ -1521,6 +1524,7 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
+      Layer.provide(PrivateChat.layer),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
       Layer.provideMerge(
