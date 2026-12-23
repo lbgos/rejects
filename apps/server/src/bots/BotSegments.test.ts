@@ -35,6 +35,7 @@ import * as Lifecycle from "../serverLifecycleEvents.ts";
 import * as Memory from "./BotMemoryStore.ts";
 import * as Segments from "./BotSegments.ts";
 import * as Store from "./BotStore.ts";
+import { wakeMessage } from "./instructions.ts";
 import { setDefaultChatLanguage } from "./language.ts";
 import { legacyNote } from "./memory.ts";
 
@@ -388,7 +389,9 @@ it.effect("recalls a matching note the core leaves out, once per provider thread
         `${n} ${"заметка про бэкапы ".repeat(20)}`.slice(0, length),
         `2026-11-0${n}T00:00:00Z`,
       );
-    const racks = legacyNote("Хосты: node1 в стойке, node2 под столом.", "2026-10-01T00:00:00Z");
+    const places =
+      "Хосты: node1 в стойке, node2 под столом, роутер над дверью, коммутатор возле окна, принтер в коридоре.";
+    const racks = legacyNote(places, "2026-10-01T00:00:00Z");
     yield* memory.edit(chat, () => [
       racks,
       filler(1, 298),
@@ -405,10 +408,16 @@ it.effect("recalls a matching note the core leaves out, once per provider thread
       });
     const first = yield* ask(2);
     assert.include(first, "(1 more note: memory_search finds them)");
-    assert.include(first, "[2026-10-01] Хосты: node1 в стойке, node2 под столом.");
+    assert.include(first, `[2026-10-01] ${places}`);
     assert.notInclude(yield* ask(3), "Хосты");
     const stored = yield* memory.page(chat, { offset: 0, limit: 10 });
     assert.equal(stored.notes.find((note) => note.id === racks.id)?.useCount, 1);
+    const wake = yield* turns.forTurn({
+      run: run(ThreadId.make("bot-wake:racks"), 1),
+      providerThreadId: ProviderThreadId.make("provider-thread:racks"),
+      message: wakeMessage("Хосты", places, "ru"),
+    });
+    assert.include(wake, `[2026-10-01] ${places}`);
   }).pipe(Effect.provide(layerMemory)),
 );
 

@@ -23,7 +23,7 @@ import { AgentSandbox } from "@t3tools/shared/AgentScope";
 import * as Memory from "./BotMemoryStore.ts";
 import * as Store from "./BotStore.ts";
 import { STALL_MS } from "./BotReactor.ts";
-import { jobLine, turnContext } from "./instructions.ts";
+import { jobLine, turnContext, WAKE_NO_GO_AHEAD } from "./instructions.ts";
 import {
   DENSE_MIN,
   memoryIndex,
@@ -206,6 +206,8 @@ export const turnsLayer = Layer.effect(
       forTurn: Effect.fn("BotTurns.forTurn")(function* ({ run, providerThreadId, message }) {
         const bot = yield* bots.botFor(run.threadId);
         if (!bot) return undefined;
+        // Recall matches notes with the job's words; the server's own would water that down.
+        const job = message.replace(WAKE_NO_GO_AHEAD, "");
         const clock = {
           now: yield* Clock.currentTimeMillis,
           timeZone: yield* bots.timeZone,
@@ -221,7 +223,7 @@ export const turnsLayer = Layer.effect(
               : yield* notes({
                   bot,
                   providerThreadId,
-                  queries: recallQueries(message, jobLine(bot)),
+                  queries: recallQueries(job, jobLine(bot)),
                 })),
             previousWake:
               previous?.result === undefined
@@ -254,7 +256,7 @@ export const turnsLayer = Layer.effect(
             : yield* notes({
                 bot,
                 providerThreadId,
-                queries: recallQueries(message, lastReply),
+                queries: recallQueries(job, lastReply),
               })),
           unseen: unseenMessages({
             runs: records.runs,
