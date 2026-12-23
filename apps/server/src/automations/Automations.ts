@@ -6,6 +6,7 @@ import {
   CONNECTION_LABEL,
   type ConnectionView,
   SCHEDULED_TASK_MISSED_RUN,
+  SCHEDULED_TASK_MISSED_WHILE_OFF,
   type ScheduledTask,
   ScheduledTaskId,
   type TgAccount,
@@ -76,7 +77,8 @@ export function scheduleRow(
       task.lastRunStatus === "succeeded"
         ? "ok"
         : task.lastRunStatus === "failed"
-          ? task.lastRunError === SCHEDULED_TASK_MISSED_RUN
+          ? task.lastRunError === SCHEDULED_TASK_MISSED_RUN ||
+            task.lastRunError === SCHEDULED_TASK_MISSED_WHILE_OFF
             ? "missed"
             : "failed"
           : null,

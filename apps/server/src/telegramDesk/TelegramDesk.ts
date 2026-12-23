@@ -26,6 +26,7 @@ import type * as Scope from "effect/Scope";
 import { ConnectionStore } from "../connections/ConnectionStore.ts";
 import * as Vault from "../connections/VaultClient.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import { type ChatLanguage, chatLanguageOf } from "../bots/language.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -138,6 +139,7 @@ export class TelegramDesk extends Context.Service<
 >()("t3/telegramDesk/TelegramDesk") {}
 
 export const make = Effect.gen(function* () {
+  const botSwitch = yield* BotSwitch;
   const vault = yield* Vault.VaultClient;
   const store = yield* TelegramDeskStore;
   const connections = yield* ConnectionStore;
@@ -466,10 +468,13 @@ export const make = Effect.gen(function* () {
               ),
             ),
           ),
-        ),
+        ).pipe(botSwitch.whileOn),
       );
       const scheduler = yield* Scheduler.Scheduler;
-      yield* scheduler.register("telegram-desk", tick);
+      yield* scheduler.register(
+        "telegram-desk",
+        botSwitch.run(tick).pipe(Effect.catchTags({ BotsOffError: () => Effect.void })),
+      );
     }),
   });
 });

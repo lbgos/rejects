@@ -37,6 +37,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import { readAttachment, safeFileName, storeAttachment } from "../bots/attachments.ts";
 import { chatLanguageOf, type ChatLanguage } from "../bots/language.ts";
@@ -56,6 +57,7 @@ import {
   type TelegramApi,
   TelegramApiError,
   type TelegramCallbackQuery,
+  type TelegramUpdate,
   type TelegramMessage,
 } from "./TelegramApi.ts";
 
@@ -111,6 +113,8 @@ const Stored = Schema.Struct({
     }),
   ),
   voice: Schema.Array(VoiceNote),
+  /** The bots switch-on whose missed messages are already dropped. */
+  clearedFor: Schema.optional(Schema.Number),
 });
 type Stored = typeof Stored.Type;
 const initial: Stored = {
@@ -195,6 +199,11 @@ const lines = {
     uk: bot
       ? `Підключено. Повідомлення звідси йдуть боту ${bot}.`
       : "Підключено. Виберіть головного бота на сайті: You → Telegram.",
+  }),
+  missed: (count: number) => ({
+    en: `Bots were off. Messages not passed on: ${count}. Send again what still matters.`,
+    ru: `Боты были выключены. Не передано сообщений: ${count}. Отправьте ещё раз то, что ещё важно.`,
+    uk: `Боти були вимкнені. Не передано повідомлень: ${count}. Надішліть ще раз те, що досі важливо.`,
   }),
   noMainBot: {
     en: "No main bot is chosen. Pick one on the web under You → Telegram.",
@@ -333,6 +342,7 @@ const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const http = yield* HttpClient.HttpClient;
   const bots = yield* BotStore.BotStore;
+  const botSwitch = yield* BotSwitch;
   const threads = yield* Threads.ThreadManagementService;
   const speech = yield* Speech.SpeechToText;
   const file = path.join(config.stateDir, "telegram.json");
@@ -702,9 +712,8 @@ const make = Effect.gen(function* () {
   });
 
   const inboundTries = new Map<number, number>();
-  const poll = Effect.fn("Telegram.poll")(function* (timeoutSeconds: number) {
-    if (!api) return;
-    const updates = yield* api.getUpdates(stored.offset, timeoutSeconds).pipe(
+  const readUpdates = (client: TelegramApi, timeoutSeconds: number) =>
+    client.getUpdates(stored.offset, timeoutSeconds).pipe(
       Effect.mapError(
         (error) =>
           new TelegramError({
@@ -719,6 +728,42 @@ const make = Effect.gen(function* () {
       ),
       Effect.tapError((error) => recordError(error.detail)),
     );
+  /**
+   * Drops what arrived while bots were off instead of answering it in a burst, and says how much.
+   * Taps carry no time, so one among older messages goes with them.
+   */
+  const dropMissed = Effect.fn("Telegram.dropMissed")(function* (client: TelegramApi) {
+    const onSince = yield* botSwitch.onSince;
+    if (onSince === null || stored.clearedFor === onSince) return;
+    const isMissed = ({ message }: TelegramUpdate) =>
+      message === undefined || message.date < Math.floor(onSince / 1000);
+    const chatId = stored.owner?.chatId;
+    let missed = 0;
+    while (true) {
+      const updates = yield* readUpdates(client, 0);
+      const live = updates.findIndex((item) => !isMissed(item));
+      const old = live === -1 ? updates : updates.slice(0, live);
+      const last = old.at(-1);
+      if (last !== undefined) {
+        missed += old.filter(({ message }) => message?.chat.id === chatId).length;
+        yield* update((current) => ({ ...current, offset: last.update_id + 1 }));
+      }
+      if (last === undefined || live !== -1) break;
+    }
+    const waited = stored.voice.filter((note) => note.at < onSince);
+    for (const note of waited) yield* fs.remove(path.join(voiceDir, note.file)).pipe(Effect.ignore);
+    missed += waited.length;
+    yield* update((current) => ({
+      ...current,
+      voice: current.voice.filter((note) => note.at >= onSince),
+      clearedFor: onSince,
+    }));
+    if (missed > 0 && chatId !== undefined) yield* say(chatId, lines.missed(missed));
+  });
+  const poll = Effect.fn("Telegram.poll")(function* (timeoutSeconds: number) {
+    if (!api) return;
+    yield* dropMissed(api);
+    const updates = yield* readUpdates(api, timeoutSeconds);
     // A poll that answered clears an error an earlier one left, even when it brought no updates.
     if (stored.error !== null) yield* update((current) => ({ ...current, error: null }));
     for (const item of updates) {
@@ -811,6 +856,9 @@ const make = Effect.gen(function* () {
   }).pipe(Effect.catchCause((cause) => Effect.logWarning("telegram.deliver-failed", { cause })));
 
   const retryVoice = Effect.gen(function* () {
+    const onSince = yield* botSwitch.onSince;
+    // The next poll drops the notes that waited while bots were off.
+    if (onSince !== null && stored.clearedFor !== onSince) return;
     for (const note of stored.voice) {
       const audioPath = path.join(voiceDir, note.file);
       const drop = Effect.gen(function* () {
@@ -1012,7 +1060,7 @@ const make = Effect.gen(function* () {
   });
   let started = false;
   const restartPolling = Effect.suspend(() =>
-    started ? FiberHandle.run(polling, loop).pipe(Effect.asVoid) : Effect.void,
+    started ? FiberHandle.run(polling, botSwitch.whileOn(loop)).pipe(Effect.asVoid) : Effect.void,
   );
 
   const connect = Effect.fn("Telegram.connect")(function* (raw: string) {
@@ -1230,8 +1278,16 @@ const make = Effect.gen(function* () {
     start: Effect.fn("Telegram.start")(function* () {
       started = true;
       yield* restartPolling;
-      yield* deliver.pipe(Effect.repeat(Schedule.spaced("30 seconds")), Effect.forkScoped);
-      yield* retryVoice.pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.forkScoped);
+      yield* deliver.pipe(
+        Effect.repeat(Schedule.spaced("30 seconds")),
+        botSwitch.whileOn,
+        Effect.forkScoped,
+      );
+      yield* retryVoice.pipe(
+        Effect.repeat(Schedule.spaced("1 minute")),
+        botSwitch.whileOn,
+        Effect.forkScoped,
+      );
       yield* threads.streamDomainEvents.pipe(
         Stream.runForEach(handleEvent),
         Effect.tapCause((cause) => Effect.logWarning("telegram.events-failed", { cause })),

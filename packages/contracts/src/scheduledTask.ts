@@ -246,6 +246,9 @@ export const SCHEDULED_TASK_OUTPUT_MAX = 500;
 /** What a task's `lastRunError` holds when its time passed while the server was down. */
 export const SCHEDULED_TASK_MISSED_RUN =
   "Missed a scheduled run because the server was not running at that time.";
+/** The same for a time that passed while bots were switched off. */
+export const SCHEDULED_TASK_MISSED_WHILE_OFF =
+  "Missed a scheduled run because bots were off at that time.";
 
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,

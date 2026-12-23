@@ -6,6 +6,7 @@ import { assert, it, vi } from "@effect/vitest";
 import {
   ProjectId,
   ProviderInstanceId,
+  SCHEDULED_TASK_MISSED_WHILE_OFF,
   ScheduledTaskError,
   ScheduledTaskId,
   type ScheduledTaskUpsertInput,
@@ -430,13 +431,33 @@ it.effect.each([
   { status: "failed", recorded: ["failed", "Weekly usage limit reached", null] },
   { status: "interrupted", recorded: ["failed", "The run was stopped.", null] },
   { status: "cancelled", recorded: ["failed", "The run was cancelled.", null] },
+  {
+    status: "failed",
+    failure: "Bots are off.",
+    recorded: ["failed", SCHEDULED_TASK_MISSED_WHILE_OFF, null],
+  },
+  {
+    status: "interrupted",
+    stop: "Bots were turned off.",
+    recorded: ["failed", SCHEDULED_TASK_MISSED_WHILE_OFF, null],
+  },
   { status: "completed", recorded: ["succeeded", null, reply.slice(0, 500)] },
-] as const)("a run that ends $status after its message was accepted records it", (outcome) =>
+] as ReadonlyArray<{
+  status: string;
+  failure?: string;
+  stop?: string;
+  recorded: ReadonlyArray<string | null>;
+}>)("a run that ends $status after its message was accepted records it", (outcome) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:test");
     const ended = yield* Deferred.make<void>();
     const sent = yield* Ref.make("");
-    const run = { id: "run:2", status: outcome.status, rootNodeId: "node:root" };
+    const run = {
+      id: "run:2",
+      status: outcome.status,
+      rootNodeId: "node:root",
+      startedAt: null,
+    };
     const layer = ScheduledTaskService.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -471,8 +492,18 @@ it.effect.each([
                         runId: "run:2",
                         nodeId: "node:root",
                         ordinal: 1,
-                        failure: { message: "Weekly usage limit reached" },
+                        failure: { message: outcome.failure ?? "Weekly usage limit reached" },
                       },
+                      ...(outcome.stop === undefined
+                        ? []
+                        : [
+                            {
+                              type: "run_interrupt_request",
+                              runId: "run:2",
+                              ordinal: 3,
+                              message: outcome.stop,
+                            },
+                          ]),
                       {
                         type: "assistant_message",
                         runId: "run:2",

@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Automations from "../automations/Automations.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import { route } from "../bots/http.ts";
 import * as BotSecrets from "../secrets/BotSecrets.ts";
 import * as Accounts from "./Accounts.ts";
@@ -42,10 +43,14 @@ export const layer = Layer.unwrap(
     const accounts = yield* Accounts.Accounts;
     const secrets = yield* BotSecrets.BotSecrets;
     const automations = yield* Automations.Automations;
+    const botSwitch = yield* BotSwitch;
     const ok = () => ({});
     return Layer.mergeAll(
       route(AUTOMATIONS_ENDPOINTS.list, () => automations.list),
-      route(AUTOMATIONS_ENDPOINTS.act, (input) => automations.act(input).pipe(Effect.map(ok))),
+      route(AUTOMATIONS_ENDPOINTS.act, (input) => {
+        const acted = automations.act(input).pipe(Effect.map(ok));
+        return input.action === "run" ? botSwitch.hold(acted) : acted;
+      }),
       route(CONNECTIONS_ENDPOINTS.state, () => connections.state),
       route(CONNECTIONS_ENDPOINTS.setField, (input) =>
         connections.setField(input).pipe(Effect.map(ok)),
@@ -101,7 +106,7 @@ export const layer = Layer.unwrap(
         mail.disconnect(id).pipe(Effect.map(ok)),
       ),
       route(CONNECTIONS_ENDPOINTS.mailSendDecide, ({ id, approve }) =>
-        mail.decideSend(id, approve),
+        approve ? botSwitch.hold(mail.decideSend(id, approve)) : mail.decideSend(id, approve),
       ),
       // A bot's connect link, opened in any browser without rejects' cookie. GET only shows what
       // it connects, so a link preview cannot use it up; the button's POST does.

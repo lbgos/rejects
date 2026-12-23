@@ -2,6 +2,7 @@ import {
   BOT_BRIDGE_ENDPOINTS,
   BOT_MEMORY_NOTES_MAX,
   BOTS_ENDPOINTS,
+  BOTS_OFF_MESSAGE,
   AuthOrchestrationOperateScope,
   STUCK_CONTROL_ENDPOINT,
   TAB_TRANSITION_ENDPOINT,
@@ -30,6 +31,7 @@ import * as Bots from "./BotService.ts";
 import * as BotMemoryStore from "./BotMemoryStore.ts";
 import * as BotSetup from "./BotSetup.ts";
 import * as BotStore from "./BotStore.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import * as BotComputer from "./BotComputer.ts";
 import * as BotRecordings from "./BotRecordings.ts";
 import * as BotNotifications from "./BotNotifications.ts";
@@ -39,11 +41,17 @@ import * as StuckControls from "./StuckControls.ts";
 import { BotSandbox } from "./BotSandbox.ts";
 import { collectReadiness } from "./readiness.ts";
 import * as ServerConfig from "../config.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import type { HttpClient } from "effect/http";
 const failure = (status: number, message: string) =>
   HttpServerResponse.jsonUnsafe({ error: { message } }, { status });
+
+const botsOff = HttpServerResponse.jsonUnsafe(
+  { error: { code: "bots_off", message: BOTS_OFF_MESSAGE } },
+  { status: 403 },
+);
 
 type Endpoint<P extends Schema.Top, S extends Schema.Top> = {
   readonly path: HttpRouter.PathInput;
@@ -75,6 +83,7 @@ export const routeWithScopes = <P extends Schema.Top, S extends Schema.Top, E ex
       if (Option.isNone(payload)) return failure(400, "Invalid request payload.");
       const result = yield* handle(payload.value, session.scopes).pipe(Effect.result);
       if (result._tag === "Failure") {
+        if (result.failure._tag === "BotsOffError") return botsOff;
         return failure(500, result.failure.message);
       }
       const encoded = yield* encode(result.success).pipe(Effect.option);
@@ -118,6 +127,8 @@ export const layer = Layer.unwrap(
     const previews = yield* LinkPreviews.LinkPreviews;
     const stuck = yield* StuckControls.StuckControls;
     const sandbox = yield* BotSandbox;
+    const botSwitch = yield* BotSwitch;
+    const tasks = yield* ScheduledTaskService.ScheduledTaskService;
     const config = yield* ServerConfig.ServerConfig;
     const readinessContext = yield* Effect.context<
       FileSystem.FileSystem | Path.Path | HttpClient.HttpClient
@@ -163,9 +174,12 @@ export const layer = Layer.unwrap(
             Effect.all({
               list: botStore.list,
               runs: dreams.runs.pipe(Effect.orElseSucceed((): ReadonlyArray<BotDreamRun> => [])),
+              on: botSwitch.enabled,
+              // Left out when unreadable, so no reader takes a failure for "none".
+              schedules: tasks.countByThread.pipe(Effect.orElseSucceed(() => null)),
             }),
           ),
-          Effect.flatMap(({ list, runs }) =>
+          Effect.flatMap(({ list, runs, on, schedules }) =>
             memory.counts.pipe(
               Effect.orElseSucceed(() => new Map<string, number>()),
               Effect.map((counts) =>
@@ -173,6 +187,8 @@ export const layer = Layer.unwrap(
                   ...bot,
                   noteCount: counts.get(bot.threadId) ?? 0,
                   dreams: runs.filter((run) => run.threadId === bot.threadId),
+                  ...(schedules === null ? {} : { schedules: schedules.get(bot.threadId) ?? 0 }),
+                  ...(on ? {} : { off: true }),
                 })),
               ),
             ),
@@ -191,7 +207,7 @@ export const layer = Layer.unwrap(
       ),
       route(BOTS_ENDPOINTS.proposal, () => setup.proposal),
       route(BOTS_ENDPOINTS.approveProposal, ({ proposalId, nonce, messageId }) =>
-        setup.approve(proposalId, nonce, messageId).pipe(Effect.as({})),
+        botSwitch.hold(setup.approve(proposalId, nonce, messageId)).pipe(Effect.as({})),
       ),
       route(BOTS_ENDPOINTS.releaseProposal, ({ proposalId }) =>
         setup.release(proposalId).pipe(Effect.as({})),
@@ -265,7 +281,9 @@ export const layer = Layer.unwrap(
       ),
       route(BOT_BRIDGE_ENDPOINTS.state, () => bridge.state),
       route(BOT_BRIDGE_ENDPOINTS.grant, (input) => bridge.grant(input).pipe(Effect.as({}))),
-      route(BOT_BRIDGE_ENDPOINTS.decide, bridge.decide),
+      route(BOT_BRIDGE_ENDPOINTS.decide, (input) =>
+        input.approve ? botSwitch.hold(bridge.decide(input)) : bridge.decide(input),
+      ),
       route(STUCK_CONTROL_ENDPOINT, stuck.report),
       route(TAB_TRANSITION_ENDPOINT, (report) =>
         Effect.logInfo(`tab-transition ${JSON.stringify(report)}`).pipe(Effect.as({})),

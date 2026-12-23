@@ -464,6 +464,10 @@ export const BotSummary = Schema.Struct({
   stopped: Schema.Boolean,
   resumesAt: Schema.NullOr(Schema.String),
   main: Schema.optional(Schema.Boolean),
+  /** Its switched-on schedules that still have a run ahead, webhooks included. */
+  schedules: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 }))),
+  /** Set while the bots switch is off. */
+  off: Schema.optional(Schema.Boolean),
 });
 export type BotSummary = typeof BotSummary.Type;
 export const BotScreen = Schema.Struct({

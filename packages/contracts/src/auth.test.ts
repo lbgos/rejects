@@ -6,13 +6,22 @@ import {
   AuthEnvironmentScope,
   authScopeRequiredResponse,
   AuthGrantScopes,
+  AuthMcpClientAccess,
   AuthStandardClientScopes,
   authScopeResponse,
   AuthSessionState,
+  mcpClientScopes,
   sessionGrantsScope,
 } from "./auth.ts";
 
 describe("authorization grants", () => {
+  it("gives no agent or linked server a scope of the settings credential", () => {
+    for (const access of AuthMcpClientAccess.literals) {
+      expect(mcpClientScopes(access)).not.toContain("settings:write");
+      expect(mcpClientScopes(access)).not.toContain("providers:manage");
+    }
+  });
+
   it("decodes legacy review credentials without offering them in new grants", () => {
     const decodeAuthEnvironmentScopes = Schema.decodeSync(AuthEnvironmentScopes);
 

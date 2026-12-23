@@ -32,6 +32,7 @@ import * as Lifecycle from "../serverLifecycleEvents.ts";
 import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import * as TestClock from "effect/testing/TestClock";
 import * as Store from "./BotStore.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import * as Service from "./BotService.ts";
 import * as Notifications from "./BotNotifications.ts";
 import * as Reactor from "./BotReactor.ts";
@@ -200,9 +201,10 @@ it.effect.each([
   { enabled: false, botOwned: true, resolved: false, declinedHere: false },
   { enabled: true, botOwned: false, resolved: true, declinedHere: false },
   { enabled: true, botOwned: false, resolved: true, declinedHere: true },
+  { enabled: true, botOwned: false, resolved: false, declinedHere: false, botsOff: true },
 ])(
-  "watch=$enabled, bot=$botOwned, resolved=$resolved, receipt=$declinedHere: handles each failure/request once",
-  ({ enabled, botOwned, resolved, declinedHere }) =>
+  "watch=$enabled, bot=$botOwned, resolved=$resolved, receipt=$declinedHere, off=$botsOff: handles each failure/request once",
+  ({ enabled, botOwned, resolved, declinedHere, botsOff = false }) =>
     Effect.gen(function* () {
       const store = yield* Store.BotStore;
       yield* store.stewardHandled(10);
@@ -279,10 +281,15 @@ it.effect.each([
           ),
         ),
       );
-      yield* Layer.build(layer);
+      yield* Layer.build(layer).pipe(
+        Effect.provideService(BotSwitch, {
+          ...BotSwitch.defaultValue(),
+          enabled: Effect.succeed(!botsOff),
+        }),
+      );
       yield* Deferred.await(done);
       assert.equal(yield* store.stewardCursor, 17);
-      if (!enabled && !botOwned) assert.deepEqual(commands, []);
+      if (botsOff || (!enabled && !botOwned)) assert.deepEqual(commands, []);
       else if (resolved && !declinedHere) assert.equal(commands.length, 1);
       else {
         assert.equal(

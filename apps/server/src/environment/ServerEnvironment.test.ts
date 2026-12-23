@@ -271,6 +271,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
 
         const unlinked = yield* serverEnvironment.getDescriptor;
         expect(unlinked.capabilities.agentActivityPublishing).toBe(false);
+        expect(unlinked.capabilities.superlab).toEqual({
+          contract: 1,
+          features: ["switch"],
+          switchRevision: 0,
+          switchEnabled: true,
+          switchChangedAt: null,
+        });
 
         yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, encode("true"));
         const withoutLink = yield* serverEnvironment.getDescriptor;

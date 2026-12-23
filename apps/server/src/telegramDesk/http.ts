@@ -1,6 +1,7 @@
 import { TELEGRAM_DESK_ENDPOINTS as ENDPOINTS } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import { route } from "../bots/http.ts";
 import { NoteProposals } from "./NoteProposals.ts";
 import { Replies } from "./Replies.ts";
@@ -15,6 +16,7 @@ export const layer = Layer.unwrap(
     const desk = yield* TelegramDesk;
     const proposals = yield* NoteProposals;
     const replies = yield* Replies;
+    const botSwitch = yield* BotSwitch;
     const ok = Effect.map(() => ({}));
     return Layer.mergeAll(
       route(ENDPOINTS.state, () => desk.state),
@@ -35,7 +37,9 @@ export const layer = Layer.unwrap(
       route(ENDPOINTS.acceptProposal, ({ id, text }) => proposals.accept(id, text).pipe(ok)),
       route(ENDPOINTS.rejectProposal, ({ id }) => proposals.reject(id).pipe(ok)),
       route(ENDPOINTS.replies, ({ threadId }) => replies.list(threadId)),
-      route(ENDPOINTS.decideReply, (input) => replies.decide(input)),
+      route(ENDPOINTS.decideReply, (input) =>
+        input.action === "send" ? botSwitch.hold(replies.decide(input)) : replies.decide(input),
+      ),
     );
   }),
 );

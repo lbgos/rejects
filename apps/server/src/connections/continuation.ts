@@ -1,12 +1,15 @@
 /** What the user asked for in their own message or schedule may write; any other run only reads. */
 import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { BotSwitch, type KeptTask } from "../bots/BotSwitch.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import { wakeLanguageLine } from "../bots/instructions.ts";
 import { type ChatLanguage, chatLanguageOf } from "../bots/language.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
+import { forkParked } from "../serverActivation.ts";
 
 const CONTINUES_USER = "accounts:user:";
 const CONTINUES_SERVER = "accounts:server:";
@@ -37,6 +40,7 @@ export const makeContinuations = Effect.gen(function* () {
   const bots = yield* BotStore.BotStore;
   const threads = yield* Threads.ThreadManagementService;
   const threadLaunch = yield* ThreadLaunch.ThreadLaunchService;
+  const botSwitch = yield* BotSwitch;
 
   /** Unknown counts as no. */
   const startedByUser = Effect.fn("Continuations.startedByUser")(
@@ -49,14 +53,9 @@ export const makeContinuations = Effect.gen(function* () {
     Effect.orElseSucceed(() => false),
   );
 
-  const startContinuation = Effect.fn("Continuations.startContinuation")(function* (input: {
-    /** Stable per request, so a repeated Done starts one wake. */
-    readonly id: string;
-    readonly botThreadId: ThreadId;
-    readonly title: string;
-    readonly line: string;
-    readonly writes: boolean;
-  }) {
+  const startContinuation = Effect.fn("Continuations.startContinuation")(function* (
+    input: KeptTask,
+  ) {
     const bot = yield* bots.get(input.botThreadId);
     if (bot === undefined) return;
     const threadId = ThreadId.make(`bot-wake:${input.id}`);
@@ -87,10 +86,35 @@ export const makeContinuations = Effect.gen(function* () {
       createdBy: "agent",
       creationSource: "server",
     });
-  });
+  }, botSwitch.hold);
 
-  const continueTask = (input: Parameters<typeof startContinuation>[0]) =>
-    startContinuation(input).pipe(Effect.ignore({ log: true }));
+  /** The user finished their part, so while bots are off the task waits for On. */
+  const continueTask = Effect.fn("Continuations.continueTask")(
+    function* (input: KeptTask) {
+      const onSince = yield* botSwitch.onSince;
+      yield* startContinuation(input).pipe(
+        // Off can also cut a start halfway; the stable ids make starting it again safe.
+        Effect.catch((cause) =>
+          Effect.gen(function* () {
+            // On may have come right after the refusal.
+            const wasOff = !(yield* botSwitch.enabled) || (yield* botSwitch.onSince) !== onSince;
+            if (!wasOff) return yield* cause;
+            yield* botSwitch.keep(input);
+          }),
+        ),
+      );
+    },
+    Effect.ignore({ log: true }),
+  );
 
   return { startedByUser, startContinuation, continueTask };
 });
+
+/** Starts the tasks `continueTask` kept while bots were off. */
+export const layerKept = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const { startContinuation } = yield* makeContinuations;
+    const botSwitch = yield* BotSwitch;
+    yield* forkParked(botSwitch.startKept(startContinuation));
+  }),
+);

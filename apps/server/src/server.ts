@@ -248,9 +248,12 @@ import * as VoiceHttp from "./voice/http.ts";
 import * as FleetHandoff from "./auth/fleetHandoff.ts";
 import * as BotMemoryStore from "./bots/BotMemoryStore.ts";
 import * as BotStore from "./bots/BotStore.ts";
+import * as BotSwitch from "./bots/BotSwitch.ts";
+import * as BotSwitchHttp from "./bots/botSwitchHttp.ts";
 import * as MemoryEmbedder from "./bots/MemoryEmbedder.ts";
 import * as BotBridge from "./bots/BotBridge.ts";
 import * as MusicLibrary from "./music/MusicLibrary.ts";
+import * as Continuation from "./connections/continuation.ts";
 import * as LabShell from "./lab/LabShell.ts";
 import * as LabHttp from "./lab/http.ts";
 import * as ConnectionStore from "./connections/ConnectionStore.ts";
@@ -906,6 +909,7 @@ const layerMakeRoutesBase = Layer.mergeAll(
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
     BotHttp.layer,
+    BotSwitchHttp.layer,
     BotModelProxy.routeLayer,
     TelegramHttp.layer,
     VoiceHttp.layer,
@@ -931,6 +935,7 @@ const layerMakeRoutesBase = Layer.mergeAll(
   Layer.effectDiscard(BotBridge.BotBridge.pipe(Effect.flatMap((bridge) => bridge.start()))),
   Layer.effectDiscard(MusicLibrary.MusicLibrary.pipe(Effect.flatMap((music) => music.start()))),
   Layer.effectDiscard(LabShell.LabShell.pipe(Effect.flatMap((lab) => lab.start()))),
+  Continuation.layerKept,
   Layer.effectDiscard(
     Connections.Connections.pipe(Effect.flatMap((connections) => connections.start())),
   ),
@@ -1532,6 +1537,8 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(
         layerCallPolicy.pipe(Layer.provide(layerServerSettings), Layer.provide(BotStore.layer)),
       ),
+      // Below everything that starts bot work, so the switch is read before any of it is built.
+      Layer.provideMerge(BotSwitch.layer.pipe(Layer.provide(BotStore.layer))),
       Layer.provideMerge(layerPlatformServices),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
     );

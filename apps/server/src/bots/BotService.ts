@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Config from "../config.ts";
 import * as Memory from "./BotMemoryStore.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import * as Store from "./BotStore.ts";
 import * as Computer from "./BotComputer.ts";
 import * as Sandbox from "./BotSandbox.ts";
@@ -105,6 +106,7 @@ const make = Effect.gen(function* () {
   const config = yield* Config.ServerConfig;
   const textGeneration = yield* TextGeneration.TextGeneration;
   const lock = yield* Semaphore.make(1);
+  const botSwitch = yield* BotSwitch;
   /** Fills a custom bot's missing description and starters once; a failure leaves them empty. */
   const fillEmptyChat = Effect.fn("BotService.fillEmptyChat")(
     function* (bot: BotRecord) {
@@ -233,7 +235,7 @@ const make = Effect.gen(function* () {
         // A standalone bot's model may sit outside the call policy's allowlist, and its job goes
         // to no other model: its create call brings its own description and starters.
         if (!builtin && !bot.standalone && (!bot.starters?.length || !bot.description))
-          yield* fillEmptyChat(bot).pipe(Effect.forkDetach);
+          yield* botSwitch.run(fillEmptyChat(bot)).pipe(Effect.ignore, Effect.forkDetach);
         return bot;
       }).pipe(
         Effect.mapError((cause) =>

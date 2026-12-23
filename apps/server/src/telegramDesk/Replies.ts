@@ -19,6 +19,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Notifications from "../bots/BotNotifications.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import { type ChatLanguage, chatLanguageOf } from "../bots/language.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { type CardButton, Telegram, type TelegramError } from "../telegram/Telegram.ts";
@@ -376,6 +377,7 @@ const cardButtons = (
 ];
 
 const make = Effect.gen(function* () {
+  const botSwitch = yield* BotSwitch;
   const sql = yield* SqlClient.SqlClient;
   const vault = yield* VaultClient;
   const store = yield* TelegramDeskStore;
@@ -735,10 +737,15 @@ const make = Effect.gen(function* () {
       WHERE status = 'pending' AND holding_at IS NULL AND fallback_at IS NOT NULL
         AND fallback_at <= ${iso(at)}
     `;
+    const onSince = iso((yield* botSwitch.onSince) ?? 0);
     const pilots = new Map<string, Option.Option<Autopilot>>();
     const giveUp = (row: ReplyRow) =>
       sql`UPDATE bot_replies SET fallback_at = NULL WHERE id = ${row.id}`;
     for (const row of due) {
+      if (row.fallbackAt !== null && row.fallbackAt < onSince) {
+        yield* giveUp(row);
+        continue;
+      }
       if (!pilots.has(row.accountKey)) pilots.set(row.accountKey, yield* autopilot(row.accountKey));
       const pilot = pilots.get(row.accountKey) ?? Option.none();
       if (Option.isSome(pilot) && pilot.value.ended) {

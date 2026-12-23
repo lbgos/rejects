@@ -43,6 +43,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as Notifications from "./BotNotifications.ts";
 import * as Memory from "./BotMemoryStore.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import * as Store from "./BotStore.ts";
 import { forkParked } from "../serverActivation.ts";
 import { wakeMessage } from "./instructions.ts";
@@ -301,6 +302,7 @@ const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const peers = yield* PeerMcpClient.PeerMcpClient;
   const bots = yield* Store.BotStore;
+  const botSwitch = yield* BotSwitch;
   const memory = yield* Memory.BotMemoryStore;
   const notifications = yield* Notifications.BotNotifications;
   const threads = yield* Threads.ThreadManagementService;
@@ -616,6 +618,7 @@ const make = Effect.gen(function* () {
       Effect.repeat({ while: (done) => !done }),
       Effect.catchTags({ OrchestratorMcpFailure: (error) => stopped(key, error) }),
       Effect.retry(watchRetry),
+      botSwitch.whileOn,
       Effect.ignoreCause({ log: true }),
     );
 

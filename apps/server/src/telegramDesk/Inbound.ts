@@ -19,6 +19,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Memory from "../bots/BotMemoryStore.ts";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import { chatLanguageOf } from "../bots/language.ts";
 import * as Records from "../bots/Records.ts";
 import { STEWARD_MODEL } from "../bots/steward.ts";
@@ -147,6 +148,7 @@ export const ownerNotes = Effect.fn("Inbound.ownerNotes")(function* (
 });
 
 const make = Effect.gen(function* () {
+  const botSwitch = yield* BotSwitch;
   const store = yield* TelegramDeskStore;
   const records = yield* Records.Records;
   const systemOne = yield* SystemOne.SystemOne;
@@ -408,6 +410,9 @@ const make = Effect.gen(function* () {
     const zone = yield* bots.timeZone;
     const { day, hour } = localTime(at, zone);
     if (hour < DIGEST_HOUR || hour >= DIGEST_UNTIL_HOUR) return;
+    const on = localTime((yield* botSwitch.onSince) ?? 0, zone);
+    // It was due while bots were off.
+    if (on.day === day && on.hour >= DIGEST_HOUR) return;
     const bound = [
       ...new Set(
         (yield* store.chats).filter((row) => row.mode !== "off").map((row) => row.botThreadId),
@@ -439,9 +444,11 @@ const make = Effect.gen(function* () {
 
   return Inbound.of({
     heard: Effect.fn("Inbound.heard")((chat, message, callNames) =>
-      Clock.currentTimeMillis.pipe(
-        Effect.map((at) => {
+      Effect.all([Clock.currentTimeMillis, botSwitch.onSince]).pipe(
+        Effect.map(([at, onSince]) => {
           if (chat.mode === "off" || message.edited || message.from !== "them") return;
+          // Written while bots were off: kept in the chat's history, not answered later.
+          if (onSince !== null && Date.parse(message.at) < onSince) return;
           const key = chatKey(chat.botThreadId, chat.chatId);
           const burst = bursts.get(key);
           if (burst === undefined)
@@ -455,7 +462,12 @@ const make = Effect.gen(function* () {
     ),
     tick: Effect.gen(function* () {
       const at = yield* Clock.currentTimeMillis;
+      const onSince = (yield* botSwitch.onSince) ?? 0;
       for (const [key, burst] of bursts) {
+        if (burst.lastAt < onSince) {
+          bursts.delete(key);
+          continue;
+        }
         if (at - burst.lastAt < QUIET_MS && at - burst.firstAt < BURST_MAX_MS) continue;
         bursts.delete(key);
         yield* run(burst, at).pipe(

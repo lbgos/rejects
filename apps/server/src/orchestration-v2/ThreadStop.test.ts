@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  type BotRecord,
   CommandId,
   ContextTransferId,
   EventId,
@@ -29,6 +30,8 @@ import * as Stream from "effect/Stream";
 import * as EventStore from "./EventStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as BotStore from "../bots/BotStore.ts";
+import { makeStopBotWork } from "../bots/stopBotWork.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
@@ -1649,22 +1652,22 @@ it.effect.each(["missing session", "completed", "failed", "cancelled"] as const)
     }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("an unanswered Stop is flagged until Force stop ends the run with its own reason", () =>
+/** A thread whose provider runs a turn, without a real provider behind it. */
+const startTurn = (threadId: ThreadId) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const threadId = ThreadId.make("thread:force-stop");
     yield* createWatchingThread(threadId, 6);
     yield* send(threadId, "work", "start_immediately");
     const now = yield* DateTime.now;
     const started = yield* orchestrator.getThreadProjection(threadId);
     const run = started.runs[0]!;
     const providerThreadId = run.providerThreadId!;
-    const providerTurnId = ProviderTurnId.make("provider-turn:force-stop");
+    const providerTurnId = ProviderTurnId.make(`provider-turn:${threadId}`);
     const apply = (event: Omit<OrchestrationV2DomainEvent, "id" | "threadId">) =>
       projections.apply({
         ...event,
-        id: EventId.make(`event:force-stop:${event.type}`),
+        id: EventId.make(`event:${threadId}:${event.type}`),
         threadId,
       } as OrchestrationV2DomainEvent);
     const attempt = started.attempts[0]!;
@@ -1695,12 +1698,13 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
         completedAt: null,
       },
     });
-    yield* apply({
+    /** Stop reached the provider, which has not confirmed it. */
+    const requestStop = apply({
       type: "turn-item.updated",
       runId: run.id,
       occurredAt: now,
       payload: {
-        id: TurnItemId.make("turn-item:force-stop:interrupt-request"),
+        id: TurnItemId.make(`turn-item:${threadId}:interrupt-request`),
         threadId,
         runId: run.id,
         nodeId: run.rootNodeId!,
@@ -1718,6 +1722,15 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
         message: "Stopped by user",
       },
     });
+    return { requestStop, providerThreadId, providerTurnId };
+  });
+
+it.effect("an unanswered Stop is flagged until Force stop ends the run with its own reason", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("thread:force-stop");
+    const { requestStop, providerThreadId, providerTurnId } = yield* startTurn(threadId);
+    yield* requestStop;
     const target = { threadId, providerThreadId, providerTurnId };
     const request = Effect.map(orchestrator.getThreadProjection(threadId), (projection) =>
       projection.turnItems.find((item) => item.type === "run_interrupt_request"),
@@ -1758,6 +1771,63 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
       commandId: CommandId.make("force-stop:late-unresponsive"),
     });
     assert.lengthOf(late.storedEvents, 0);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { stop: "goes unanswered until it is marked", marked: true },
+  { stop: "goes unanswered for a minute", marked: false },
+  { stop: "goes unanswered for a minute over two attempts", again: true },
+  { stop: "fails", fails: true },
+])("turning bots off force stops a turn whose stop $stop", ({ marked, fails, again }) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const threadId = ThreadId.make("thread:bots-off");
+    const { requestStop, providerThreadId, providerTurnId } = yield* startTurn(threadId);
+    const asked = yield* Queue.unbounded<void>();
+    const stopBotWork = yield* makeStopBotWork.pipe(
+      Effect.provideService(ThreadManagementService.ThreadManagementService, {
+        ...threads,
+        dispatch: (command) =>
+          command.type !== "thread.stop"
+            ? threads.dispatch(command)
+            : fails === true
+              ? threads.dispatch({ ...command, threadId: ThreadId.make("thread:missing") })
+              : requestStop.pipe(
+                  Effect.andThen(Queue.offer(asked, undefined)),
+                  Effect.as({ sequence: 0, storedEvents: [] }),
+                  Effect.orDie,
+                ),
+      }),
+      Effect.provide(
+        Layer.mock(BotStore.BotStore)({
+          owner: (id) => Effect.succeed(id === threadId ? ({ threadId } as BotRecord) : undefined),
+        }),
+      ),
+    );
+    let stopping = yield* Effect.forkChild(stopBotWork());
+    if (fails !== true) {
+      yield* Queue.take(asked);
+      assert.deepEqual((yield* threadState(threadId)).runs, ["running"]);
+      if (marked)
+        yield* orchestrator.dispatch({
+          type: "thread.interrupt.unresponsive",
+          commandId: CommandId.make("bots-off:unresponsive"),
+          threadId,
+          providerThreadId,
+          providerTurnId,
+        });
+      else if (again) {
+        yield* TestClock.adjust("50 seconds");
+        yield* Fiber.interrupt(stopping);
+        stopping = yield* Effect.forkChild(stopBotWork());
+        yield* Queue.take(asked);
+        yield* TestClock.adjust("10 seconds");
+      } else yield* TestClock.adjust("1 minute");
+    }
+    yield* Fiber.join(stopping);
+    assert.deepEqual((yield* threadState(threadId)).runs, ["interrupted"]);
   }).pipe(Effect.provide(layerTest)),
 );
 

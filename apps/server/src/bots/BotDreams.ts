@@ -33,6 +33,7 @@ import { forkParked } from "../serverActivation.ts";
 import { NoteProposals } from "../telegramDesk/NoteProposals.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as Memory from "./BotMemoryStore.ts";
+import { type BotsOffError, BotSwitch } from "./BotSwitch.ts";
 import * as Store from "./BotStore.ts";
 import {
   applyDream,
@@ -112,7 +113,7 @@ export class BotDreams extends Context.Service<
       readonly modelSelection?: ModelSelection | null | undefined;
     }) => Effect.Effect<MemoryDreams, BotDreamsError>;
     readonly check: Effect.Effect<MemoryDreams, BotDreamsError>;
-    readonly runNow: Effect.Effect<MemoryDreams, BotDreamsError>;
+    readonly runNow: Effect.Effect<MemoryDreams, BotDreamsError | BotsOffError>;
     readonly undo: (id: string) => Effect.Effect<MemoryDreams, BotDreamsError>;
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
   }
@@ -195,6 +196,7 @@ const encodeSnapshot = Schema.encodeEffect(
 const BACKUP_DAYS = 14;
 
 const make = Effect.gen(function* () {
+  const botSwitch = yield* BotSwitch;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
@@ -771,12 +773,17 @@ const make = Effect.gen(function* () {
       if (running) return Effect.fail(new BotDreamsError({ operation: "busy" }));
       running = true;
       return Effect.forkIn(
-        runOnce.pipe(
+        botSwitch.run(runOnce).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              running = false;
+            }),
+          ),
           Effect.catchCause((cause) => Effect.logWarning("memory check failed", { cause })),
         ),
         scope,
       );
-    }).pipe(Effect.andThen(state)),
+    }).pipe(botSwitch.hold, Effect.andThen(state)),
     undo: Effect.fn("BotDreams.undo")(function* (id) {
       const change = stored.changes.find((c) => c.id === id);
       if (!change) return yield* new BotDreamsError({ operation: "missing" });
@@ -793,16 +800,19 @@ const make = Effect.gen(function* () {
     }),
     start: Effect.fn("BotDreams.start")(() =>
       forkParked(
-        Effect.gen(function* () {
-          while (true) {
-            const now = yield* Clock.currentTimeMillis;
-            yield* Effect.sleep(Duration.millis(DateTime.toEpochMillis(yield* nextRun) - now));
-            if (!stored.enabled) continue;
-            yield* runOnce.pipe(
-              Effect.catchCause((cause) => Effect.logWarning("memory check failed", { cause })),
-            );
-          }
-        }),
+        // Back on, the next check is the next night's: `nextRun` counts from now.
+        botSwitch.whileOn(
+          Effect.gen(function* () {
+            while (true) {
+              const now = yield* Clock.currentTimeMillis;
+              yield* Effect.sleep(Duration.millis(DateTime.toEpochMillis(yield* nextRun) - now));
+              if (!stored.enabled) continue;
+              yield* runOnce.pipe(
+                Effect.catchCause((cause) => Effect.logWarning("memory check failed", { cause })),
+              );
+            }
+          }),
+        ),
       ),
     ),
   });

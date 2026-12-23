@@ -243,6 +243,11 @@ export function BotList({
                         run: () => openBotDialog({ environmentId, threadId: null, focus: null }),
                       })
                     : notice(t("No results for “{query}”", { query: query.trim() }))}
+          {shown.some(({ bot }) => bot.off) ? (
+            <li className="px-3 py-2 text-xs text-muted-foreground max-md:px-5 max-md:text-bot-footnote">
+              {t("Bots are off. Turn them on in Superlab.")}
+            </li>
+          ) : null}
           {shown.map((row) => (
             <li
               key={row.bot.threadId}

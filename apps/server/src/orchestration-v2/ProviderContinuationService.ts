@@ -171,6 +171,34 @@ export const layer = Layer.effectDiscard(
             fixtureName: "delegated-completion",
             commandName: "dispatch",
           });
+          const drop = Effect.forEach(
+            delivery.taskIds,
+            (taskId) =>
+              ids.allocate
+                .command({
+                  fixtureName: "delegated-completion",
+                  commandName: "dispose-disabled",
+                })
+                .pipe(
+                  Effect.flatMap((disposeCommandId) =>
+                    threads.dispatch({
+                      type: "delegated_task.completion-delivery.dispose",
+                      commandId: disposeCommandId,
+                      parentThreadId: request.threadId,
+                      taskId,
+                    }),
+                  ),
+                ),
+            { discard: true },
+          ).pipe(
+            Effect.andThen(
+              request.clearIfCurrent !== undefined
+                ? request.clearIfCurrent()
+                : request.dispatchIfCurrent !== undefined
+                  ? request.dispatchIfCurrent(Effect.void)
+                  : Effect.void,
+            ),
+          );
           yield* threads
             .dispatch({
               type: "message.dispatch",
@@ -198,37 +226,9 @@ export const layer = Layer.effectDiscard(
                       projectId: error.projectId,
                       instanceId: error.instanceId,
                     },
-                  ).pipe(
-                    Effect.andThen(
-                      Effect.forEach(
-                        delivery.taskIds,
-                        (taskId) =>
-                          ids.allocate
-                            .command({
-                              fixtureName: "delegated-completion",
-                              commandName: "dispose-disabled",
-                            })
-                            .pipe(
-                              Effect.flatMap((disposeCommandId) =>
-                                threads.dispatch({
-                                  type: "delegated_task.completion-delivery.dispose",
-                                  commandId: disposeCommandId,
-                                  parentThreadId: request.threadId,
-                                  taskId,
-                                }),
-                              ),
-                            ),
-                        { discard: true },
-                      ),
-                    ),
-                    Effect.andThen(
-                      request.clearIfCurrent !== undefined
-                        ? request.clearIfCurrent()
-                        : request.dispatchIfCurrent !== undefined
-                          ? request.dispatchIfCurrent(Effect.void)
-                          : Effect.void,
-                    ),
-                  ),
+                  ).pipe(Effect.andThen(drop)),
+                // A retry would start the bot's turn once bots are back on.
+                BotsOffError: () => drop,
               }),
             );
           yield* clearRetryAttempt(retryKey);

@@ -21,6 +21,7 @@ import * as Ref from "effect/Ref";
 import * as Semaphore from "effect/Semaphore";
 import * as TestClock from "effect/testing/TestClock";
 
+import { BotsOffError } from "../bots/BotSwitch.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -249,9 +250,18 @@ describe("ProviderContinuationService", () => {
     });
   });
 
-  it.effect(
-    "a project-disabled instance refuses a delegated-completion wake exactly once, disposes it, and never retries",
-    () => {
+  it.effect.each([
+    {
+      refusal: "a project-disabled instance",
+      error: new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
+        projectId: ProjectId.make("project-provider-continuation-disabled"),
+        instanceId: ProviderInstanceId.make("instance-provider-continuation-disabled"),
+      }),
+    },
+    { refusal: "the bots switch", error: new BotsOffError() },
+  ])(
+    "$refusal refuses a delegated-completion wake exactly once, disposes it, and never retries",
+    ({ error }) => {
       return Effect.gen(function* () {
         const attempts = yield* Ref.make(0);
         const cleared = yield* Ref.make(false);
@@ -261,16 +271,7 @@ describe("ProviderContinuationService", () => {
           dispatch: (command) => {
             if ((command as { type: string }).type === "message.dispatch") {
               return Ref.update(attempts, (count) => count + 1).pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
-                      projectId: ProjectId.make("project-provider-continuation-disabled"),
-                      instanceId: ProviderInstanceId.make(
-                        "instance-provider-continuation-disabled",
-                      ),
-                    }) as never,
-                  ),
-                ),
+                Effect.andThen(Effect.fail(error as never)),
               );
             }
             return Queue.offer(disposed, command).pipe(Effect.as({} as never));

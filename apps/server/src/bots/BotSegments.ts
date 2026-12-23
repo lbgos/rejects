@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { AgentSandbox } from "@t3tools/shared/AgentScope";
 import * as Memory from "./BotMemoryStore.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import * as Store from "./BotStore.ts";
 import { STALL_MS } from "./BotReactor.ts";
 import { jobLine, turnContext, WAKE_NO_GO_AHEAD } from "./instructions.ts";
@@ -284,6 +285,7 @@ export const layer = Layer.effectDiscard(
     const threads = yield* Threads.ThreadManagementService;
     const lifecycle = yield* Lifecycle.ServerLifecycleEvents;
     const timers = yield* FiberMap.make<ThreadId>();
+    const botSwitch = yield* BotSwitch;
 
     // A nudge reads the whole context at a tenth of its price; it never takes a bot to its cap.
     const nudgeFits = Effect.fn("BotSegments.nudgeFits")(function* (threadId: ThreadId) {
@@ -331,11 +333,13 @@ export const layer = Layer.effectDiscard(
         }
       },
       (effect, threadId) =>
-        effect.pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Bot context step skipped", { threadId, cause }),
+        botSwitch
+          .whileOn(effect)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Bot context step skipped", { threadId, cause }),
+            ),
           ),
-        ),
     );
 
     const endWake = Effect.fn("BotSegments.endWake")(
@@ -410,7 +414,9 @@ export const layer = Layer.effectDiscard(
         // A quiet wake stays in its own thread: the chat shows one message for a wake that notified
         // or failed, and a failure once while the next wakes of the schedule fail the same way.
         const repeated = !completed && previous?.result === ended.wake.result;
-        if ((!completed && !repeated) || notified !== null) {
+        // The user turned bots off: the wake it stopped is no failure to report.
+        const failed = !completed && !repeated && (yield* botSwitch.enabled);
+        if (failed || notified !== null) {
           const id = `bots:wake-result:${run.threadId}`;
           // The chat's only copy of what the wake pushed; the record is idempotent, so retry once.
           yield* threads

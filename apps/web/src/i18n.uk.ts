@@ -553,6 +553,8 @@ export const UK = {
   Advanced: "Додатково",
   "Not delivered": "Не доставлено",
   "Queued for this turn": "У черзі на цей хід",
+  "Bots are off": "Боти вимкнені",
+  "Bots are off. Turn them on in Superlab.": "Боти вимкнені. Увімкніть їх у Superlab.",
   "Offline. Your draft is kept; send it when the network is back.":
     "Немає мережі. Чернетку збережено; надішліть її, коли мережа повернеться.",
   Change: "Змінити",

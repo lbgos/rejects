@@ -1,5 +1,6 @@
 import * as BotSegments from "../bots/BotSegments.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import { sealedBy } from "../bots/sealed.ts";
 import * as ConnectionStore from "../connections/ConnectionStore.ts";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
@@ -651,6 +652,7 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const scope = yield* Effect.scope;
     const bots = yield* Effect.serviceOption(BotStore.BotStore);
+    const botSwitch = yield* BotSwitch;
     const connections = yield* Effect.serviceOption(ConnectionStore.ConnectionStore);
     const botTurns = yield* Effect.serviceOption(BotSegments.BotTurns);
     const checkpointService = yield* CheckpointService.CheckpointServiceV2;
@@ -2126,7 +2128,9 @@ export const layer: Layer.Layer<
         const budget = Option.isSome(bots)
           ? bots.value.assertBudget(input.run.threadId)
           : Effect.void;
-        yield* Effect.andThen(shouldStart, Effect.andThen(budget, startTurn)).pipe(
+        const botsOn = botSwitch.holdIf(botSwitch.isBotThread(input.run.threadId), Effect.void);
+        yield* Effect.all([shouldStart, botsOn, budget], { discard: true }).pipe(
+          Effect.andThen(startTurn),
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>

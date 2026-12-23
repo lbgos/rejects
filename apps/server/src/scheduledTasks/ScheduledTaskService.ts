@@ -1,8 +1,10 @@
 import * as BotStore from "../bots/BotStore.ts";
+import { BOTS_OFF_STOP_REASON, BotSwitch } from "../bots/BotSwitch.ts";
 import { wakeMessage } from "../bots/instructions.ts";
 import { wakeAnswer } from "../bots/segments.ts";
 import { chatLanguageOf } from "../bots/language.ts";
 import {
+  BOTS_OFF_MESSAGE,
   CommandId,
   MessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -30,6 +32,7 @@ import {
   type ScheduledTaskUpsertInput,
   managedPolicyDeniedMessage,
   SCHEDULED_TASK_MISSED_RUN,
+  SCHEDULED_TASK_MISSED_WHILE_OFF,
   SCHEDULED_TASK_OUTPUT_MAX,
   scheduledTaskThreadMode,
   managedRuntimeModeDenial,
@@ -59,6 +62,7 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
@@ -270,6 +274,8 @@ export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
     readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
+    /** Switched-on tasks with a run ahead, by the thread they belong to. */
+    readonly countByThread: Effect.Effect<ReadonlyMap<string, number>, ScheduledTaskError>;
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
     /** `byUser`: the user made this save, in the app or in a run their own message started. */
     readonly upsert: (
@@ -387,6 +393,11 @@ function errorMessage(error: unknown): string {
   return failure instanceof Error ? failure.message : String(failure);
 }
 
+/** Off can refuse a run between its reservation and its first turn. */
+const refusedWhileOff = (error: unknown) =>
+  userFacingDispatchErrorMessage(Cause.isCause(error) ? Cause.squash(error) : error) ===
+  BOTS_OFF_MESSAGE;
+
 function webhookPath(taskId: string, token: string): string {
   return `${WEBHOOK_ROUTE_PREFIX}/${encodeURIComponent(taskId)}/${token}`;
 }
@@ -497,6 +508,7 @@ export const layer = Layer.effect(
     const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
     const secretRequests = yield* SecretRequests.SecretRequests;
     const scheduler = yield* Scheduler.Scheduler;
+    const botSwitch = yield* BotSwitch;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
     const webhookPolicyOrganization = ManagedPolicy.deniedBy(managedPolicy, "webhookTasks");
@@ -967,8 +979,19 @@ export const layer = Layer.effect(
         messages.find((message) => message.id === messageId)?.runId !== run.id
       )
         return;
-      const error =
+      const failure =
         latestRootProviderFailure(run, turnItems)?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
+      // Off came before the agent had the prompt, so the task was missed and did not fail.
+      const missedWhileOff =
+        failure === BOTS_OFF_MESSAGE ||
+        (run.startedAt === null &&
+          turnItems.some(
+            (item) =>
+              item.type === "run_interrupt_request" &&
+              item.runId === run.id &&
+              item.message === BOTS_OFF_STOP_REASON,
+          ));
+      const error = missedWhileOff ? SCHEDULED_TASK_MISSED_WHILE_OFF : failure;
       const updated = yield* sql`
         UPDATE scheduled_tasks
         SET last_run_status = 'failed', last_run_error = ${error}
@@ -1248,7 +1271,11 @@ export const layer = Layer.effect(
         if (webhook !== undefined && runSucceeded) yield* Ref.set(webhook.dispatched, true);
         const completedAt = yield* localNow;
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
-        const lastRunError = runSucceeded ? null : errorMessage(result.cause);
+        const lastRunError = runSucceeded
+          ? null
+          : refusedWhileOff(result.cause)
+            ? SCHEDULED_TASK_MISSED_WHILE_OFF
+            : errorMessage(result.cause);
         const threadId = runSucceeded ? result.value : null;
         // One transaction, so an edit cannot land between reading the schedule and
         // writing the next run computed from it. The origin is read first: it reads
@@ -1344,7 +1371,7 @@ export const layer = Layer.effect(
         }),
         (reserved) =>
           reserved
-            ? run
+            ? botSwitch.hold(run)
             : trigger !== "scheduled"
               ? Effect.fail(taskError("Schedule task is already running.", { taskId: task.id }))
               : Effect.succeed({ task, threadId: null, dispatchFailed: false }),
@@ -1391,6 +1418,7 @@ export const layer = Layer.effect(
     });
 
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks")(function* () {
+      if (!(yield* botSwitch.enabled)) return;
       const now = yield* localNow;
       const nowMs = DateTime.toEpochMillis(now);
       if (yield* dueTasks.isIdle(nowMs)) return;
@@ -1420,13 +1448,21 @@ export const layer = Layer.effect(
       const due = tasks.flatMap((task) =>
         task.nextRunAt === null ? [] : [{ task, dueAt: DateTime.makeUnsafe(task.nextRunAt) }],
       );
+      const onSince = yield* botSwitch.onSince;
       yield* Effect.forEach(
         due,
         ({ task, dueAt }) =>
           Effect.suspend(() =>
-            isMissedFixedTimeRun(task.schedule, dueAt, now)
-              ? rescheduleMissedRun(task, now, "missed", SCHEDULED_TASK_MISSED_RUN)
-              : runTask(task, "scheduled"),
+            onSince !== null && DateTime.toEpochMillis(dueAt) < onSince
+              ? rescheduleMissedRun(
+                  task,
+                  now,
+                  "bots were off",
+                  task.schedule.type === "once" ? SCHEDULED_TASK_MISSED_WHILE_OFF : undefined,
+                )
+              : isMissedFixedTimeRun(task.schedule, dueAt, now)
+                ? rescheduleMissedRun(task, now, "missed", SCHEDULED_TASK_MISSED_RUN)
+                : runTask(task, "scheduled"),
           ).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
@@ -1496,6 +1532,20 @@ export const layer = Layer.effect(
         Effect.map(([tasks, zone]) => ({ tasks, timeZone: DateTime.zoneToString(zone) })),
         Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
       );
+
+    const countByThread: ScheduledTaskService["Service"]["countByThread"] = sql<{
+      readonly thread_id: string;
+      readonly count: number;
+    }>`
+      SELECT thread_id, COUNT(*) AS count FROM scheduled_tasks
+      WHERE enabled = 1 AND thread_id IS NOT NULL
+        AND (next_run_at IS NOT NULL OR json_extract(schedule_json, '$.type') = 'webhook')
+      GROUP BY thread_id
+    `.pipe(
+      NodeSqliteClient.readOnly,
+      Effect.map((rows) => new Map(rows.map((row) => [row.thread_id, row.count]))),
+      Effect.mapError((cause) => taskError("Could not count schedule tasks.", { cause })),
+    );
 
     const subscribeList: ScheduledTaskService["Service"]["subscribeList"] = () =>
       Stream.unwrap(
@@ -1870,7 +1920,10 @@ export const layer = Layer.effect(
         Effect.mapError((cause) =>
           isScheduledTaskError(cause)
             ? cause
-            : taskError("Could not run schedule task.", { taskId: input.id, cause }),
+            : taskError(
+                cause._tag === "BotsOffError" ? cause.message : "Could not run schedule task.",
+                { taskId: input.id, cause },
+              ),
         ),
       );
     });
@@ -2667,9 +2720,14 @@ export const layer = Layer.effect(
     });
 
     const dispatchPending = Effect.fn("ScheduledTaskService.dispatchPendingWebhooks")(function* () {
+      if (!(yield* botSwitch.enabled)) return;
       const now = DateTime.toEpochMillis(yield* localNow);
       if (yield* pendingWebhooks.isIdle(now)) return;
       const readVersion = yield* pendingWebhooks.version;
+      const onSince = yield* botSwitch.onSince;
+      if (onSince !== null) {
+        yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'failed' WHERE state IN ('pending', 'dispatching') AND due_at < ${onSince}`;
+      }
       yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'dispatching' WHERE state = 'pending' AND due_at <= ${now}`;
       const tasks = yield* sql<{ task_id: ScheduledTaskId }>`
         SELECT DISTINCT task_id FROM scheduled_task_webhook_pending WHERE state IN ('dispatching', 'running', 'completed', 'failed')
@@ -2784,6 +2842,7 @@ export const layer = Layer.effect(
 
     return ScheduledTaskService.of({
       list,
+      countByThread,
       subscribeList,
       upsert,
       setEnabled,

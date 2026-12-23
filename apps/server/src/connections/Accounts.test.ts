@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotRecordings from "../bots/BotRecordings.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import { BotsOffError, BotSwitch, type KeptTask } from "../bots/BotSwitch.ts";
 import * as ServerConfig from "../config.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -368,6 +369,47 @@ it.effect.each([
     }).pipe(Effect.provide(layer));
   },
 );
+
+it.effect.each([
+  { when: "while bots are off", backOn: false },
+  { when: "just before On", backOn: true },
+])("a sign-in finished $when is kept for its bot", ({ backOn }) => {
+  let onSince: number | null = null;
+  const { layer, launched } = setup({ createdBy: "user" });
+  const kept: Array<KeptTask> = [];
+  return Effect.gen(function* () {
+    const accounts = yield* Accounts.Accounts;
+    yield* accounts.requestLogin(scope(research.threadId), {
+      site: "olx.ua",
+      reason: "Message the seller",
+    });
+    const [request] = yield* accounts.pending;
+    yield* accounts.sheetClose("olx.ua", true);
+    assert.deepEqual(launched, []);
+    assert.deepEqual(kept, [
+      {
+        id: `accounts:continue:${request!.id}`,
+        botThreadId: research.threadId,
+        title: "Signed in to olx.ua",
+        line: "The user signed in for: Message the seller",
+        writes: true,
+      },
+    ]);
+  }).pipe(
+    Effect.provide(layer),
+    Effect.provideService(BotSwitch, {
+      ...BotSwitch.defaultValue(),
+      enabled: Effect.succeed(backOn),
+      onSince: Effect.sync(() => onSince),
+      hold: () =>
+        Effect.suspend(() => {
+          if (backOn) onSince = 1;
+          return Effect.fail(new BotsOffError());
+        }),
+      keep: (task) => Effect.sync(() => void kept.push(task)),
+    }),
+  );
+});
 
 it.effect.each([
   { who: "the user's chat message", thread: research.threadId, asked: "user", writes: true },

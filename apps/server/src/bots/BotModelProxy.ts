@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect's Crypto has no timingSafeEqual.
+import { BOTS_OFF_MESSAGE } from "@t3tools/contracts";
 import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -12,6 +13,7 @@ import {
   HttpServerResponse,
 } from "effect/http";
 import * as ServerConfig from "../config.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import { runtimeOriginForConfig } from "../serverRuntimeState.ts";
 
 /** The server keeps the provider's real key; a bot's sandbox gets this route's loopback URL and a token that works nowhere else. */
@@ -196,6 +198,8 @@ const handler = Effect.gen(function* () {
     return refusal(403, "permission_error", "The bot model route answers on loopback only.");
   const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization ?? "")?.[1];
   const presented = bearer ?? request.headers["x-api-key"];
+  if (!(yield* (yield* BotSwitch).enabled))
+    return refusal(403, "permission_error", BOTS_OFF_MESSAGE);
   const proxy = yield* BotModelProxy;
   const granted = presented ? yield* proxy.resolve(presented) : undefined;
   if (granted === undefined)

@@ -4207,6 +4207,8 @@ export class OrchestrationV2DispatchCommandError extends Schema.TaggedError<Orch
     commandId: CommandId,
     commandType: Schema.String,
     message: Schema.String,
+    /** `bots_off`: refused because bots are switched off. */
+    code: Schema.optional(Schema.String),
     detail: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },

@@ -31,6 +31,7 @@ import type * as Scope from "effect/Scope";
 import * as BotBridge from "../bots/BotBridge.ts";
 import * as BotNotifications from "../bots/BotNotifications.ts";
 import * as BotMemoryStore from "../bots/BotMemoryStore.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import * as ServerConfig from "../config.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -174,6 +175,7 @@ const make = Effect.gen(function* () {
   const store = yield* Store.ConnectionStore;
   const vault = yield* Vault.VaultClient;
   const bots = yield* BotStore.BotStore;
+  const botSwitch = yield* BotSwitch;
   const memory = yield* BotMemoryStore.BotMemoryStore;
   const secrets = yield* BotSecrets.BotSecrets;
   const notifications = yield* BotNotifications.BotNotifications;
@@ -549,15 +551,19 @@ const make = Effect.gen(function* () {
     }),
     start: Effect.fn("Connections.start")(() =>
       forkParked(
-        Effect.gen(function* () {
-          yield* Effect.sleep(Duration.minutes(1));
-          while (true) {
-            yield* tick().pipe(
-              Effect.catchCause((cause) => Effect.logWarning("connection tick failed", { cause })),
-            );
-            yield* Effect.sleep(Duration.millis(CONNECTION_WATCH_EVERY_MS));
-          }
-        }),
+        botSwitch.whileOn(
+          Effect.gen(function* () {
+            yield* Effect.sleep(Duration.minutes(1));
+            while (true) {
+              yield* tick().pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("connection tick failed", { cause }),
+                ),
+              );
+              yield* Effect.sleep(Duration.millis(CONNECTION_WATCH_EVERY_MS));
+            }
+          }),
+        ),
       ),
     ),
   });

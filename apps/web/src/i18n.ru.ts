@@ -553,6 +553,8 @@ export const RU = {
   Advanced: "Дополнительно",
   "Not delivered": "Не доставлено",
   "Queued for this turn": "В очереди на этот ход",
+  "Bots are off": "Боты выключены",
+  "Bots are off. Turn them on in Superlab.": "Боты выключены. Включите их в Superlab.",
   "Offline. Your draft is kept; send it when the network is back.":
     "Нет сети. Черновик сохранён; отправьте его, когда сеть вернётся.",
   Change: "Изменить",

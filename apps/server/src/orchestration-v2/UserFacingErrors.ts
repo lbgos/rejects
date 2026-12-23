@@ -1,4 +1,9 @@
-import { PROVIDER_DISPLAY_NAMES, type ProviderDriverKind } from "@t3tools/contracts";
+import {
+  type OrchestrationV2Command,
+  OrchestrationV2DispatchCommandError,
+  PROVIDER_DISPLAY_NAMES,
+  type ProviderDriverKind,
+} from "@t3tools/contracts";
 import * as Predicate from "effect/Predicate";
 import * as SqlError from "effect/sql/SqlError";
 
@@ -143,4 +148,19 @@ export function userFacingDispatchErrorMessage(cause: unknown): string | undefin
       !isGenericErrorMessage(message) && allMessages.indexOf(message) === index,
   );
   return messages.at(-1);
+}
+
+export function dispatchCommandError(
+  command: Pick<OrchestrationV2Command, "commandId" | "type">,
+  cause: unknown,
+) {
+  const detail = userFacingDispatchErrorMessage(cause);
+  return new OrchestrationV2DispatchCommandError({
+    commandId: command.commandId,
+    commandType: command.type,
+    message: detail ?? "Failed to dispatch orchestration V2 command",
+    ...(Predicate.isTagged(cause, "BotsOffError") ? { code: "bots_off" } : {}),
+    ...(detail === undefined ? {} : { detail }),
+    cause,
+  });
 }
