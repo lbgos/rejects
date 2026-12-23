@@ -626,6 +626,8 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
 
 function layerTest(input: {
   readonly state: Ref.Ref<TestProviderRuntimeState>;
+  /** Filled with the adapter; replacing the entry is a rebuilt provider instance. */
+  readonly adapters?: Array<ProviderAdapter.ProviderAdapterV2["Service"]>;
   readonly idleTimeoutMs: number;
   readonly maxIdlePinMs?: number;
   readonly failEventStream?: boolean;
@@ -711,7 +713,13 @@ function layerTest(input: {
       ...(input.scopeCloseReached === undefined
         ? {}
         : { scopeCloseReached: input.scopeCloseReached }),
-    }).pipe(Effect.map(ProviderAdapterRegistry.layerSingle)),
+    }).pipe(
+      Effect.map((adapter) => {
+        const adapters = input.adapters ?? [];
+        adapters.push(adapter);
+        return ProviderAdapterRegistry.layerFromAdapters(adapters);
+      }),
+    ),
   );
   const layerConfiguredMcpRegistry =
     input.pauseResolve === undefined
@@ -5807,9 +5815,10 @@ it.effect(
 );
 
 it.effect(
-  "ProviderSessionManagerV2 rejects a second thread when the provider runtime is exclusive, and reopens it when Linked environments changes",
+  "ProviderSessionManagerV2 rejects a second thread when the provider runtime is exclusive, and reopens it when Linked environments or the provider's settings change",
   () =>
     Effect.gen(function* () {
+      const adapters: Array<ProviderAdapter.ProviderAdapterV2["Service"]> = [];
       const state = yield* Ref.make(emptyState);
       const settings = yield* ServerSettings.ServerSettingsService.pipe(
         Effect.provide(ServerSettings.layerTest()),
@@ -5869,12 +5878,26 @@ it.effect(
         });
         assert.equal((yield* Ref.get(state)).openCount, 2);
         assert.equal((yield* Ref.get(state)).closeCount, 1);
+
+        const [adapter] = adapters;
+        assert.isDefined(adapter);
+        adapters[0] = { ...adapter, getCapabilities: () => adapter.getCapabilities() };
+        for (const _turn of ["reopens", "stays"]) {
+          yield* manager.open({
+            threadId: firstThreadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy,
+          });
+          assert.equal((yield* Ref.get(state)).openCount, 3);
+        }
       });
 
       yield* effect.pipe(
         Effect.provide(
           layerTest({
             state,
+            adapters,
             idleTimeoutMs: 1000,
             capabilities: ExclusiveCapabilities,
             serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
