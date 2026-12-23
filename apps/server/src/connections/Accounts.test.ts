@@ -93,6 +93,8 @@ const setup = (
               id === research.threadId ? research : id === second.threadId ? second : undefined,
             ),
           wake: (id) => Effect.succeed(wakes.get(id)),
+          signInRefusal: (site) =>
+            Effect.succeed(site === "bots.example.com" ? "Bots get no sign-in there." : undefined),
           startWake: (wake) =>
             Effect.sync(() => void wakes.set(wake.threadId, { ...wake, startedAt: 0 })),
         }),
@@ -750,5 +752,55 @@ it.effect("a check on the bot computer's screen ends with Done, not with the sig
       ],
     );
     assert.deepEqual((yield* (yield* Store.ConnectionStore).read).accounts["shop.example"], []);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("no way to an account opens on a site bots are refused", () => {
+  const { layer, vaultCalls, cards } = setup({ createdBy: "user" });
+  cards.push({
+    id: "card",
+    botThreadId: research.threadId,
+    name: "app",
+    label: "App",
+    reason: "To sign in",
+    site: "bots.example.com",
+    requestedAt: "2026-11-06T00:00:00Z",
+    savedAt: null,
+    lastUsedAt: null,
+  });
+  return Effect.gen(function* () {
+    const accounts = yield* Accounts.Accounts;
+    const store = yield* Store.ConnectionStore;
+    // An account from before the check, and one whose extra hosts hold the app.
+    yield* store.mutate((file) => ({
+      ...file,
+      accounts: {
+        "bots.example.com": [{ botThreadId: research.threadId, scheduledWrites: false }],
+        "olx.ua": [{ botThreadId: research.threadId, scheduledWrites: false }],
+      },
+      origins: { "olx.ua": ["bots.example.com"] },
+    }));
+    const site = "bots.example.com";
+    const open = { action: "open", url: `https://${site}/` } as const;
+    const login = { hasLogin: () => Effect.succeed(false) };
+    const bot = scope(research.threadId);
+    const message = <A, R>(attempt: Effect.Effect<A, { readonly message: string }, R>) =>
+      attempt.pipe(
+        Effect.flip,
+        Effect.map((error) => error.message),
+      );
+    for (const attempt of [
+      message(accounts.requestLogin(bot, { site, reason: "To sign in" })),
+      message(accounts.browse(bot, site, open, login)),
+      message(accounts.browse(bot, "olx.ua", open, login)),
+      message(accounts.choosePage("card")),
+      message(accounts.origins("olx.ua", [site])),
+      message(accounts.sheetOpen({ site })),
+      message(accounts.grant({ site, botThreadId: research.threadId, granted: true })),
+    ])
+      assert.equal(yield* attempt, "Bots get no sign-in there.");
+    assert.deepEqual(vaultCalls, []);
+    // Taking the grant away still works.
+    yield* accounts.grant({ site, botThreadId: research.threadId, granted: false });
   }).pipe(Effect.provide(layer));
 });

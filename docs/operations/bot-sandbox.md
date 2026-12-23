@@ -22,7 +22,7 @@ With the sandbox on and set up, but `bwrap` unable to create a sandbox (see [Set
 
 | Path                                | In the sandbox                                      |
 | ----------------------------------- | --------------------------------------------------- |
-| `/usr`, `/etc`, `/opt`, `/bin`, ... | read-only                                           |
+| `/usr`, `/etc`, `/opt`, `/bin`, ... | read-only, without the secrets below                |
 | `/tmp`, `/proc`, `/dev`             | private to the run                                  |
 | server `HOME`                       | `<stateDir>/sandbox/<bot>/home`, the bot's own      |
 | `<stateDir>/bots`, the bot's cwd    | `<stateDir>/bots/<bot>`, the bot's own workspace    |
@@ -30,6 +30,8 @@ With the sandbox on and set up, but `bwrap` unable to create a sandbox (see [Set
 | provider homes                      | per bot, with config dirs shared read-only          |
 | a CLI outside the system dirs       | its `node_modules` tree or its directory, read-only |
 | everything else                     | absent                                              |
+
+The system directories are mounted whole, so the server takes out every secret it knows a path for, in every sandbox it starts (provider, shell, browser, video downloader): files named by an environment variable whose name holds `secret`, `token`, `key`, `password` or `credential`, such as `T3CODE_TRUSTED_PROXY_SECRET_FILE`; the key files in `bot-computer.json`, `voice.json`, `music.json`, `lab.json` and the device hosts; `service.env`; and, under `/etc` or `/opt`, the state directory, the server's `HOME` and the provider homes. The list is read when a sandbox starts. After replacing such a file, restart the server: a running sandbox may show the new one. Any other secret under `/etc`, `/opt` or `/usr` that the server's user can read, such as a systemd `EnvironmentFile`, is visible to bots: make it `root:root 0600`.
 
 Shared read-only from a provider home: the `skills`, `agents`, `commands`, `plugins`, `prompts`, `rules`, `hooks` and `output-styles` dirs, `CLAUDE.md` and `AGENTS.md`. Settings, credential and key files, backups, sessions, transcripts, history, SQLite state and caches are not; the sessions and the rest are per bot. An entry that is a symlink, or resolves outside its provider home, is not shared. The sandbox passes only a fixed set of provider-instance variables (base URLs and OpenCode config paths); credential variables do not reach a sandboxed bot.
 
@@ -45,7 +47,7 @@ Each bot gets its own managed OpenCode server, started in its sandbox with a ran
 
 ## Network
 
-Sandboxes share the host's network namespace, because the browser and bots' tools need the internet. Every sandboxed process first moves into its bot's cgroup `<server's cgroup>/sandbox/<bot>`, which bwrap makes the root of the bot's cgroup namespace, so a bot cannot move itself into another bot's cgroup. The nftables table `inet bot_sandbox_net` filters that cgroup's traffic. It reaches the `host:port` pairs the server's unit lists, the resolvers in `/etc/resolv.conf` on port 53, and public addresses. Every other loopback, private, link-local, CGNAT and multicast address, and every address of the host, is refused as administratively prohibited (`No route to host`). Every packet is matched, with no shortcut for established connections, so a removed entry also ends connections already open. List the server's own port, since bots reach its MCP endpoint at `127.0.0.1:<port>`, and any LAN endpoint a provider needs, such as a CLIProxy.
+Sandboxes share the host's network namespace, because the browser and bots' tools need the internet. Every sandboxed process first moves into its bot's cgroup `<server's cgroup>/sandbox/<bot>`, which bwrap makes the root of the bot's cgroup namespace, so a bot cannot move itself into another bot's cgroup. The nftables table `inet bot_sandbox_net` filters that cgroup's traffic. It reaches the `host:port` pairs the server's unit lists, the resolvers in `/etc/resolv.conf` on port 53, and public addresses. Every other loopback, private, link-local, CGNAT and multicast address, and every address of the host, is refused as administratively prohibited (`No route to host`). Every packet is matched, with no shortcut for established connections, so a removed entry also ends connections already open. List the server's own port, since bots reach its MCP endpoint at `127.0.0.1:<port>` (that gives them no session, see [Sign-in](#sign-in)), and any LAN endpoint a provider needs, such as a CLIProxy.
 
 On a host whose own egress is deny-by-default (an nftables output hook with policy drop in another table, such as a firewall that pins egress to a model endpoint), sandboxes get no internet path: only the unit's `host:port` pairs and their own Local network access, with no public address and no resolver. Whatever the host's filter admits is for the server, which reaches the model for them through the model route. The script logs `restricted, no internet` then.
 
@@ -88,7 +90,15 @@ A bot that needs SSH gets `<stateDir>/bot-ssh/<bot>/`, mounted read-only at `HOM
 
 The server checks the rule before every launch: a process in the cgroup must fail to reach a port the server opens on `127.0.0.1`. Without the cgroup, or with that port reachable, no bot runs, and each run fails with the reason. Other threads are unaffected.
 
+## Sign-in
+
+Bots reach the server's port, so being on this machine proves nothing once there are bots. A server bound to loopback signs in a local browser by itself only until the first bot is added or the built-in Steward first runs. It never starts again, not even after the last bot is deleted, since a deleted bot can leave a process or a browser tab behind. Browsers signed in before stay signed in; another one uses the link `rejects pair` prints.
+
+A trusted proxy's headers are refused from loopback unless `T3CODE_TRUSTED_PROXY_CIDRS` names it. No bot gets an account on the app's own addresses (learned from the owner's signed-in browsers), on the host of `T3CODE_TRUSTED_PROXY_SIGN_IN_URL`, or on `telegram.org`: signed in there, it could answer its own cards. This refusal covers account cards only: never sign in to the app on a bot's screen, and never give a bot that password. A site that shares a sign-in with the app under another name is not known to the server.
+
 ## Computer
+
+With the sandbox off, a bot's computer is the SSH target in `bot-computer.json`, and its shell runs there with nothing around it. The target must be another machine. The server refuses one that is its own machine (the same kernel boot and PID namespace), which it can tell only between Linux systems. It cannot tell a container's host, or another container that mounts the server's files, so do not point it there.
 
 With the sandbox on, each bot's computer runs on this instance, and the SSH settings in `bot-computer.json` are ignored. `{ "enabled": true }` turns it on; `chromium` names another browser binary.
 
@@ -113,4 +123,4 @@ Check the unit's settings without restarting it: `systemd-run -q -p User=<user> 
 
 ## Checks
 
-As the server's user, through a bot turn or `computer_shell`, each of these fails: reading `<stateDir>/statev2.sqlite`, `<stateDir>/secrets/*`, the vault directory, `<stateDir>/bots/<other bot>/*`, `<stateDir>/sandbox/<other bot>/*`, any browser profile, and a real provider key (`.credentials.json`, `config.toml`, `auth.json`, the host's `settings.json`). The sandbox's `settings.json` holds only the model route and a token, which the provider refuses. `ls` in the workspace shows only the bot's own files. With the network restricted, `curl` from a bot's shell to another port on `127.0.0.1` or to a LAN address fails at once, while the listed endpoints and public sites answer.
+As the server's user, through a bot turn or `computer_shell`, each of these fails: reading `<stateDir>/statev2.sqlite`, `<stateDir>/secrets/*`, the vault directory, `<stateDir>/bots/<other bot>/*`, `<stateDir>/sandbox/<other bot>/*`, any browser profile, the trusted proxy's secret file, and a real provider key (`.credentials.json`, `config.toml`, `auth.json`, the host's `settings.json`). `curl http://127.0.0.1:<port>/api/auth/session` answers `"authenticated":false`. The sandbox's `settings.json` holds only the model route and a token, which the provider refuses. `ls` in the workspace shows only the bot's own files. With the network restricted, `curl` from a bot's shell to another port on `127.0.0.1` or to a LAN address fails at once, while the listed endpoints and public sites answer.

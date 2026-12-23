@@ -7,6 +7,10 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as NetService from "@t3tools/shared/Net";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import { ChildProcessSpawner } from "effect/process";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import * as Queue from "effect/Queue";
@@ -355,4 +359,69 @@ it.effect.each([
     );
     assert.equal(outcome.text, `${row.before}\n${row.after}`);
   }),
+);
+
+const thisMachine = (() => {
+  try {
+    return `${NodeFS.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}\n${NodeFS.readlinkSync("/proc/self/ns/pid")}\n`;
+  } catch {
+    return undefined;
+  }
+})();
+
+it.effect.skipIf(thisMachine === undefined)(
+  "refuses an SSH computer that is the server's own machine, whatever its address",
+  () =>
+    Effect.gen(function* () {
+      for (const [there, refused] of [
+        [thisMachine!, true],
+        [thisMachine!.replace(/pid:.*/, "pid:[1]"), false],
+      ] as const) {
+        const spawned: string[] = [];
+        const spawner = ChildProcessSpawner.make((command) => {
+          const line = command._tag === "StandardCommand" ? command.args.join(" ") : "";
+          spawned.push(line);
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              stdout: Stream.make(
+                new TextEncoder().encode(line.includes("boot_id") ? there : "done\n0 4"),
+              ),
+              stderr: Stream.empty,
+              all: Stream.empty,
+              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              stdin: Sink.drain,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+              unref: Effect.succeed(Effect.void),
+            }),
+          );
+        });
+        const settings = { enabled: true, host: "bots.test", user: "bots", identityFile: "/key" };
+        const [first, second] = yield* Effect.gen(function* () {
+          const remote = yield* Machine.makeRemote;
+          const shell = remote
+            .shell(settings, news, "id", 5, [])
+            .pipe(Effect.match({ onFailure: (e) => e.message, onSuccess: (r) => r.output }));
+          return [yield* shell, yield* shell];
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              Config.layerTest(process.cwd(), { prefix: "bot-computer-test-" }),
+              NetService.layer,
+              Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            ).pipe(Layer.provideMerge(NodeServices.layer)),
+          ),
+        );
+        assert.deepEqual(
+          [first, second],
+          refused ? [Machine.THIS_MACHINE, Machine.THIS_MACHINE] : ["done", "done"],
+        );
+        // The command itself never leaves for this machine; another one is asked once.
+        assert.equal(spawned.length, refused ? 2 : 3);
+      }
+    }),
 );

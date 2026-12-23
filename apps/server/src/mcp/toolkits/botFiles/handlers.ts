@@ -34,20 +34,20 @@ const asBot = Effect.fn("BotFilesTools.asBot")(function* <A>(
   );
 });
 
-const asMain = Effect.fn("BotFilesTools.asMain")(function* <A>(
+const adminScope = Effect.flatMap(Invocation.McpInvocationContext, (scope) =>
+  Invocation.requireThreadScope(scope, "bot admin"),
+);
+
+const changeBots = Effect.fn("BotFilesTools.changeBots")(function* <A>(
   use: (
     admin: BotAdmin.BotAdmin["Service"],
     caller: Invocation.McpThreadCaller["threadId"],
     byUser: boolean,
   ) => Effect.Effect<A, OrchestratorMcpFailure>,
-  schedules: ReadonlyArray<unknown> = [],
 ) {
-  const scope = yield* Invocation.requireThreadScope(
-    yield* Invocation.McpInvocationContext,
-    "bot admin",
-  );
+  const scope = yield* adminScope;
   const orchestrator = yield* OrchestratorMcpService.OrchestratorMcpService;
-  const byUser = schedules.length > 0 && (yield* orchestrator.schedulesForUser(scope));
+  const byUser = yield* orchestrator.schedulesForUser(scope);
   return yield* use(yield* BotAdmin.BotAdmin, scope.thread.threadId, byUser);
 });
 
@@ -59,6 +59,7 @@ const TELEGRAM_PHOTO_SCALE = 2;
 const renderTelegramPhoto = Effect.fn("BotFilesHandlers.renderTelegramPhoto")(function* (
   html: string,
   others: ReadonlyArray<string | undefined>,
+  bot: Invocation.McpThreadCaller["threadId"],
 ) {
   if (others.some((value) => value?.trim()))
     return yield* new OrchestratorMcpFailure({
@@ -67,7 +68,7 @@ const renderTelegramPhoto = Effect.fn("BotFilesHandlers.renderTelegramPhoto")(fu
     });
   const htmlRender = yield* HtmlRender.HtmlRender;
   const { png } = yield* htmlRender
-    .preview({ html, width: TELEGRAM_PHOTO_WIDTH, scale: TELEGRAM_PHOTO_SCALE, offline: true })
+    .preview({ html, width: TELEGRAM_PHOTO_WIDTH, scale: TELEGRAM_PHOTO_SCALE, bot })
     .pipe(Effect.mapError(toFailure));
   return Buffer.from(png, "base64");
 });
@@ -79,13 +80,15 @@ export const layer = Access.toLayer(BotFilesToolkit, {
   ),
   send_telegram: Access.actsAsCaller(({ html, ...input }) =>
     Effect.gen(function* () {
-      const { allowedToolNames } = yield* Invocation.McpInvocationContext;
+      const scope = yield* Invocation.McpInvocationContext;
+      const { thread } = yield* Invocation.requireThreadScope(scope, "bot files");
+      const { allowedToolNames } = scope;
       // Telegram fetches a URL itself, so only a bot that already reaches the web may name one.
       const urlAllowed = allowedToolNames === undefined || allowedToolNames.has("web_browse");
       const png =
         html === undefined
           ? undefined
-          : yield* renderTelegramPhoto(html, [input.text, input.path, input.url]);
+          : yield* renderTelegramPhoto(html, [input.text, input.path, input.url], thread.threadId);
       return yield* asBot((files, id, turn) =>
         files.sendTelegram(id, turn, { ...input, png, urlAllowed }),
       );
@@ -100,12 +103,17 @@ export const layer = Access.toLayer(BotFilesToolkit, {
       return yield* (yield* BotFeedback.BotFeedback).send(scope.thread.threadId, input);
     }),
   ),
-  bot_admin_skill: Access.actsAsCaller(() => asMain((admin, id) => admin.skill(id))),
+  bot_admin_skill: Access.actsAsCaller(() =>
+    Effect.gen(function* () {
+      const scope = yield* adminScope;
+      return yield* (yield* BotAdmin.BotAdmin).skill(scope.thread.threadId);
+    }),
+  ),
   bot_admin_create: Access.actsAsCaller((input) =>
-    asMain((admin, id, byUser) => admin.create(id, input, byUser), input.schedules),
+    changeBots((admin, id, byUser) => admin.create(id, input, byUser)),
   ),
   bot_admin_update: Access.actsAsCaller((input) =>
-    asMain((admin, id, byUser) => admin.update(id, input, byUser), input.schedules),
+    changeBots((admin, id, byUser) => admin.update(id, input, byUser)),
   ),
   propose_bots: Access.actsAsCaller(({ templates }) =>
     Effect.gen(function* () {

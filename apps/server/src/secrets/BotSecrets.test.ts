@@ -80,6 +80,8 @@ const setup = () => {
             Effect.succeed([shopper, other, reader, desktop].find((b) => b.threadId === id)),
           wake: (id) => Effect.succeed(new Map<ThreadId, BotStore.Wake>().get(id)),
           startWake: () => Effect.void,
+          signInRefusal: (site) =>
+            Effect.succeed(site === "bots.example.com" ? "Bots get no sign-in there." : undefined),
         }),
         Layer.mock(ThreadLaunch.ThreadLaunchService)({
           launch: (input) =>
@@ -500,5 +502,25 @@ it.effect("a secret without a site goes only to shell commands", () => {
       yield* secrets.ask(scope(shopper), { name: "openai-key", label: "x", reason: "y" }),
       /already have secret "openai-key"/,
     );
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("no card asks for a sign-in on a site bots are refused", () => {
+  const { layer, pushes } = setup();
+  return Effect.gen(function* () {
+    const secrets = yield* BotSecrets.BotSecrets;
+    for (const kind of ["login", "code"] as const) {
+      const error = yield* Effect.flip(
+        secrets.ask(scope(shopper), {
+          name: "app",
+          label: "App",
+          reason: "To sign in",
+          site: "bots.example.com",
+          kind,
+        }),
+      );
+      assert.equal(error.message, "Bots get no sign-in there.");
+    }
+    assert.deepEqual(pushes, []);
   }).pipe(Effect.provide(layer));
 });

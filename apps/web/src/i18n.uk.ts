@@ -15,6 +15,8 @@ export const UK = {
   Offline: "Офлайн",
   Refreshing: "Оновлення",
   "Can’t sign in.": "Не вдається увійти.",
+  "To sign in, run “rejects pair” on this computer and open the link it prints.":
+    "Щоб увійти, запустіть «rejects pair» на цьому комп’ютері й відкрийте посилання, яке він виведе.",
   "Can’t load bots": "Не вдається завантажити ботів",
   "The server did not answer.": "Сервер не відповів.",
   "Try again": "Спробувати ще раз",

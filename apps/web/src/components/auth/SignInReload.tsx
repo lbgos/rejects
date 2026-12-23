@@ -1,25 +1,33 @@
 import { useEffect, useRef, useState } from "react";
 
 import { t } from "../../i18n";
-import { isSignedOut, reloadToSignIn, retrySignIn } from "../../signInReload";
+import { isSignedOut, needsLocalSignInLink, reloadToSignIn, retrySignIn } from "../../signInReload";
 import { usePrimaryEnvironment } from "../../state/environments";
 import { Button } from "../ui/button";
 
 /** Shown when the page has no session: one load of the app root signs in through the proxy. */
 export function SignInReload() {
   const [gaveUp, setGaveUp] = useState(false);
+  const [local, setLocal] = useState(false);
   const attemptedRef = useRef(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- navigates the window once on mount; the guard's record lives in sessionStorage
   useEffect(() => {
     if (attemptedRef.current) return;
     attemptedRef.current = true;
-    // oxlint-disable-next-line react/set-state-in-effect -- the guard's answer exists only after it acts on the window
-    if (reloadToSignIn() === "gave-up") setGaveUp(true);
+    if (reloadToSignIn() === "gave-up")
+      void needsLocalSignInLink().then((needed) => {
+        setLocal(needed);
+        setGaveUp(true);
+      });
   }, []);
   if (!gaveUp) return null;
   return (
     <main className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-background p-4 text-center">
-      <p className="text-sm text-foreground max-md:text-bot-callout">{t("Can’t sign in.")}</p>
+      <p className="text-sm text-foreground max-md:text-bot-callout">
+        {local
+          ? t("To sign in, run “rejects pair” on this computer and open the link it prints.")
+          : t("Can’t sign in.")}
+      </p>
       <Button size="pill" variant="secondary" onClick={() => retrySignIn()}>
         {t("Reload")}
       </Button>

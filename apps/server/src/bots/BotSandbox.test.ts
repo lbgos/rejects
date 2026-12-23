@@ -155,6 +155,7 @@ const withServer = <A, E>(
           owner: (id) => Effect.succeed(owners.get(id)),
           mainBot: Effect.succeed(ThreadId.make("vocab")),
           list: Effect.succeed([]),
+          closeLocalSignIn: Effect.void,
         }),
       ),
       Layer.provide(Layer.succeed(HostProcess.Environment, env)),
@@ -203,6 +204,76 @@ const run = (command: Sandbox.SandboxCommand, env: NodeJS.ProcessEnv, script: st
   });
 
 describe("bot sandbox", () => {
+  it.effect.skipIf(!bwrapWorks || process.getuid?.() !== 0)(
+    "hides the server's own secret files under /etc from every sandbox",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync("/etc/t3-sandbox-test-")),
+          (path) => Effect.sync(() => NodeFS.rmSync(path, { recursive: true })),
+        );
+        const secret = NodePath.join(dir, "proxy-secret");
+        const link = NodePath.join(dir, "link");
+        const key = NodePath.join(dir, "stt-key");
+        const plain = NodePath.join(dir, "plain");
+        for (const file of [secret, key, plain]) NodeFS.writeFileSync(file, `text of ${file}`);
+        NodeFS.symlinkSync(secret, link);
+        yield* withServer(
+          { env: { T3CODE_TRUSTED_PROXY_SECRET_FILE: link } },
+          Effect.fnUntraced(function* ({ home, env }) {
+            NodeFS.writeFileSync(
+              NodePath.join(home, "userdata", "voice.json"),
+              JSON.stringify({ nemotron: { identityFile: key } }),
+            );
+            const sandbox = yield* Sandbox.BotSandbox;
+            const work = NodePath.join(home, "media");
+            NodeFS.mkdirSync(work);
+            const script = `cat ${secret} ${link} ${key} 2>/dev/null; cat ${plain}`;
+            for (const command of [
+              yield* launch("news", env),
+              yield* sandbox.shell("news"),
+              yield* sandbox.media(work, []),
+            ]) {
+              if (typeof command === "string") return assert.fail(command);
+              const sh = command.args.at(-1) === "--" ? ["/bin/sh"] : [];
+              const result = run({ ...command, args: [...command.args, ...sh] }, env, script);
+              assert.equal(result.stdout, `text of ${plain}`, result.stderr);
+            }
+            const browser = yield* sandbox.browser("news", "/bin/sh");
+            if (typeof browser === "string") return assert.fail(browser);
+            const shown = run({ command: browser.executable, args: [] }, env, script);
+            assert.equal(shown.stdout, `text of ${plain}`, shown.stderr);
+          }),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("finds a bot's own files for the server, and nothing a planted link points at", () =>
+    withServer(
+      { fakeBwrap: true },
+      Effect.fnUntraced(function* ({ home }) {
+        const sandbox = yield* Sandbox.BotSandbox;
+        const bots = NodePath.join(home, "userdata", "bots");
+        const own = NodePath.join(bots, "news");
+        NodeFS.mkdirSync(own, { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(bots, "vocab"));
+        NodeFS.writeFileSync(NodePath.join(own, "page.html"), "<html>");
+        NodeFS.writeFileSync(NodePath.join(bots, "vocab", "page.html"), "<html>");
+        NodeFS.symlinkSync(NodePath.join(bots, "vocab"), NodePath.join(own, "link"));
+        const page = NodePath.join(own, "page.html");
+        assert.equal(yield* sandbox.ownFile("news", NodePath.join(bots, "page.html")), page);
+        assert.equal(yield* sandbox.ownFile("news", page), page);
+        for (const path of [
+          NodePath.join(bots, "link", "page.html"),
+          NodePath.join(bots, "vocab", "page.html"),
+          "/etc/hostname",
+        ])
+          assert.isUndefined(yield* sandbox.ownFile("news", path), path);
+        assert.isUndefined(yield* sandbox.ownFile("stranger", page));
+      }),
+    ),
+  );
+
   it.live.skipIf(!bwrapWorks)(
     "a bot reaches its own workspace and shared config, never other bots, the vault or server state",
     () =>

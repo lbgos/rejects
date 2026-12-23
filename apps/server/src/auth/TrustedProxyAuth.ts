@@ -15,8 +15,7 @@ type RawRequest = Pick<NodeHttp.IncomingMessage, "headers" | "rawHeaders"> & {
 
 const verifiedUsers = new WeakMap<object, string>();
 
-const parseCidrs = (cidrs: ReadonlyArray<string>): NodeNet.BlockList | undefined => {
-  if (cidrs.length === 0) return undefined;
+const parseCidrs = (cidrs: ReadonlyArray<string>): NodeNet.BlockList => {
   const list = new NodeNet.BlockList();
   for (const cidr of cidrs) {
     const [address = "", prefixText] = cidr.split("/");
@@ -29,6 +28,17 @@ const parseCidrs = (cidrs: ReadonlyArray<string>): NodeNet.BlockList | undefined
   }
   return list;
 };
+
+const LOOPBACK = parseCidrs(["127.0.0.0/8", "::1/128"]);
+
+/**
+ * What an install whose proxy runs on this machine has to set. Bots reach this server over
+ * loopback, so a proxy header from there counts only when the CIDR list names it.
+ */
+export const trustedProxyLoopbackNotice = (options: TrustedProxyOptions): string | undefined =>
+  options.cidrs.length > 0
+    ? undefined
+    : "Sign-in proxy headers from this machine's loopback are refused. If the proxy runs on this machine, set T3CODE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128 and restart.";
 
 const sha256 = (value: string) => NodeCrypto.createHash("sha256").update(value).digest();
 
@@ -43,10 +53,11 @@ const removeHeaders = (request: RawRequest, names: ReadonlySet<string>) => {
 /**
  * Checks a raw request for the proxy's shared secret and identity header, then removes both
  * headers so nothing downstream logs or forwards them. Returns the vouched-for user, or
- * undefined. The secret is the gate; the CIDR list, when set, narrows who may present it.
+ * undefined. The secret is the gate; the CIDR list narrows who may present it, and without one
+ * every peer but loopback may.
  */
 function makeTrustedProxyGate(options: TrustedProxyOptions) {
-  const proxies = parseCidrs(options.cidrs);
+  const proxies = options.cidrs.length === 0 ? undefined : parseCidrs(options.cidrs);
   const userHeader = options.userHeader.toLowerCase();
   const stripped = new Set([TRUSTED_PROXY_SECRET_HEADER, userHeader]);
   const expected = sha256(Redacted.value(options.secret));
@@ -57,10 +68,11 @@ function makeTrustedProxyGate(options: TrustedProxyOptions) {
     removeHeaders(request, stripped);
     if (typeof presented !== "string" || typeof user !== "string") return undefined;
     if (!NodeCrypto.timingSafeEqual(sha256(presented), expected)) return undefined;
-    if (proxies !== undefined) {
-      const peer = request.socket?.remoteAddress?.replace(/^::ffff:/, "");
-      if (!peer || !proxies.check(peer, NodeNet.isIPv6(peer) ? "ipv6" : "ipv4")) return undefined;
-    }
+    const peer = request.socket?.remoteAddress?.replace(/^::ffff:/, "");
+    if (!peer) return undefined;
+    const from = (list: NodeNet.BlockList) =>
+      list.check(peer, NodeNet.isIPv6(peer) ? "ipv6" : "ipv4");
+    if (proxies === undefined ? from(LOOPBACK) : !from(proxies)) return undefined;
     const name = user.trim();
     if (!name || (allowed.size > 0 && !allowed.has(name))) return undefined;
     return name;

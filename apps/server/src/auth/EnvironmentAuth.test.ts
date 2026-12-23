@@ -786,6 +786,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         rejected: true,
       },
       {
+        name: "loopback with the secret and no CIDR list",
+        peer: "::ffff:127.0.0.1",
+        secret: PROXY_SECRET,
+        user: "owner",
+        rejected: true,
+      },
+      {
+        name: "a proxy on this machine that the CIDR list names",
+        peer: "127.0.0.1",
+        secret: PROXY_SECRET,
+        user: "owner",
+        cidrs: ["127.0.0.1/32"],
+      },
+      {
         name: "the proxy with its secret on an Expect: 100-continue request",
         peer: "192.0.2.5",
         secret: PROXY_SECRET,

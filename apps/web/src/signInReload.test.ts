@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { SIGN_IN_RELOAD_WINDOW_MS, isSignedOut, reloadToSignIn, retrySignIn } from "./signInReload";
+import {
+  SIGN_IN_RELOAD_WINDOW_MS,
+  isSignedOut,
+  needsLocalSignInLink,
+  reloadToSignIn,
+  retrySignIn,
+} from "./signInReload";
 
 function setup() {
   const items = new Map<string, string>();
@@ -85,5 +91,17 @@ describe("isSignedOut", () => {
 
   it("does not call a network failure signed out", async () => {
     expect(await isSignedOut(() => Promise.reject(new TypeError("Failed to fetch")))).toBe(false);
+  });
+});
+
+describe("needsLocalSignInLink", () => {
+  const session = (policy: string) => () =>
+    Promise.resolve(Response.json({ authenticated: false, auth: { policy } }));
+  it.each([
+    ["localhost", "loopback-browser", true],
+    ["bots.example.com", "loopback-browser", false],
+    ["localhost", "remote-reachable", false],
+  ])("at %s with policy %s is %s", async (hostname, policy, needed) => {
+    expect(await needsLocalSignInLink(hostname, session(policy))).toBe(needed);
   });
 });

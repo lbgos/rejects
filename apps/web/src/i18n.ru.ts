@@ -17,6 +17,8 @@ export const RU = {
   Offline: "Офлайн",
   Refreshing: "Обновление",
   "Can’t sign in.": "Не удаётся войти.",
+  "To sign in, run “rejects pair” on this computer and open the link it prints.":
+    "Чтобы войти, запустите «rejects pair» на этом компьютере и откройте ссылку, которую он выведет.",
   "Can’t load bots": "Не удаётся загрузить ботов",
   "The server did not answer.": "Сервер не ответил.",
   "Try again": "Попробовать снова",

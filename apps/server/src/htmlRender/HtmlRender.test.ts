@@ -19,6 +19,7 @@ import * as NodeHttp from "node:http";
 import * as NodeURL from "node:url";
 
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
+import { BotSandbox } from "../bots/BotSandbox.ts";
 import * as ServerConfig from "../config.ts";
 import * as HtmlRender from "./HtmlRender.ts";
 import { HtmlRenderBrowserError } from "./headlessChrome.ts";
@@ -32,8 +33,11 @@ const layerHtmlRender = (
   installed: Effect.Effect<Option.Option<string>> = Effect.succeed(
     Option.fromUndefinedOr(executable),
   ),
+  ownFile: (threadId: string, path: string) => Effect.Effect<string | undefined> = () =>
+    Effect.undefined,
 ) =>
   HtmlRender.layer.pipe(
+    Layer.provide(Layer.mock(BotSandbox)({ ownFile })),
     Layer.provide(
       Layer.succeed(
         PreviewBrowser.PreviewBrowser,
@@ -93,6 +97,42 @@ describe("HtmlRender", () => {
       expect(prepared.indexOf('<style id="t3-theme">')).toBeLessThan(prepared.indexOf("<title>"));
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect("reads a bot's page and images only from the bot's own folder", () => {
+    const own = "/own/";
+    let directory = "";
+    const layer = layerHtmlRender(undefined, undefined, (_thread, path) =>
+      Effect.succeed(
+        path.startsWith(own) ? `${directory}/bot/${path.slice(own.length)}` : undefined,
+      ),
+    );
+    return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const htmlRender = yield* HtmlRender.HtmlRender;
+      directory = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-html-bot-" }),
+      );
+      yield* fileSystem.makeDirectory(`${directory}/bot`);
+      yield* fileSystem.writeFile(`${directory}/host.png`, PNG_BYTES);
+      yield* fileSystem.writeFile(`${directory}/bot/own.png`, PNG_BYTES);
+      const page = (image: string) => `<!doctype html><html><img src="${image}"></html>`;
+      yield* fileSystem.writeFileString(`${directory}/host.html`, page(`${own}own.png`));
+      yield* fileSystem.writeFileString(`${directory}/bot/own.html`, page(`${own}own.png`));
+      const bot = ThreadId.make("bot");
+      expect(yield* htmlRender.prepare(page(`${own}own.png`), bot)).toContain("data:image/png");
+      expect(
+        (yield* Effect.flip(htmlRender.prepare(page(`${directory}/host.png`), bot))).message,
+      ).toContain("could not be read");
+      const publish = (path: string) =>
+        htmlRender.publish({ path, bot, threadId: bot, title: "Page", height: 240 });
+      expect((yield* Effect.flip(publish(`${directory}/host.html`))).message).toContain(
+        "not a file in your own folder",
+      );
+      expect(yield* publish(`${own}own.html`)).toMatchObject({ title: "Page" });
+      // Without a bot, any path still works.
+      expect(yield* htmlRender.prepare(page(`${directory}/host.png`))).toContain("data:image/png");
+    }).pipe(Effect.scoped, Effect.provide(layer));
+  });
 
   it.effect("rejects viewport height units, which make the fitted frame grow without end", () =>
     Effect.gen(function* () {

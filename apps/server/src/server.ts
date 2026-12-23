@@ -40,7 +40,7 @@ import {
   keepIdleConnections,
   rejectRequestsUntilServing,
 } from "./httpResponseErrorGuard.ts";
-import { installTrustedProxyGate } from "./auth/TrustedProxyAuth.ts";
+import { installTrustedProxyGate, trustedProxyLoopbackNotice } from "./auth/TrustedProxyAuth.ts";
 import { resolveLauncherPath } from "./cloud/pinnedRuntime.ts";
 import { fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
@@ -398,6 +398,9 @@ const layerHttpServer = Layer.unwrap(
       privateNetworkOnly: config.privateNetworkOnly,
     });
     yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
+    const proxyNotice =
+      config.trustedProxyAuth && trustedProxyLoopbackNotice(config.trustedProxyAuth);
+    if (proxyNotice !== undefined) yield* Effect.logWarning(proxyNotice);
     return NodeHttpServer.layer(
       () => {
         const server = rejectRequestsUntilServing(

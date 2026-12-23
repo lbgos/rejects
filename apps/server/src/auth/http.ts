@@ -42,6 +42,7 @@ import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/trac
 import { deriveAuthClientMetadata, isLocalBrowserRequest } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
 import { requestUrl } from "../requestUrl.ts";
+import * as BotStore from "../bots/BotStore.ts";
 
 const CREDENTIAL_RESPONSE_HEADERS = {
   "cache-control": "no-store",
@@ -355,12 +356,24 @@ export const layerAuthenticatedAuth = Layer.effect(
   }),
 );
 
+/** The hosts a browser has this app open on: the page's own and, behind a proxy or T3 Connect, the server's. */
+const requestHosts = (request: HttpServerRequest.HttpServerRequest) =>
+  [request.headers.host, request.headers["x-forwarded-host"], request.headers.origin].flatMap(
+    (value) => value?.split(",")[0]?.trim() || [],
+  );
+
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "auth",
   Effect.fnUntraced(function* (handlers) {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
+    const bots = yield* BotStore.BotStore;
+    // The app asks for its session on every load, so this learns each address the owner uses.
+    const noteAppHosts = (request: HttpServerRequest.HttpServerRequest) =>
+      Effect.forEach(requestHosts(request), bots.noteAppHost, { discard: true }).pipe(
+        Effect.ignore({ log: true }),
+      );
 
     return handlers
       .handle(
@@ -370,6 +383,7 @@ export const layer = HttpApiBuilder.group(
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const request = yield* HttpServerRequest.HttpServerRequest;
             const result = yield* serverAuth.getSessionState(request);
+            if (result.authenticated) yield* noteAppHosts(request);
             const credential = EnvironmentAuth.selectRequestCredential(
               request,
               sessions.cookieName,
@@ -395,6 +409,7 @@ export const layer = HttpApiBuilder.group(
                 Effect.catch((error) => failEnvironmentInternal("internal_error", error)),
               );
               if (Option.isSome(trusted)) {
+                yield* noteAppHosts(request);
                 return {
                   ...result,
                   authenticated: true as const,
@@ -406,11 +421,13 @@ export const layer = HttpApiBuilder.group(
                 };
               }
             }
-            // rejects: a loopback-only server signs in its own local browser without pairing.
+            // rejects: a loopback-only server signs in its own local browser without pairing, until
+            // a bot could be the one asking: sandboxed bots reach this port too.
             if (
               !result.authenticated &&
               result.auth.policy === "loopback-browser" &&
-              isLocalBrowserRequest(request)
+              isLocalBrowserRequest(request) &&
+              (yield* bots.localSignInOpen)
             ) {
               const created = yield* serverAuth.issueStartupPairingCredential().pipe(
                 Effect.flatMap((issued) =>

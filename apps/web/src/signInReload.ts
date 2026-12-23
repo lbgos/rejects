@@ -1,3 +1,5 @@
+import { isLoopbackHostname } from "./environments/primary/target";
+
 // A top-level load of the app root passes the sign-in proxy, which mints a session. If the page
 // comes back still signed out, a second load would loop, so one reload per window is the limit.
 const STORAGE_KEY = "t3code:sign-in-reload-at";
@@ -54,6 +56,35 @@ export function reloadToSignIn(deps: SignInReloadDeps = browserDeps()): "reloadi
 export function retrySignIn(deps: SignInReloadDeps = browserDeps()): void {
   record(deps);
   deps.navigate("/");
+}
+
+/**
+ * Whether this browser is on the server's own machine, at a server that only answers there. Once
+ * that server has bots it signs in no browser by itself, and no reload changes that.
+ */
+export async function needsLocalSignInLink(
+  hostname: string = window.location.hostname,
+  fetchSession: SessionFetch = fetch,
+): Promise<boolean> {
+  if (!isLoopbackHostname(hostname)) return false;
+  try {
+    const response = await fetchSession("/api/auth/session", {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    const body: unknown = await response.json();
+    return (
+      typeof body === "object" &&
+      body !== null &&
+      "auth" in body &&
+      typeof body.auth === "object" &&
+      body.auth !== null &&
+      "policy" in body.auth &&
+      body.auth.policy === "loopback-browser"
+    );
+  } catch {
+    return false;
+  }
 }
 
 type SessionFetch = (url: string, init: RequestInit) => Promise<Response>;

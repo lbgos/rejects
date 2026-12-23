@@ -99,11 +99,13 @@ export class ServerConfig extends Context.Service<
       | {
           /** The proxy proves itself by sending this in `X-Proxy-Secret`. */
           readonly secret: Redacted.Redacted<string>;
-          /** Optional extra narrowing: peers allowed to present the secret. Empty allows any. */
+          /** Peers allowed to present the secret. Empty allows any but this machine's loopback. */
           readonly cidrs: ReadonlyArray<string>;
           readonly userHeader: string;
           /** Empty accepts every user the proxy names. */
           readonly allowedUsers: ReadonlyArray<string>;
+          /** Host of the proxy's sign-in page, where no bot may hold an account. */
+          readonly signInHost?: string | undefined;
         }
       | undefined;
     readonly noBrowser: boolean;

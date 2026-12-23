@@ -141,7 +141,7 @@ it.effect("creates each template on the models this server serves", () => {
     Effect.gen(function* () {
       const service = yield* admin;
       for (const template of ["light", "opus", "lead"] as const)
-        yield* service.create(MAIN, { name: template, job: "Do the job.", template }, false);
+        yield* service.create(MAIN, { name: template, job: "Do the job.", template }, true);
       assert.deepEqual(
         world.created.map((input) => ({
           template: input.modelTemplate,
@@ -178,12 +178,14 @@ it.effect("refuses other bots, unknown models, Codex unasked and missing templat
   Effect.gen(function* () {
     const { world, run } = setup();
     const opusOnly = setup([provider("claudeAgent", "claudeAgent", CATALOG)]);
-    const create = (input: Partial<BotAdmin.BotAdminCreateInput>, caller = MAIN) =>
+    const create = (input: Partial<BotAdmin.BotAdminCreateInput>, caller = MAIN, byUser = true) =>
       Effect.flatMap(admin, (service) =>
-        service.create(caller, { name: "New", job: "Job.", template: "light", ...input }, false),
+        service.create(caller, { name: "New", job: "Job.", template: "light", ...input }, byUser),
       );
     const other = ThreadId.make("other");
     assert.match(yield* run(failure(create({}, other))), /Only the main bot/);
+    assert.match(yield* run(failure(create({}, MAIN, false))), /ask them to confirm/);
+    assert.deepEqual(world.created, []);
     // Of Main's wakes only the one that goes on with the user's request after a sign-in may.
     for (const [taskId, botThreadId, allowed] of [
       ["accounts:user:1", MAIN, true],
@@ -242,7 +244,7 @@ it.effect("updates only what is given, by the bot's name", () => {
         },
         true,
       );
-      yield* service.update(MAIN, { bot: "digest", job: "New job.", icon: "newspaper" }, false);
+      yield* service.update(MAIN, { bot: "digest", job: "New job.", icon: "newspaper" }, true);
       yield* service.update(
         MAIN,
         {
@@ -256,7 +258,7 @@ it.effect("updates only what is given, by the bot's name", () => {
             },
           ],
         },
-        false,
+        true,
       );
       yield* service.update(
         MAIN,
@@ -264,7 +266,7 @@ it.effect("updates only what is given, by the bot's name", () => {
           bot: "Digest",
           model: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
         },
-        false,
+        true,
       );
       const [kept, lead, sonnet] = world.updated;
       assert.deepEqual(
@@ -287,15 +289,17 @@ it.effect("updates only what is given, by the bot's name", () => {
         world.tasks.map((task) => [task.title, task.prompt]),
         [["morning", "Send it."]],
       );
-      assert.deepEqual(world.byUser, [true, false]);
+      assert.deepEqual(world.byUser, [true, true]);
       assert.match(
-        yield* failure(
-          service.update(MAIN, { bot: "Digest", removeSchedules: ["Evening"] }, false),
-        ),
+        yield* failure(service.update(MAIN, { bot: "Digest", removeSchedules: ["Evening"] }, true)),
         /no schedule "Evening"/,
       );
       assert.match(
-        yield* failure(service.update(MAIN, { bot: "Ghost", job: "x" }, false)),
+        yield* failure(service.update(MAIN, { bot: "Digest", job: "Steered." }, false)),
+        /ask them to confirm/,
+      );
+      assert.match(
+        yield* failure(service.update(MAIN, { bot: "Ghost", job: "x" }, true)),
         /No bot named Ghost\. Bots: Digest/,
       );
     }),
@@ -325,16 +329,16 @@ it.effect("a template save moves an older Opus to the current one and keeps its 
   return run(
     Effect.gen(function* () {
       const service = yield* admin;
-      yield* service.update(MAIN, { bot: "Deep", job: "Films." }, false);
-      yield* service.update(MAIN, { bot: "Deep", template: "opus" }, false);
-      yield* service.update(MAIN, { bot: "Deep", template: "lead" }, false);
+      yield* service.update(MAIN, { bot: "Deep", job: "Films." }, true);
+      yield* service.update(MAIN, { bot: "Deep", template: "opus" }, true);
+      yield* service.update(MAIN, { bot: "Deep", template: "lead" }, true);
       yield* service.update(
         MAIN,
         {
           bot: "Deep",
           model: { instanceId: "claudeAgent", model: "claude-sonnet-5-5" },
         },
-        false,
+        true,
       );
       const [edited, saved, lead, sonnet] = world.updated;
       const current = { ...opus, model: "claude-opus-5-6" };

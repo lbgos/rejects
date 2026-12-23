@@ -57,6 +57,13 @@ A service installed before `T3CODE_LAN` existed keeps listening on the local
 network. `rejects status` says so, and `rejects up --no-lan` turns it off. Any
 `T3CODE_HOST` value replaces this setting.
 
+## Sign in on this machine
+
+A service that answers only on this machine signs in a browser there by itself until you add
+your first bot. Bots run on the same machine, so from then on a new browser needs a link:
+run `rejects pair` and open the link it prints. Browsers that are already signed in stay
+signed in.
+
 ## Configure the service environment
 
 Put custom environment variables in `service.env` under the service's T3 home

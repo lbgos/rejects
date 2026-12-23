@@ -33,6 +33,7 @@ import {
   layer as modelProxyLayer,
   sandboxClaudeSettings,
 } from "./BotModelProxy.ts";
+import { SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
 import { BotStore } from "./BotStore.ts";
 import { slugFor } from "./computer.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -42,6 +43,7 @@ import {
   bwrapArgs,
   enterCgroup,
   fingerprint,
+  type HiddenPaths,
   hostPathOf,
   installRoot,
   isSharedEntry,
@@ -61,6 +63,9 @@ import {
   sandboxCgroupProcs,
   SandboxSettings,
   sandboxedDriverReason,
+  SECRET_SETTINGS,
+  secretPathsIn,
+  secretPathsInEnv,
   shQuote,
 } from "./sandbox.ts";
 
@@ -116,6 +121,11 @@ export class BotSandbox extends Context.Service<
      * in its reply. Only its home, work dir and attachments view map; undefined otherwise.
      */
     readonly filePath: (threadId: string, path: string) => Effect.Effect<string | undefined>;
+    /**
+     * `filePath` for reads the server does for a bot: the real file, only when it lies in the bot's
+     * own home, work dir or attachments view, also where this machine has no sandbox.
+     */
+    readonly ownFile: (threadId: string, path: string) => Effect.Effect<string | undefined>;
     /** Files of other chats stay out. */
     readonly stageAttachments: (
       threadId: string,
@@ -324,6 +334,56 @@ const make = Effect.gen(function* () {
     if (paths === undefined) return slug;
     const { own } = yield* networkFor(slug, paths);
     return own.length === 0 ? slug : `${slug}+${fingerprint(own.join(" "))}`;
+  });
+
+  /**
+   * The system directories are mounted whole, so whatever secret this server knows a path for is
+   * taken out again: the files its environment and settings name, its own state, and its and its
+   * providers' homes. Read per launch, as those settings are.
+   */
+  const hiddenPaths: Effect.Effect<HiddenPaths> = Effect.gen(function* () {
+    const named = [
+      secretPathsInEnv(hostEnvironment),
+      ...(yield* Effect.forEach(SECRET_SETTINGS, (name) =>
+        fs.readFileString(path.join(config.stateDir, name)).pipe(
+          Effect.flatMap(decodeJson),
+          Effect.map(secretPathsIn),
+          Effect.orElseSucceed(() => secretPathsIn(undefined)),
+        ),
+      )),
+    ];
+    const resolved = Effect.fnUntraced(function* (
+      paths: ReadonlyArray<string>,
+      directory: boolean,
+    ) {
+      const found = new Set<string>();
+      for (const candidate of new Set(paths.map((entry) => path.resolve(entry)))) {
+        const real = yield* realPath(candidate);
+        if (real._tag === "None") continue;
+        const info = yield* fs.stat(real.value).pipe(Effect.option);
+        if (info._tag === "Some" && (info.value.type === "Directory") === directory)
+          found.add(real.value);
+      }
+      return [...found];
+    });
+    const files = yield* resolved(
+      [path.join(config.baseDir, SERVICE_ENV_FILE), ...named.flatMap((entry) => entry.files)],
+      false,
+    );
+    const directories = yield* resolved(
+      [config.stateDir, ...named.flatMap((entry) => entry.homes)],
+      true,
+    );
+    // `/lib/x` is a second mount of `/usr/lib/x` where `/lib` links into `/usr`.
+    const aliases = yield* Effect.filter(
+      files.flatMap((file) => (file.startsWith("/usr/") ? [file.slice("/usr".length)] : [])),
+      (alias) => Effect.map(realPath(alias), Option.contains(`/usr${alias}`)),
+    );
+    return {
+      // A service account's home can be `/usr/sbin`; only these two hold installs' own data.
+      directories: directories.filter((dir) => /^\/(etc|opt)\/./.test(dir)),
+      files: [...files, ...aliases],
+    };
   });
 
   const sshFor = (slug: string) => {
@@ -634,6 +694,7 @@ const make = Effect.gen(function* () {
     const network = yield* networkFor(slug, ready);
     const sandboxArgs = bwrapArgs({
       ...layout,
+      hidden: yield* hiddenPaths,
       readOnly,
       ssh: yield* sshFor(slug),
       environment: {
@@ -685,6 +746,23 @@ const make = Effect.gen(function* () {
       // Main gets no attachments view, and older chats name real host files under these roots.
       return (yield* fs.exists(host).pipe(Effect.orElseSucceed(() => false))) ? host : undefined;
     }),
+    ownFile: Effect.fn("BotSandbox.ownFile")(function* (threadId, target) {
+      const slug = yield* botSlug(threadId);
+      if (slug === undefined) return undefined;
+      const layout = { ...baseLayout(slug, threadId, hostEnvironment), readOnly: [] };
+      const roots = [layout.homeSource, layout.workspace.source, layout.attachments.source];
+      const requested = path.resolve(target);
+      const real = yield* realPath(
+        roots.some((root) => isWithin(root, requested)) ? requested : hostPathOf(layout, requested),
+      );
+      if (real._tag === "None") return undefined;
+      // The bot may plant links in its own folders, so the resolved file decides.
+      for (const root of roots) {
+        const realRoot = yield* realPath(root);
+        if (realRoot._tag === "Some" && isWithin(realRoot.value, real.value)) return real.value;
+      }
+      return undefined;
+    }),
     stageAttachments,
     shell: Effect.fn("BotSandbox.shell")(function* (botThreadId) {
       const ready = yield* probe;
@@ -695,6 +773,7 @@ const make = Effect.gen(function* () {
       return enterCgroup(network.procs, ready.bwrap, [
         ...bwrapArgs({
           ...base,
+          hidden: yield* hiddenPaths,
           readOnly: [],
           ssh: yield* sshFor(slug),
           environment: { ...toolEnvironment, ...network.environment },
@@ -706,9 +785,12 @@ const make = Effect.gen(function* () {
     media: Effect.fn("BotSandbox.media")(function* (workDir, binaries) {
       const ready = yield* probe;
       if ("reason" in ready) return ready.reason;
+      // The downloader parses files from the web and reaches this server's port too.
+      const closed = yield* store.closeLocalSignIn.pipe(Effect.option);
+      if (closed._tag === "None") return "The server could not save its state.";
       const network = yield* networkFor(MEDIA_SLUG, ready);
       return enterCgroup(network.procs, ready.bwrap, [
-        ...bwrapArgs(mediaLayout(workDir, binaries)),
+        ...bwrapArgs({ ...mediaLayout(workDir, binaries), hidden: yield* hiddenPaths }),
         "--",
       ]);
     }),
@@ -728,6 +810,7 @@ const make = Effect.gen(function* () {
         binds: [],
         readOnly: [],
         system: ["/sys"],
+        hidden: yield* hiddenPaths,
         environment: toolEnvironment,
       });
       // Playwright appends Chromium's flags and talks CDP over fds 3 and 4, which bwrap keeps.

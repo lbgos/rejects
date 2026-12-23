@@ -123,7 +123,7 @@ Once a release is published on [GitHub Releases](https://github.com/lbgos/reject
 
 Installed server data defaults to `~/.rejects`. Conversations and SQLite state live in `~/.rejects/userdata`, next to `bots.json`, bot workspaces, secrets and the optional `camofox.json`, `cortex-mcp.json` and `bot-sandbox.json`. `--base-dir` or `T3CODE_HOME` selects another directory. Back up the data directory to keep your bots and chats.
 
-A loopback-bound server signs in local browsers automatically. To use a phone or another browser, bind the server to a reachable interface and mint a one-time pairing link:
+A loopback-bound server signs in local browsers automatically until you add your first bot; after that, open a link from the `pair` command below. To use a phone or a browser on another machine, bind the server to a reachable interface and mint a one-time pairing link:
 
 ```sh
 node apps/server/dist/bin.mjs serve --host 0.0.0.0

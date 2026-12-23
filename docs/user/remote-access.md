@@ -219,7 +219,13 @@ then set these in `service.env`:
 ```dotenv
 T3CODE_TRUSTED_PROXY_SECRET_FILE=/path/to/proxy-secret
 T3CODE_TRUSTED_PROXY_USERS=alice
+T3CODE_TRUSTED_PROXY_SIGN_IN_URL=https://auth.example.com
 ```
+
+If the proxy runs on the same machine as the server and connects over `127.0.0.1` or
+`::1`, also set `T3CODE_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128`. Without it the server
+refuses the proxy's headers from there, because bots on this machine reach it the same way,
+and says so when it starts.
 
 Configure the proxy to send the secret in `X-Proxy-Secret` and the signed-in user
 in `Remote-User` (change the name with `T3CODE_TRUSTED_PROXY_USER_HEADER`), both
@@ -228,6 +234,9 @@ user gets a full browser session, as if paired; any other request is handled as
 usual. The server removes both headers before handling the request. Leave
 `T3CODE_TRUSTED_PROXY_USERS` empty to accept any user the proxy names, and set
 `T3CODE_TRUSTED_PROXY_CIDRS` to also limit which addresses may present the secret.
+`T3CODE_TRUSTED_PROXY_SIGN_IN_URL` is the full address of the proxy's sign-in page; a bot
+cannot get an account there. That covers accounts only: never sign in to this app on a
+bot's screen, and never give a bot that password.
 Sessions made this way show in Settings like any other and can be revoked; the
 next request through the proxy gets a new one.
 
