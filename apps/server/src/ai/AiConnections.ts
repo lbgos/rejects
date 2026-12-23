@@ -1405,17 +1405,19 @@ const make = Effect.gen(function* () {
     "AiConnections.privateTarget",
   )(function* (connectionId) {
     const { source, record } = yield* find(connectionId, true);
-    if (source.address === undefined || !source.keyAllowed)
-      return yield* new AiError({ code: "model_down", subject: nameOf(source) });
+    // Before the key: at another address it is held back too, and that is not why this is refused.
+    if (statementOf(record, source.address?.server) !== true)
+      return yield* new AiError({ code: "not_local" });
+    const down = new AiError({ code: "model_down", subject: nameOf(source) });
+    if (source.address === undefined || !source.keyAllowed) return yield* down;
     const { address } = source;
-    const { found } = yield* serverFor(source);
+    const { found } = yield* serverFor(source).pipe(Effect.mapError(() => down));
     const [ip] = found.addresses;
-    if (ip === undefined)
-      return yield* new AiError({ code: "model_down", subject: nameOf(source) });
+    if (ip === undefined) return yield* down;
     if (isInsecure(address, found)) return yield* new AiError({ code: "address_insecure" });
     const url = new URL(address.base);
     const scheme = url.protocol === "https:" ? "https" : "http";
-    const local = statementOf(record, address.server) === true && !found.public;
+    const local = !found.public;
     const edits = editsOf(source, record);
     return {
       connectionId,

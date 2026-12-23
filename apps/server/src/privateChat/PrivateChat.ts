@@ -73,7 +73,7 @@ export class PrivateChatError extends Schema.TaggedError<PrivateChatError>()("Pr
   }
 }
 const refuse = (code: PrivateChatError["code"]) => new PrivateChatError({ code });
-const isDown = ({ connectionName }: PrivateTarget) =>
+const isDown = ({ connectionName }: Pick<PrivateTarget, "connectionName">) =>
   new PrivateChatError({ code: "local_down", connectionName });
 
 export class PrivateChat extends Context.Service<
@@ -276,8 +276,7 @@ const make = Effect.gen(function* () {
       ),
     );
   const eraseAll = eraseWhere(() => Effect.succeed(true));
-  const isChanged = ({ target }: Chat) =>
-    privateModel.stillHolds(target).pipe(Effect.map((holds) => !holds));
+  const isChanged = ({ target }: Chat) => target.stillHolds.pipe(Effect.map((holds) => !holds));
 
   const expire = (chat: Chat): Effect.Effect<void> =>
     Clock.currentTimeMillis.pipe(
@@ -299,7 +298,11 @@ const make = Effect.gen(function* () {
     });
 
   const start = Effect.fnUntraced(function* (onListed: (chat: Chat) => void) {
-    const target = yield* privateModel.chosen;
+    const target = yield* privateModel.chosen.pipe(
+      Effect.mapError(({ reason, connectionName }) =>
+        reason === "down" ? isDown({ connectionName }) : refuse("not_local"),
+      ),
+    );
     if (target === undefined) return yield* refuse("private_not_set");
     if (!target.local || !isPrivateAddress(target.address)) return yield* refuse("not_local");
     if (chats.size + opening >= CHATS_MAX) return yield* refuse("busy");

@@ -2,6 +2,7 @@ import * as AiConnections from "./ai/AiConnections.ts";
 import * as AiHttp from "./ai/http.ts";
 import * as AiPresets from "./ai/AiPresets.ts";
 import * as AiStore from "./ai/AiStore.ts";
+import * as AiPrivateModel from "./ai/privateModel.ts";
 import * as KeyServers from "./ai/KeyServers.ts";
 import * as BotHttp from "./bots/http.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -1524,7 +1525,7 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
-      Layer.provide(PrivateChat.layer),
+      Layer.provide(PrivateChat.layer.pipe(Layer.provide(AiPrivateModel.layer))),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
       Layer.provideMerge(

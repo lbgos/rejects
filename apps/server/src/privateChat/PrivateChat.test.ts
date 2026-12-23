@@ -26,7 +26,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { BotsOffError, BotSwitch } from "../bots/BotSwitch.ts";
 import { layer as routes } from "./http.ts";
 import * as PrivateChat from "./PrivateChat.ts";
-import { PrivateModel, type PrivateTarget } from "./PrivateModel.ts";
+import { PrivateModel, type PrivateTarget, PrivateTargetError } from "./PrivateModel.ts";
 
 const MODEL = "oak-27b";
 const OTHER_MODEL = "birch-7b";
@@ -113,9 +113,18 @@ const makeModelServer = Effect.gen(function* () {
   };
 });
 
+interface State {
+  chosen: PrivateTarget | undefined;
+  unreachable: PrivateTargetError["reason"] | undefined;
+  holds: boolean;
+  /** What the check of the connection waits for. */
+  checking: Effect.Effect<unknown>;
+  on: boolean;
+}
+
 const setup = Effect.fnUntraced(function* (overrides: Partial<PrivateTarget> = {}) {
   const model = yield* makeModelServer;
-  const state = {
+  const state: State = {
     chosen: {
       connectionId: "workshop",
       connectionName: "Workshop",
@@ -132,11 +141,12 @@ const setup = Effect.fnUntraced(function* (overrides: Partial<PrivateTarget> = {
       key: undefined,
       sampling: { temperature: 0.2 },
       reasoningEffort: undefined,
+      stillHolds: Effect.suspend(() => state.checking).pipe(Effect.map(() => state.holds)),
       ...overrides,
-    } as PrivateTarget | undefined,
+    },
+    unreachable: undefined,
     holds: true,
-    /** What the check of the connection waits for. */
-    checking: Effect.void as Effect.Effect<unknown>,
+    checking: Effect.void,
     on: true,
   };
   const changes = yield* Queue.unbounded<void>();
@@ -148,10 +158,13 @@ const setup = Effect.fnUntraced(function* (overrides: Partial<PrivateTarget> = {
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(PrivateModel, {
-          offered: true,
-          chosen: Effect.sync(() => state.chosen),
-          stillHolds: () =>
-            Effect.suspend(() => state.checking).pipe(Effect.map(() => state.holds)),
+          chosen: Effect.suspend(() =>
+            state.unreachable === undefined
+              ? Effect.succeed(state.chosen)
+              : Effect.fail(
+                  new PrivateTargetError({ reason: state.unreachable, connectionName: "Workshop" }),
+                ),
+          ),
           speakLocal: Effect.succeed(true),
           changes: Stream.fromQueue(changes),
         }),
@@ -381,6 +394,18 @@ describe("PrivateChat", () => {
         yield* post("open", {}),
         refused(503, "local_down", "Workshop is not answering."),
       );
+      state.chosen = target;
+      state.unreachable = "not_local";
+      assert.deepEqual(
+        yield* post("open", {}),
+        refused(409, "not_local", "Choose a model on your own hardware."),
+      );
+      state.unreachable = "down";
+      assert.deepEqual(
+        yield* post("open", {}),
+        refused(503, "local_down", "Workshop is not answering."),
+      );
+      state.unreachable = undefined;
       state.chosen = undefined;
       assert.deepEqual(
         yield* post("open", {}),

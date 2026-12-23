@@ -420,6 +420,12 @@ describe("AiConnections", () => {
       assert.strictEqual(yield* target.stillHolds, false);
       const { key } = yield* ai.privateTarget("shed");
       assert.strictEqual(key && Redacted.value(key), OTHER_KEY);
+      names["shed.example"] = [];
+      assert.strictEqual(yield* codeOf(ai.privateTarget("shed")), "model_down");
+      names["shed.example"] = ["127.0.0.1"];
+      yield* save({ id: "shed", kind: "server", name: "Shed", ownHardware: false });
+      assert.strictEqual(yield* codeOf(ai.privateTarget("shed")), "not_local");
+      yield* save({ id: "shed", kind: "server", name: "Shed", ownHardware: true });
       assert.strictEqual(
         yield* codeOf(chat.execute(HttpClientRequest.get("/v1/models"))),
         "unknown_item",
