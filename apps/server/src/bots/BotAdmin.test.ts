@@ -90,8 +90,9 @@ const setup = (providers: ReadonlyArray<ServerProvider> = PROD) => {
               world.bots.push(bot);
               return bot;
             }),
-          update: ({ threadId, ...input }) =>
+          update: ({ threadId, modelSelection, ...rest }) =>
             Effect.sync(() => {
+              const input = { ...rest, modelSelection: modelSelection! };
               world.updated.push(input);
               const bot = record(input, threadId);
               world.bots = world.bots.map((b) => (b.threadId === threadId ? bot : b));

@@ -12,6 +12,10 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+import { AiConnections } from "../ai/AiConnections.ts";
+import { AiPresets, layer as layerPresets } from "../ai/AiPresets.ts";
+import * as AiStore from "../ai/AiStore.ts";
 import * as Config from "../config.ts";
 import * as Launch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
@@ -33,10 +37,24 @@ const provider = {
   models: [{ slug: "claude-sonnet-5-5", isCustom: false }],
 } as unknown as ServerProvider;
 
+/** What the presets choose from: more than the provider list above has. */
+const layerConnections = Layer.mock(AiConnections)({
+  state: Effect.succeed({
+    connections: [{ id: "claudeAgent", name: "Claude", uses: ["bots"] }],
+  } as never),
+  models: () =>
+    Effect.succeed({
+      models: ["claude-sonnet-5-5", "claude-opus-5-6"].map((id) => ({ id, name: id, efforts: [] })),
+      families: [],
+    }),
+});
+
 const setup = () => {
   const dispatched: Array<OrchestrationV2ServerCommand> = [];
   const launched: Array<ThreadId | undefined> = [];
   const layer = Service.layer.pipe(
+    Layer.provideMerge(layerPresets),
+    Layer.provide(layerConnections),
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(Memory.BotMemoryStore)({}),
@@ -56,8 +74,13 @@ const setup = () => {
               dispatched.push(command);
               return {} as never;
             }),
+          getThreadShell: () => Effect.succeed({ activeRunId: null } as never),
+          streamDomainEvents: Stream.empty,
         }),
-        Layer.mock(Providers.ProviderRegistry)({ getProviders: Effect.succeed([provider]) }),
+        Layer.mock(Providers.ProviderRegistry)({
+          getProviders: Effect.succeed([provider]),
+          streamChanges: Stream.empty,
+        }),
         Layer.mock(Tasks.ScheduledTaskService)({
           list: () => Effect.succeed({ tasks: [] } as never),
           upsert: () => Effect.succeed({} as never),
@@ -67,7 +90,7 @@ const setup = () => {
         Layer.mock(TextGeneration.TextGeneration)({}),
       ),
     ),
-    Layer.provideMerge(Store.layer),
+    Layer.provideMerge(Layer.merge(Store.layer, AiStore.layer)),
     Layer.provideMerge(Config.layerTest(process.cwd(), { prefix: "bot-service-" })),
     Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
   );
@@ -109,3 +132,32 @@ it.effect("create ignores extra arguments and creates a new user bot", () => {
     assert.notStrictEqual((yield* store.get(STEWARD_THREAD_ID))?.name, "Research");
   }).pipe(Effect.provide(layer));
 });
+
+it.effect("an edit without a model leaves the bot on its preset, on the model that has now", () =>
+  Effect.gen(function* () {
+    const service = yield* Service.BotService;
+    const presets = yield* AiPresets;
+    const revision = Effect.map((yield* AiStore.AiStore).file, (file) => file.revision);
+    const { threadId } = yield* service.create(input);
+    const smart = (model: string) =>
+      Effect.flatMap(revision, (current) =>
+        presets.save({
+          revision: current,
+          ...(model === "claude-opus-5-6" ? { id: "smart" } : {}),
+          name: "Smart",
+          choice: { connectionId: "claudeAgent", model },
+          fallbackId: null,
+        }),
+      );
+    yield* smart("claude-sonnet-5-5");
+    yield* presets.setBotModel({ revision: yield* revision, threadId, presetId: "smart" });
+    yield* smart("claude-opus-5-6");
+
+    const { modelSelection: _model, ...words } = input;
+    const saved = yield* service.update({ ...words, threadId, name: "Library" });
+
+    assert.strictEqual(saved.name, "Library");
+    assert.strictEqual(saved.modelSelection.model, "claude-opus-5-6");
+    assert.deepStrictEqual((yield* presets.of(threadId))?.bots, [threadId]);
+  }).pipe(Effect.provide(setup().layer)),
+);

@@ -128,6 +128,13 @@ export const BotInput = Schema.Struct({
   ),
 });
 export type BotInput = typeof BotInput.Type;
+/** Without `modelSelection` the bot keeps its models as they are, on its preset or its own. */
+export const BotUpdateInput = Schema.Struct({
+  ...BotInput.fields,
+  threadId: ThreadId,
+  modelSelection: Schema.optional(ModelSelection),
+});
+export type BotUpdateInput = typeof BotUpdateInput.Type;
 export const MEMORY_NOTE_MAX_LENGTH = 500;
 export const MemoryNoteText = Schema.String.check(
   Schema.isMinLength(1),
@@ -634,7 +641,7 @@ export const BOTS_ENDPOINTS = {
   },
   update: {
     path: "/api/bots/update",
-    payload: Schema.Struct({ threadId: ThreadId, ...BotInput.fields }),
+    payload: BotUpdateInput,
     success: BotRecord,
     scope: AuthOrchestrationOperateScope,
   },

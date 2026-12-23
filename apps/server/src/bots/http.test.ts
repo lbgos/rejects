@@ -143,7 +143,6 @@ describe("Local network access", () => {
       ...grant,
       name: "Homelab",
       persona: "Watch the homelab.",
-      modelSelection: { instanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash" },
       dailyTokenCap: 1000,
     });
     expect(update.status).toBe(200);
