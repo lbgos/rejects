@@ -159,6 +159,13 @@ const catalogEntry = (catalog: ReadonlyArray<ProviderCatalogModel>, id: string) 
   );
 };
 
+/** Whether the catalog lists `candidate` before `current`. For a model it doesn't know, nobody can say. */
+export const isNewerIn =
+  (catalog: ReadonlyArray<ProviderCatalogModel>) => (candidate: string, current: string) => {
+    const [next, now] = [candidate, current].map((id) => catalogEntry(catalog, id));
+    return next !== undefined && now !== undefined && catalog.indexOf(next) < catalog.indexOf(now);
+  };
+
 const effortsOf = (capabilities: ProviderCatalogModel["capabilities"]) => {
   const effort = capabilities?.optionDescriptors?.find(({ id }) => id === "effort");
   if (effort?.type !== "select") return [];

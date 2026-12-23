@@ -30,6 +30,7 @@ import * as Providers from "../provider/ProviderRegistry.ts";
 import { AiConnections } from "./AiConnections.ts";
 import { AiPresets, layer as layerPresets } from "./AiPresets.ts";
 import * as AiStore from "./AiStore.ts";
+import { isNewerIn } from "./modelApi.ts";
 
 const run = (connectionId: string, model: string, effort?: string): ModelSelection => ({
   instanceId: ProviderInstanceId.make(connectionId),
@@ -147,6 +148,14 @@ const start = (world: World) => {
         complete: refuse,
         open: refuse,
         privateTarget: refuse,
+        isNewer: () =>
+          Effect.succeed(
+            isNewerIn([
+              { slug: opus("5.7").id },
+              { slug: opus("5.6").id },
+              { slug: opus("5.5").id },
+            ]),
+          ),
         changes: Stream.fromQueue(world.changes),
       });
     }),
@@ -595,7 +604,7 @@ describe("AiPresets", () => {
     }).pipe(Effect.scoped, Effect.provide(layerFiles())),
   );
 
-  it.effect("Latest follows a new model once the connection offers it; a pinned one stays", () =>
+  it.effect("Latest only moves on to a newer model that is on offer; a pinned one stays", () =>
     Effect.gen(function* () {
       yield* seedFixture;
       const world = yield* makeWorld;
@@ -624,6 +633,22 @@ describe("AiPresets", () => {
         presets.map(({ modelName }) => modelName),
         ["Opus 5.7", "Haiku 5.5", "Oak 27B", "Oak 8B"],
       );
+
+      // The newest is off the list for a while and comes back: nobody moves.
+      yield* Queue.clear(world.asked);
+      const both = { ...anthropic };
+      for (const list of [
+        { models: [opus("5.5"), opus("5.6")], families: [latestOpus("5.6")] },
+        both,
+      ]) {
+        Object.assign(anthropic, list);
+        for (const _announced of [1, 2]) {
+          yield* Queue.offer(world.changes, undefined);
+          yield* Queue.take(world.asked);
+        }
+        assert.strictEqual(yield* Queue.size(world.moved), 0);
+        assert.strictEqual((yield* engine.file).presets[0]?.modelName, "Opus 5.7");
+      }
     }).pipe(Effect.scoped, Effect.provide(layerFiles())),
   );
 

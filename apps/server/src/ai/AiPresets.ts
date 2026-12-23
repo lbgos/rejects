@@ -283,10 +283,17 @@ const newPresetId = (file: AiFile, name: string) =>
     "-",
   );
 
-/** What the models can say about a choice now. A choice they can't answer stays as it was. */
+interface Offer extends AiModels {
+  readonly isNewer: (candidate: string, current: string) => boolean;
+}
+
+/**
+ * What the models can say about a choice now. A choice they can't answer stays as it was, and
+ * "Latest" stays too while its model is missing from the list: an older one is never the latest.
+ */
 const followed = <T extends Pick<StoredPreset, "choice" | "modelName" | "selection">>(
   entry: T,
-  offers: ReadonlyMap<string, AiModels>,
+  offers: ReadonlyMap<string, Offer>,
   providers: ReadonlyArray<ServerProvider>,
   moved: (entry: T, resolved: ResolvedChoice) => T,
 ): T => {
@@ -294,7 +301,9 @@ const followed = <T extends Pick<StoredPreset, "choice" | "modelName" | "selecti
   const resolved = offer && resolveChoice(entry.choice, offer, providers);
   if (!resolved) return entry;
   if (entry.choice.family !== undefined && resolved.modelId !== entry.selection.model)
-    return moved({ ...entry, choice: resolved.choice, modelName: resolved.modelName }, resolved);
+    return offer.isNewer(resolved.modelId, entry.selection.model)
+      ? moved({ ...entry, choice: resolved.choice, modelName: resolved.modelName }, resolved)
+      : entry;
   return resolved.modelName === entry.modelName
     ? entry
     : { ...entry, modelName: resolved.modelName };
@@ -567,12 +576,15 @@ const make = Effect.gen(function* () {
     const used = new Set(
       [...file.presets, ...file.ownModel].map((entry) => entry.choice.connectionId),
     );
-    const offers = new Map<string, AiModels>();
+    const offers = new Map<string, Offer>();
     yield* Effect.forEach(
       used,
       (connectionId) =>
-        connections.models({ connectionId, job: "bots" }).pipe(
-          Effect.map((offer) => offers.set(connectionId, offer)),
+        Effect.all([
+          connections.models({ connectionId, job: "bots" }),
+          connections.isNewer(connectionId),
+        ]).pipe(
+          Effect.map(([offer, isNewer]) => offers.set(connectionId, { ...offer, isNewer })),
           Effect.ignore,
         ),
       { concurrency: "unbounded", discard: true },

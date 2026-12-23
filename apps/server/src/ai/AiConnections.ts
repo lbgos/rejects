@@ -65,6 +65,7 @@ import {
   answer,
   describeModels,
   familiesOf,
+  isNewerIn,
   listModels,
   type ModelServer,
   offeredJobs,
@@ -148,6 +149,10 @@ export class AiConnections extends Context.Service<
     ) => Effect.Effect<AiReach, AiError>;
     /** Only for private chat, which connects from a place of its own. Others use `open`. */
     readonly privateTarget: (connectionId: string) => Effect.Effect<AiPrivateTarget, AiError>;
+    /** Tells which of two models on this connection is the newer one. */
+    readonly isNewer: (
+      connectionId: string,
+    ) => Effect.Effect<(candidate: string, current: string) => boolean>;
     /** After a connection, its models or its families may have changed. */
     readonly changes: Stream.Stream<void>;
   }
@@ -721,11 +726,20 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const driverOf = (source: AiSource | undefined, snapshot: ServerProvider | undefined) =>
+    snapshot?.driver ?? (source?.backing === "codex" ? CODEX : CLAUDE);
+
+  const isNewer: AiConnections["Service"]["isNewer"] = Effect.fn("AiConnections.isNewer")(
+    function* (connectionId) {
+      const source = (yield* view()).sources.find(({ id }) => id === connectionId);
+      const snapshot = snapshotOf(yield* providers.getProviders, connectionId);
+      return isNewerIn(yield* catalogOf(driverOf(source, snapshot)));
+    },
+  );
+
   const planModels = Effect.fnUntraced(function* (source: AiSource) {
     const snapshot = snapshotOf(yield* providers.getProviders, source.id);
-    const catalog = yield* catalogOf(
-      snapshot?.driver ?? (source.backing === "codex" ? CODEX : CLAUDE),
-    );
+    const catalog = yield* catalogOf(driverOf(source, snapshot));
     const models = (snapshot?.models ?? []).slice(0, 500).map((model) => {
       const effort = model.capabilities?.optionDescriptors?.find(({ id }) =>
         ["effort", "reasoningEffort"].includes(id),
@@ -1484,6 +1498,7 @@ const make = Effect.gen(function* () {
     complete,
     open,
     privateTarget,
+    isNewer,
     changes,
   });
 });
