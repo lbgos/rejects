@@ -150,7 +150,8 @@ describe("untraced requests", () => {
         Tracer.Tracer,
         Tracer.make({
           span: (options) => {
-            if (options.kind === "server") serverSpans.push(options.name);
+            if (options.kind === "server" || options.name === "typed")
+              serverSpans.push(options.name);
             return new Tracer.NativeSpan(options);
           },
         }),
@@ -164,12 +165,19 @@ describe("untraced requests", () => {
             `${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/*`,
             HttpServerResponse.empty(),
           );
-          yield* router.add("POST", "/api/connections/sheet/*", HttpServerResponse.empty());
+          yield* router.add(
+            "POST",
+            "/api/connections/sheet/*",
+            Effect.withSpan(Effect.succeed(HttpServerResponse.empty()), "typed"),
+          );
           yield* router.add("GET", "/api/environment", HttpServerResponse.empty());
         }),
       );
       const services = yield* Layer.build(
-        HttpRouter.serve(layerRoutes, { disableListenLog: true, disableLogger: true }).pipe(
+        HttpRouter.serve(layerRoutes.pipe(Layer.provide(ServerHttp.layerUntracedSheet)), {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
           ServerHttp.withUntracedRequests,
           Layer.provideMerge(NodeHttpServer.layerTest),
           Layer.provide(layerTracer),

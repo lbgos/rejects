@@ -376,6 +376,8 @@ export type SheetFrame = typeof SheetFrame.Type;
 
 const Ok = Schema.Struct({});
 
+/** Each request there is a few typed letters, so nothing may trace one: a span keeps their time. */
+export const SIGN_IN_SHEET_PATH_PREFIX = "/api/connections/sheet/";
 export const CONNECTIONS_ENDPOINTS = {
   state: {
     path: "/api/connections/state",

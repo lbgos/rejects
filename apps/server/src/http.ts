@@ -3,6 +3,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
+  SIGN_IN_SHEET_PATH_PREFIX,
 } from "@t3tools/contracts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { processSwapReturnPath } from "@t3tools/shared/processSwap";
@@ -387,8 +388,6 @@ export const layerOtlpTracesProxyRoute = HttpRouter.add(
   ),
 );
 
-/** Each request there is a few typed letters, and its trace would keep their time and length. */
-const SIGN_IN_SHEET_ROUTE_PREFIX = "/api/connections/sheet";
 const UNTRACED_REQUEST_PATHS: ReadonlySet<string> = new Set([OTLP_TRACES_PROXY_PATH]);
 
 // HttpRouter.serve builds routes privately; provide the server-wide TracerDisabledWhen to the served layer.
@@ -398,12 +397,23 @@ const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)((
   // Signed URLs carry bearer tokens in the path, so they never reach a trace.
   return (
     UNTRACED_REQUEST_PATHS.has(path) ||
-    path.startsWith(`${SIGN_IN_SHEET_ROUTE_PREFIX}/`) ||
+    path.startsWith(SIGN_IN_SHEET_PATH_PREFIX) ||
     path.startsWith(`${WEBHOOK_ROUTE_PREFIX}/`) ||
     path.startsWith(`${ASSET_ROUTE_PREFIX}/`) ||
     path.startsWith(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`)
   );
 });
+
+/** The switch above drops only a request's own span; here the sign-in check and the calls inside go too. */
+export const layerUntracedSheet = HttpRouter.middleware(
+  (httpEffect) =>
+    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+      request.url.startsWith(SIGN_IN_SHEET_PATH_PREFIX)
+        ? Effect.withTracerEnabled(httpEffect, false)
+        : httpEffect,
+    ),
+  { global: true },
+);
 
 export const withUntracedRequests = Layer.provide(layerUntracedRequests);
 
