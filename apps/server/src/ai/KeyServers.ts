@@ -5,7 +5,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 
@@ -27,19 +30,23 @@ const SECRET = "ai-key-servers";
 export const KeyServers = Context.Reference<{
   /**
    * Whether the key may go to this server. A key seen for the first time is tied to it: that is
-   * a key from before this check, or one just typed into a file.
+   * a key from before this check, or one just typed into a file. An address that can't be read
+   * has no server, and gets no key.
    */
-  readonly allows: (key: string, server: string) => Effect.Effect<boolean>;
+  readonly allows: (key: string, server: string | undefined) => Effect.Effect<boolean>;
   /** The person entered the key for this server. `from` is a server it no longer belongs to. */
   readonly tie: (key: string, server: string, from?: string) => Effect.Effect<void>;
   readonly tiedAt: (key: string, server: string) => Effect.Effect<string | undefined>;
+  /** Speaks when a key was entered for a server it was held back from until then. */
+  readonly ties: Effect.Effect<PubSub.Subscription<void>, never, Scope.Scope>;
   /** Every key and address in the settings has been through `allows` once. */
   readonly imported: Effect.Effect<void>;
 }>("t3/ai/KeyServers", {
   defaultValue: () => ({
-    allows: () => Effect.succeed(true),
+    allows: (_key, server) => Effect.succeed(server !== undefined),
     tie: () => Effect.void,
     tiedAt: () => Effect.undefined,
+    ties: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
     imported: Effect.void,
   }),
 });
@@ -53,6 +60,8 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const secrets = yield* ServerSecretStore.ServerSecretStore;
     const changing = yield* Semaphore.make(1);
+    const ties = yield* Effect.acquireRelease(PubSub.unbounded<void>(), PubSub.shutdown);
+    const warned = new Set<string>();
     let table = yield* secrets.get(SECRET).pipe(
       Effect.flatMap(
         Option.match({
@@ -81,15 +90,33 @@ export const layer = Layer.effect(
       yield* save({ ...table, keys: { ...table.keys, [digest]: { ...servers, [server]: now } } });
     };
     return {
-      allows: Effect.fn("KeyServers.allows")(function* (key: string, server: string) {
+      allows: Effect.fn("KeyServers.allows")(function* (key: string, server: string | undefined) {
         const servers = table.keys[digestOf(key)];
-        if (servers !== undefined && Object.hasOwn(servers, server)) return true;
-        if (table.phase !== "import" && (servers !== undefined || table.phase === "strict"))
-          return false;
-        yield* Effect.gen(() => tie(key, server));
-        return true;
+        if (server !== undefined) {
+          if (servers !== undefined && Object.hasOwn(servers, server)) return true;
+          if (table.phase === "import" || (servers === undefined && table.phase === "normal")) {
+            yield* Effect.gen(() => tie(key, server));
+            return true;
+          }
+        }
+        const refusal = `${digestOf(key)} ${server ?? ""}`;
+        // A silenced read must not use up the one line, nor tell when it happened.
+        if (!warned.has(refusal) && (yield* References.MinimumLogLevel) !== "None") {
+          warned.add(refusal);
+          yield* Effect.logWarning(
+            "A key was entered for another address, so it is not sent. Enter it again for this one.",
+            { server: server ?? "an address that can't be read" },
+          );
+        }
+        return false;
       }, changing.withPermit),
-      tie: Effect.fn("KeyServers.tie")(tie, changing.withPermit),
+      tie: Effect.fn("KeyServers.tie")(function* (key: string, server: string, from?: string) {
+        const isNew = table.keys[digestOf(key)]?.[server] === undefined;
+        yield* Effect.gen(() => tie(key, server, from));
+        warned.delete(`${digestOf(key)} ${server}`);
+        if (isNew) yield* PubSub.publish(ties, undefined);
+      }, changing.withPermit),
+      ties: PubSub.subscribe(ties),
       tiedAt: Effect.fn("KeyServers.tiedAt")(function* (key: string, server: string) {
         return yield* Effect.sync(() => table.keys[digestOf(key)]?.[server]);
       }),

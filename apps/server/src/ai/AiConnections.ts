@@ -79,7 +79,8 @@ import {
   type CodexSignIn,
   startCodexSignIn,
 } from "./signIn.ts";
-import { type AiSource, keyHeaders, NO_KEY, readSources, SERVICE_ADDRESS } from "./sources.ts";
+import { NO_KEY } from "./claudeKeys.ts";
+import { type AiSource, keyHeaders, readSources, SERVICE_ADDRESS } from "./sources.ts";
 
 /** One connection's server, fixed at the address that was checked when it was opened. */
 export interface AiReach {

@@ -1,7 +1,6 @@
 import {
   type AiConnectionKind,
   type AiService,
-  ClaudeSettings,
   isSecretReference,
   type ProviderInstanceConfig,
   resolveProviderInstanceEnabled,
@@ -11,13 +10,17 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import { claudeUpstream } from "../bots/BotModelProxy.ts";
-import { readClaudeSettingsEnv } from "../provider/Drivers/ClaudeSkills.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import { type AiAddress, parseAddress, serverOf } from "./address.ts";
-import { ANTHROPIC_ADDRESS, CLAUDE_KEY_VARIABLES, withKeysOf } from "./claudeKeys.ts";
+import {
+  ANTHROPIC_ADDRESS,
+  CLAUDE_KEY_VARIABLES,
+  claudeConfigOf,
+  claudeRoute,
+  NO_KEY,
+  withKeysOf,
+} from "./claudeKeys.ts";
 import { KeyServers } from "./KeyServers.ts";
 
 export const SERVICE_ADDRESS: Readonly<Record<Exclude<AiService, "custom">, string>> = {
@@ -30,9 +33,6 @@ const serviceAt = (server: string | undefined): AiService => {
     if (server === serverOf(SERVICE_ADDRESS[service])) return service;
   return "custom";
 };
-
-/** Claude Code wants a key even for a server that needs none. */
-export const NO_KEY = "none";
 
 /** A provider instance or text generator, read as a connection. */
 export interface AiSource {
@@ -57,15 +57,6 @@ export interface AiSource {
 
 export type ReadSecret = (reference: SecretReference) => Effect.Effect<string | undefined>;
 
-const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
-
-export const claudeConfigOf = (instance: ProviderInstanceConfig) =>
-  Option.getOrElse(decodeClaudeSettings(instance.config ?? {}), () => ({
-    homePath: "",
-    binaryPath: "claude",
-    customModels: [],
-  }));
-
 const literal = (value: SettingsSecretValue, read: ReadSecret) =>
   isSecretReference(value) ? read(value) : Effect.succeed(value);
 
@@ -86,10 +77,7 @@ const claudeSource = Effect.fn("sources.claudeSource")(function* (
     else own[name] = plain;
   }
   const environment = { ...host, ...own };
-  const home = yield* readClaudeSettingsEnv(claudeConfigOf(instance), undefined, environment);
-  const merged: Record<string, string | undefined> = { ...environment };
-  for (const [name, value] of Object.entries(home))
-    if (typeof value === "string") merged[name] = value;
+  const { effective: merged } = yield* claudeRoute(claudeConfigOf(instance), environment);
   const written = (name: string) => merged[name]?.trim() || undefined;
   const fromServer = (name: string) =>
     written(name) !== undefined && written(name) !== (own[name]?.trim() || undefined);
@@ -174,8 +162,7 @@ export const readSources = Effect.fn("sources.readSources")(function* (
     const service = serviceAt(address?.server);
     const keyUnread = key === undefined && isSecretReference(generator.apiKey);
     const isKeyless = key === undefined && !keyUnread && service === "custom";
-    const keyAllowed =
-      key === undefined || address === undefined || (yield* keys.allows(key, address.server));
+    const keyAllowed = key === undefined || (yield* keys.allows(key, serverOf(generator.baseUrl)));
     sources.push({
       id,
       name: generator.label,

@@ -8,8 +8,7 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { withKeysOf } from "../../ai/claudeKeys.ts";
-import { readClaudeSettingsEnv } from "./ClaudeSkills.ts";
+import { claudeRoute, withKeysOf } from "../../ai/claudeKeys.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
@@ -63,8 +62,6 @@ const CLAUDE_HOST_SESSION_VARIABLES = [
   "CLAUDE_AGENT_SDK_VERSION",
 ];
 
-const KEY_OF_ANOTHER_ADDRESS = "http://key-belongs-to-another-address.invalid";
-
 /**
  * Base env for the Claude processes T3 Code runs, before `makeClaudeEnvironment`.
  * Claude Code reads its entrypoint from the process env, not its settings `env`, so T3 Code applies that override itself.
@@ -83,14 +80,9 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   // an Electron app they start (T3 Code itself, VS Code) would run as Node and exit.
   delete baseEnvironment.ELECTRON_RUN_AS_NODE;
   const merged = yield* mergeProviderInstanceEnvironment(instanceEnvironment, baseEnvironment);
-  const settingsEnv = yield* readClaudeSettingsEnv(config, undefined, merged);
-  const baseUrl = settingsEnv.ANTHROPIC_BASE_URL ?? merged.ANTHROPIC_BASE_URL;
-  const environment: NodeJS.ProcessEnv = { ...(yield* withKeysOf(baseUrl, merged)) };
-  const homeKeys = yield* withKeysOf(baseUrl, settingsEnv);
-  // Claude Code sends the keys in its own settings file itself, so it must not reach this address.
-  if (Object.keys(homeKeys).length < Object.keys(settingsEnv).length)
-    environment.ANTHROPIC_BASE_URL = KEY_OF_ANOTHER_ADDRESS;
-  const settingsEntrypoint = settingsEnv.CLAUDE_CODE_ENTRYPOINT;
+  const { own, baseUrl } = yield* claudeRoute(config, merged);
+  const environment = yield* withKeysOf(baseUrl, merged);
+  const settingsEntrypoint = own.CLAUDE_CODE_ENTRYPOINT;
   return settingsEntrypoint
     ? { ...environment, CLAUDE_CODE_ENTRYPOINT: settingsEntrypoint }
     : environment;

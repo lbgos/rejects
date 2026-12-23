@@ -88,8 +88,7 @@ export const make = Effect.gen(function* () {
     const apiKey = yield* requireSettingsSecret(secrets, config.apiKey).pipe(
       Effect.mapError((cause) => new TextGeneratorRequestError({ detail: cause.message, cause })),
     );
-    const server = serverOf(config.baseUrl);
-    if (!entered && apiKey && (server === undefined || !(yield* keys.allows(apiKey, server)))) {
+    if (!entered && apiKey && !(yield* keys.allows(apiKey, serverOf(config.baseUrl)))) {
       return yield* new TextGeneratorRequestError({
         detail: `The address of ${label} changed. Enter the key again.`,
       });

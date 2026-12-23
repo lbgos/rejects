@@ -197,6 +197,7 @@ import {
   mergeClaudeProcessEnvironment,
   resolveClaudeHomePath,
 } from "../../provider/Drivers/ClaudeHome.ts";
+import { makeClaudeKeyCheck } from "../../ai/claudeKeys.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
   resolveClaudeCatalogContextWindowTokens,
@@ -14538,6 +14539,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       hostEnvironment,
     );
     const claudeEnvironment = yield* makeClaudeEnvironment(config, baseEnvironment);
+    const checkKeys = yield* makeClaudeKeyCheck(config, claudeEnvironment);
     const path = yield* Path.Path;
     const random = yield* SecureRandom.SecureRandom;
     const binaryPath = yield* resolveClaudeSdkExecutablePath(
@@ -14553,7 +14555,14 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       path,
       random,
       idAllocator,
-      queryRunner,
+      queryRunner: {
+        ...queryRunner,
+        open: (query) =>
+          checkKeys.pipe(
+            Effect.mapError((cause) => queryRunnerError(cause, "open")),
+            Effect.andThen(queryRunner.open(query)),
+          ),
+      },
       continuationRequests,
       installationGate,
       ...hooks,

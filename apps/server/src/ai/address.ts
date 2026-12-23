@@ -10,10 +10,13 @@ import * as Layer from "effect/Layer";
 import { HttpClient, HttpClientError, type HttpClientRequest } from "effect/http";
 import { AiError } from "./AiError.ts";
 
-/** Scheme, host and port of an address, with the usual port filled in. */
+/**
+ * Scheme, host and port of an address, with the usual port filled in. It reads what every client
+ * here reads: they all parse with `URL`, which also takes `http:/host` and `http:\\host`.
+ */
 export const serverOf = (address: string): string | undefined => {
-  const url = /^https?:\/\//i.test(address.trim()) ? URL.parse(address.trim()) : null;
-  if (url === null || url.hostname === "") return undefined;
+  const url = URL.parse(address);
+  if (url === null || !/^https?:$/.test(url.protocol) || url.hostname === "") return undefined;
   return `${url.protocol}//${url.hostname}:${url.port || (url.protocol === "https:" ? "443" : "80")}`;
 };
 
@@ -27,7 +30,7 @@ export interface AiAddress {
 export const parseAddress = (address: string): AiAddress | undefined => {
   const server = serverOf(address);
   const url = URL.parse(address.trim());
-  if (server === undefined || url === null) return undefined;
+  if (server === undefined || url === null || !/^\s*https?:\/\//i.test(address)) return undefined;
   if (url.username || url.password || /[?#]/.test(address)) return undefined;
   return {
     base: url.href.replace(/\/+$/, ""),

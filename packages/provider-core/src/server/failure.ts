@@ -116,6 +116,7 @@ function curatedCauseMessages(cause: unknown): {
         case "ClaudeSettingsLaunchArgError":
         case "ClaudeMcpRegistrationTimeoutError":
         case "ClaudeCodeRootRefusalError":
+        case "ClaudeKeyHeldBackError":
         case "ClaudeCodeToolsOffVersionError":
         case "ClaudeCodeToolsOffManagedMcpError":
         case "CursorModelUnavailableError":

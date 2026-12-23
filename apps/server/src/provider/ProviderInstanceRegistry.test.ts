@@ -34,10 +34,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
+import * as KeyServers from "../ai/KeyServers.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -289,6 +291,52 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           Effect.ensuring(Scope.close(parent, Exit.void)),
         );
         expect(closes).toBe(creates);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "builds only the instance a key was held back from again once that key is entered",
+    () =>
+      Effect.gen(function* () {
+        const entered = yield* PubSub.unbounded<void>();
+        let isEntered = false;
+        const created = yield* Queue.unbounded<string>();
+        const driver: typeof CodexDriver = {
+          ...CodexDriver,
+          create: Effect.fn("ProviderInstanceRegistry.test.createWithKey")(function* (
+            input: Parameters<typeof CodexDriver.create>[0],
+          ) {
+            const isAllowed =
+              input.displayName === "No key" ||
+              (yield* (yield* KeyServers.KeyServers).allows("a-key", "http://gate.example:80"));
+            yield* Queue.offer(created, `${input.instanceId} ${isAllowed}`);
+            return yield* CodexDriver.create(input);
+          }),
+        };
+        const entry = {
+          driver: CodexDriver.driverKind,
+          enabled: false,
+          config: makeCodexConfig({}),
+        };
+        const { registry } = yield* makeProviderInstanceRegistry({
+          drivers: [driver],
+          configMap: {
+            [ProviderInstanceId.make("plain")]: { ...entry, displayName: "No key" },
+            [ProviderInstanceId.make("gate")]: entry,
+          },
+        }).pipe(
+          Effect.provideService(KeyServers.KeyServers, {
+            ...KeyServers.KeyServers.defaultValue(),
+            allows: () => Effect.sync(() => isEntered),
+            ties: PubSub.subscribe(entered),
+          }),
+        );
+        const plain = yield* registry.getInstance(ProviderInstanceId.make("plain"));
+        expect((yield* Queue.takeN(created, 2)).toSorted()).toEqual(["gate false", "plain true"]);
+        isEntered = true;
+        yield* PubSub.publish(entered, undefined);
+        expect(yield* Queue.take(created)).toBe("gate true");
+        expect(yield* registry.getInstance(ProviderInstanceId.make("plain"))).toBe(plain);
       }).pipe(Effect.provide(layerTest)),
   );
 

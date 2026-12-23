@@ -1,9 +1,16 @@
-import type { ServerSettings } from "@t3tools/contracts";
+import type { ProviderInstanceConfig, ServerSettings } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { serverOf } from "./address.ts";
-import { ANTHROPIC_ADDRESS, CLAUDE_KEY_VARIABLES } from "./claudeKeys.ts";
+import {
+  CLAUDE_KEY_VARIABLES,
+  claudeConfigOf,
+  claudeRoute,
+  claudeServerOf,
+  NO_KEY,
+} from "./claudeKeys.ts";
 import { KeyServers } from "./KeyServers.ts";
 
 interface KeySlot {
@@ -17,39 +24,50 @@ const RemoteServer = Schema.Struct({ serverUrl: Schema.String, serverPassword: S
 const isRemoteServer = Schema.is(RemoteServer);
 
 const typed = (value: unknown) =>
-  typeof value === "string" && value.trim() && value !== SECRET_REDACTED ? value.trim() : undefined;
+  typeof value === "string" && value.trim() && ![SECRET_REDACTED, NO_KEY].includes(value.trim())
+    ? value.trim()
+    : undefined;
 
-const keySlots = (settings: ServerSettings): ReadonlyArray<KeySlot> => [
-  ...Object.entries(settings.providerInstances).flatMap(([instance, { environment, config }]) => {
-    const address = environment?.find(({ name }) => name === "ANTHROPIC_BASE_URL")?.value;
-    const server = serverOf(typeof address === "string" && address ? address : ANTHROPIC_ADDRESS);
-    return [
-      ...CLAUDE_KEY_VARIABLES.flatMap((name) =>
-        (environment ?? [])
-          .filter((variable) => variable.name === name)
-          .map((variable) => ({
+const claudeSlots = Effect.fnUntraced(function* (
+  instance: string,
+  { environment = [], config }: ProviderInstanceConfig,
+) {
+  const readable: Record<string, string | undefined> = { ...(yield* HostProcess.Environment) };
+  for (const { name, value, valueRedacted } of environment)
+    readable[name] = typeof value === "string" && valueRedacted !== true ? value : undefined;
+  const { baseUrl } = yield* claudeRoute(claudeConfigOf({ config }), readable);
+  const isHidden =
+    baseUrl === undefined && environment.some(({ name }) => name === "ANTHROPIC_BASE_URL");
+  const server = isHidden ? undefined : claudeServerOf(baseUrl);
+  return environment.flatMap(({ name, value, valueRedacted }): ReadonlyArray<KeySlot> =>
+    CLAUDE_KEY_VARIABLES.some((variable) => variable === name)
+      ? [
+          {
             id: `${instance}/${name}`,
             server,
-            key: variable.valueRedacted === true ? undefined : typed(variable.value),
-          })),
-      ),
-      ...(isRemoteServer(config)
-        ? [
-            {
-              id: `${instance}/serverPassword`,
-              server: serverOf(config.serverUrl),
-              key: typed(config.serverPassword),
-            },
-          ]
-        : []),
-    ];
-  }),
-  ...Object.entries(settings.textGenerators).map(([id, { baseUrl, apiKey }]) => ({
-    id: `text/${id}`,
-    server: serverOf(baseUrl),
-    key: typed(apiKey),
-  })),
-];
+            key: valueRedacted === true ? undefined : typed(value),
+          },
+        ]
+      : [],
+  );
+});
+
+const keySlots = Effect.fnUntraced(function* (settings: ServerSettings) {
+  const slots: Array<KeySlot> = [];
+  for (const [id, instance] of Object.entries(settings.providerInstances)) {
+    const { config } = instance;
+    if (instance.driver === "claudeAgent") slots.push(...(yield* claudeSlots(id, instance)));
+    if (isRemoteServer(config))
+      slots.push({
+        id: `${id}/serverPassword`,
+        server: serverOf(config.serverUrl),
+        key: typed(config.serverPassword),
+      });
+  }
+  for (const [id, { baseUrl, apiKey }] of Object.entries(settings.textGenerators))
+    slots.push({ id: `text/${id}`, server: serverOf(baseUrl), key: typed(apiKey) });
+  return slots;
+});
 
 /**
  * Ties each key that a save brings to the address it is saved with. It runs before the key is
@@ -60,8 +78,8 @@ export const tieEnteredKeys = Effect.fn("enteredKeys.tieEnteredKeys")(function* 
   next: ServerSettings,
 ) {
   const keys = yield* KeyServers;
-  const before = new Map(keySlots(current).map((slot) => [slot.id, slot]));
-  const slots = keySlots(next);
+  const before = new Map((yield* keySlots(current)).map((slot) => [slot.id, slot]));
+  const slots = yield* keySlots(next);
   for (const { id, key, server } of slots) {
     const previous = before.get(id);
     // A client sends a variable that is not marked as secret back with every save.
@@ -78,14 +96,11 @@ export const tieEnteredKeys = Effect.fn("enteredKeys.tieEnteredKeys")(function* 
 export const withOwnPassword = Effect.fn("enteredKeys.withOwnPassword")(function* <Config>(
   config: Config,
 ) {
-  if (!isRemoteServer(config)) return config;
+  // Without an address the server runs on this machine, and the password goes nowhere.
+  if (!isRemoteServer(config) || !config.serverUrl.trim()) return config;
   const password = typed(config.serverPassword);
   const server = serverOf(config.serverUrl);
-  if (password === undefined || server === undefined) return config;
-  if (yield* (yield* KeyServers).allows(password, server)) return config;
-  yield* Effect.logWarning(
-    "A server password was entered for another address, so it is not sent. Enter it again.",
-    { server },
-  );
+  if (password === undefined || (yield* (yield* KeyServers).allows(password, server)))
+    return config;
   return { ...config, serverPassword: "" };
 });

@@ -25,7 +25,7 @@ import {
 } from "../provider/Drivers/ClaudeHome.ts";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
 import { AiError } from "./AiError.ts";
-import { claudeConfigOf } from "./sources.ts";
+import { claudeConfigOf } from "./claudeKeys.ts";
 
 const failed = () => new AiError({ code: "sign_in_failed" });
 

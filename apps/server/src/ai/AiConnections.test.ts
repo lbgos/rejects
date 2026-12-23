@@ -31,7 +31,6 @@ import * as BotStore from "../bots/BotStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import { mergeClaudeProcessEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -40,6 +39,7 @@ import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import { HostLookup } from "./address.ts";
 import * as AiConnections from "./AiConnections.ts";
 import * as AiStore from "./AiStore.ts";
+import { makeClaudeKeyCheck } from "./claudeKeys.ts";
 import * as KeyServers from "./KeyServers.ts";
 import { fakeServer } from "./testing.ts";
 
@@ -567,20 +567,20 @@ describe("AiConnections", () => {
         "The address changed. Enter the key again.",
       );
       assert.deepStrictEqual(sentKeys(later), []);
-      // Claude Code sends a key from its own file by itself, so its process gets no address.
+      // Claude Code sends a key from its own file by itself, so it must not start.
       yield* fs.writeFileString(
         homeSettings,
         JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: KEY } }),
       );
-      const environment = yield* mergeClaudeProcessEnvironment(
+      const starting = makeClaudeKeyCheck(
         { homePath: "" },
-        [variable("ANTHROPIC_BASE_URL", `http://127.0.0.1:${later.port}`)],
-        {},
+        { ANTHROPIC_BASE_URL: `http://127.0.0.1:${later.port}` },
       ).pipe(
+        Effect.flatten,
         Effect.provideService(KeyServers.KeyServers, second.keys),
         Effect.provideService(HostProcess.HomeDirectory, stateDir),
       );
-      assert.match(environment.ANTHROPIC_BASE_URL ?? "", /\.invalid$/);
+      assert.strictEqual(yield* codeOf(starting), "ClaudeKeyHeldBackError");
       yield* fs.writeFileString(homeSettings, home(later.port));
       const request = {
         id: "claudeAgent",
