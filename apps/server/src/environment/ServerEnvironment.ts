@@ -311,23 +311,25 @@ export const make = Effect.gen(function* () {
     getDescriptor: Effect.all([
       readAgentActivityPublishingActive(secrets),
       botSwitch.inForce,
-      Option.match(aiStore, {
-        onNone: () => Effect.undefined,
-        onSome: ({ file }) => Effect.map(file, (ai) => ai.revision),
-      }),
+      Option.match(aiStore, { onNone: () => Effect.undefined, onSome: ({ file }) => file }),
     ]).pipe(
-      Effect.map(([agentActivityPublishing, { revision, enabled, changedAt }, aiRevision]) => ({
+      Effect.map(([agentActivityPublishing, { revision, enabled, changedAt }, ai]) => ({
         ...descriptor,
         capabilities: {
           ...descriptor.capabilities,
           agentActivityPublishing,
           superlab: {
             contract: 1,
-            features: ["switch", ...(aiRevision === undefined ? [] : ["ai", "complete"])],
+            features: [
+              "switch",
+              ...(ai === undefined ? [] : ["ai", "complete"]),
+              // True once the presets have taken over the bots, so only where they really run.
+              ...(ai?.presetsImported === true ? ["presets"] : []),
+            ],
             switchRevision: revision,
             switchEnabled: enabled,
             switchChangedAt: changedAt,
-            ...(aiRevision === undefined ? {} : { aiRevision }),
+            ...(ai === undefined ? {} : { aiRevision: ai.revision }),
           },
         },
       })),

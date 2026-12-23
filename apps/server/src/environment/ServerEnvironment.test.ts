@@ -19,6 +19,7 @@ import {
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
   RELAY_URL_SECRET,
 } from "../cloud/config.ts";
+import { AiStore } from "../ai/AiStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 
@@ -295,6 +296,31 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         yield* secrets.set(PUBLISH_AGENT_ACTIVITY_SECRET, encode("false"));
         const disabled = yield* serverEnvironment.getDescriptor;
         expect(disabled.capabilities.agentActivityPublishing).toBe(false);
+
+        for (const presetsImported of [false, true]) {
+          const withStore = yield* Effect.flatMap(
+            ServerEnvironment.ServerEnvironment,
+            (environment) => environment.getDescriptor,
+          ).pipe(
+            Effect.provide(
+              Layer.fresh(ServerEnvironment.layer).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Layer.mock(AiStore)({ file: Effect.succeed({ presetsImported } as never) }),
+                    Layer.succeed(ServerSecretStore.ServerSecretStore, secrets),
+                    ServerConfig.layerTest(process.cwd(), baseDir),
+                  ),
+                ),
+              ),
+            ),
+          );
+          expect(withStore.capabilities.superlab?.features).toEqual([
+            "switch",
+            "ai",
+            "complete",
+            ...(presetsImported ? ["presets"] : []),
+          ]);
+        }
       }).pipe(Effect.provide(layerTest));
     }),
   );
