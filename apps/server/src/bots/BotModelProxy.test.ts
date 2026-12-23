@@ -126,39 +126,41 @@ describe("bot model route", () => {
 });
 
 describe("sandboxClaudeSettings", () => {
-  it("drops every credential the host's settings hold and points the CLI at the route", () => {
-    const host = {
-      env: {
-        ANTHROPIC_BASE_URL: "https://models.example/anthropic/",
-        ANTHROPIC_AUTH_TOKEN: "sk-a",
-        ANTHROPIC_API_KEY: "sk-b",
-        ANTHROPIC_CUSTOM_HEADERS: "x-team-secret: sk-c",
-        AWS_SECRET_ACCESS_KEY: "sk-d",
-        CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000",
-        ANTHROPIC_MODEL: "deepseek-v4.1-flash",
-      },
-      apiKeyHelper: "print-key",
-      awsAuthRefresh: "refresh",
-      otelHeadersHelper: "headers",
-      permissions: { allow: ["Bash(ls:*)"] },
-    };
-    const grant = { url: "http://127.0.0.1:3774/api/bots/model", token: "t3bot-x" };
-    assert.deepEqual(ModelProxy.sandboxClaudeSettings(host, grant), {
-      env: {
-        ANTHROPIC_BASE_URL: grant.url,
-        ANTHROPIC_AUTH_TOKEN: "t3bot-x",
-        CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000",
-        ANTHROPIC_MODEL: "deepseek-v4.1-flash",
-      },
-      permissions: { allow: ["Bash(ls:*)"] },
-    });
-    assert.deepEqual(ModelProxy.claudeUpstream(host, {}), {
-      baseUrl: "https://models.example/anthropic",
-      headers: {
-        "x-team-secret": "sk-c",
-        authorization: "Bearer sk-a",
-        "x-api-key": "sk-b",
-      },
-    });
-  });
+  it.effect("drops every credential the host's settings hold and points the CLI at the route", () =>
+    Effect.gen(function* () {
+      const host = {
+        env: {
+          ANTHROPIC_BASE_URL: "https://models.example/anthropic/",
+          ANTHROPIC_AUTH_TOKEN: "sk-a",
+          ANTHROPIC_API_KEY: "sk-b",
+          ANTHROPIC_CUSTOM_HEADERS: "x-team-secret: sk-c",
+          AWS_SECRET_ACCESS_KEY: "sk-d",
+          CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000",
+          ANTHROPIC_MODEL: "deepseek-v4.1-flash",
+        },
+        apiKeyHelper: "print-key",
+        awsAuthRefresh: "refresh",
+        otelHeadersHelper: "headers",
+        permissions: { allow: ["Bash(ls:*)"] },
+      };
+      const grant = { url: "http://127.0.0.1:3774/api/bots/model", token: "t3bot-x" };
+      assert.deepEqual(ModelProxy.sandboxClaudeSettings(host, grant), {
+        env: {
+          ANTHROPIC_BASE_URL: grant.url,
+          ANTHROPIC_AUTH_TOKEN: "t3bot-x",
+          CLAUDE_CODE_MAX_OUTPUT_TOKENS: "8000",
+          ANTHROPIC_MODEL: "deepseek-v4.1-flash",
+        },
+        permissions: { allow: ["Bash(ls:*)"] },
+      });
+      assert.deepEqual(yield* ModelProxy.claudeUpstream(host, {}), {
+        baseUrl: "https://models.example/anthropic",
+        headers: {
+          "x-team-secret": "sk-c",
+          authorization: "Bearer sk-a",
+          "x-api-key": "sk-b",
+        },
+      });
+    }),
+  );
 });

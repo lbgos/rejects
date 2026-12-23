@@ -149,6 +149,9 @@ Verify the model used in OpenRouter's activity dashboard. For current compatibil
 requirements, use the
 [OpenRouter Claude Code guide](https://openrouter.ai/docs/cookbook/coding-agents/claude-code-integration).
 
+A key belongs to the address it was entered for. If you change `ANTHROPIC_BASE_URL` to another
+host, port or `http`/`https`, enter the key again too; until then Claude Code runs without it.
+
 ## Other routers
 
 A local router uses an ordinary Claude provider instance. Give it a separate

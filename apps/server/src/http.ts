@@ -1,5 +1,6 @@
 import * as Mime from "effect/http/Mime";
 import {
+  AI_ENDPOINTS,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
@@ -387,7 +388,13 @@ export const layerOtlpTracesProxyRoute = HttpRouter.add(
   ),
 );
 
-const UNTRACED_REQUEST_PATHS: ReadonlySet<string> = new Set([OTLP_TRACES_PROXY_PATH]);
+const UNTRACED_REQUEST_PATHS: ReadonlySet<string> = new Set([
+  OTLP_TRACES_PROXY_PATH,
+  // Their bodies hold keys and questions.
+  AI_ENDPOINTS.test.path,
+  AI_ENDPOINTS.saveConnection.path,
+  AI_ENDPOINTS.complete.path,
+]);
 
 // HttpRouter.serve builds routes privately; provide the server-wide TracerDisabledWhen to the served layer.
 const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)((request) => {

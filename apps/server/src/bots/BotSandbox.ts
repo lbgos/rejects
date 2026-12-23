@@ -648,7 +648,7 @@ const make = Effect.gen(function* () {
             Effect.orElseSucceed((): unknown => ({})),
           )
         : {};
-    const upstream = claudeUpstream(host, environment);
+    const upstream = yield* claudeUpstream(host, environment);
     const grant = upstream === undefined ? undefined : yield* modelProxy.grant(slug, dir, upstream);
     yield* ensureDirectory(path.dirname(file.source));
     const contents = yield* encodeJson(sandboxClaudeSettings(host, grant)).pipe(Effect.orDie);

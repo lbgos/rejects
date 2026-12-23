@@ -10,7 +10,8 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { HttpRouter } from "effect/http";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import { AiConnections, AiError } from "./AiConnections.ts";
+import { AiConnections } from "./AiConnections.ts";
+import { AiError } from "./AiError.ts";
 import { AiChangedElsewhereError, AiStoreWriteError } from "./AiStore.ts";
 import * as AiHttp from "./http.ts";
 
@@ -73,8 +74,9 @@ describe("AI connection routes", () => {
     Effect.gen(function* () {
       const { post, reached } = yield* serve;
 
-      const refused = yield* post(save, "orchestration:read,orchestration:operate");
-      assert.strictEqual(refused.status, 403);
+      for (const scopes of ["orchestration:read,orchestration:operate", "settings:write"]) {
+        assert.strictEqual((yield* post(save, scopes)).status, 403);
+      }
       assert.lengthOf(reached, 0);
 
       const { name: _name, ...nameless } = save;

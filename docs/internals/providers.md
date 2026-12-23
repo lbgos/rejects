@@ -42,6 +42,15 @@ client connections and provider-instance rebuilds. Releases are immutable, with 
 selecting the version for new processes. Running processes hold leases on their version. Updates
 and removal must respect those leases instead of replacing executables under a running agent.
 
+## A key goes only to the server it was entered for
+
+An address can change without its key: on a settings page, in a hand-edited file, or in Claude's own
+settings. So the scheme, host and port each key was entered for are kept beside the keys in
+[`KeyServers`](../../apps/server/src/ai/KeyServers.ts). Code that sends a key, or hands one to a
+process, asks it first, and its requests go through [`address.ts`](../../apps/server/src/ai/address.ts),
+which pins the looked-up address and uses no proxy and no redirect. Claude Code itself connects on
+its own, so outside the bot sandbox only the check at launch protects its key.
+
 ## Setup must not happen as a health-check side effect
 
 Opening a provider session can start MCP servers, run hooks, or launch a login browser.

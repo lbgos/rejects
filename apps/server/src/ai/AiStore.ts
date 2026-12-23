@@ -156,20 +156,21 @@ const make = Effect.gen(function* () {
 
   return AiStore.of({
     file: Effect.sync(() => current),
-    change: (basedOn, next) =>
-      changing.withPermit(
-        Effect.gen(function* () {
-          if (unreadable) return yield* new AiStoreUnreadableError();
-          if (basedOn !== null && basedOn !== current.revision)
-            return yield* new AiChangedElsewhereError();
-          const [result, file] = yield* next(current);
-          if (file === current) return result;
-          const saved = { ...file, revision: current.revision + 1 };
-          yield* write(saved);
-          current = saved;
-          return result;
-        }).pipe(Effect.uninterruptible),
-      ),
+    change: Effect.fn("AiStore.change")(
+      function* (basedOn, next) {
+        if (unreadable) return yield* new AiStoreUnreadableError();
+        if (basedOn !== null && basedOn !== current.revision)
+          return yield* new AiChangedElsewhereError();
+        const [result, file] = yield* next(current);
+        if (file === current) return result;
+        const saved = { ...file, revision: current.revision + 1 };
+        yield* write(saved);
+        current = saved;
+        return result;
+      },
+      Effect.uninterruptible,
+      changing.withPermit,
+    ),
   });
 });
 

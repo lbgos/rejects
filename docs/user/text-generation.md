@@ -19,7 +19,8 @@ Go to **Settings → Providers → Text generators** and choose **Add generator*
 
 Give it a name if you add more than one from the same service. Your key is stored on the
 environment, like other [secrets](./secrets.md), and can come from a secret provider instead of
-being typed in.
+being typed in. A key belongs to the address you entered it for. If you change the base URL to
+another host, port or `http`/`https`, enter the key again; until then the generator does not answer.
 
 T3 Code lists the service's models to check the connection, then shows the model picker for each
 text task so you can switch any of them to the new generator, or keep what they use. **Test** next

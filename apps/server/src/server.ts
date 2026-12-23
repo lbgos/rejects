@@ -1,3 +1,7 @@
+import * as AiConnections from "./ai/AiConnections.ts";
+import * as AiHttp from "./ai/http.ts";
+import * as AiStore from "./ai/AiStore.ts";
+import * as KeyServers from "./ai/KeyServers.ts";
 import * as BotHttp from "./bots/http.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
@@ -852,6 +856,7 @@ const layerRuntimeDependencies = Layer.merge(BotReactor.layer, BotSegments.layer
   Layer.provideMerge(BotComputer.layer.pipe(Layer.provideMerge(BotSandbox.layer))),
   Layer.provideMerge(BotNotifications.layer),
   Layer.provideMerge(WebPush.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+  Layer.provideMerge(AiConnections.layer.pipe(Layer.provide(BotSandbox.layer))),
   Layer.provideMerge(layerBotMemory),
   Layer.provideMerge(layerRuntimeCoreDependencies),
   // Misc.
@@ -910,6 +915,7 @@ const layerMakeRoutesBase = Layer.mergeAll(
     ServerHttp.layerAttachmentUploadRoute,
     BotHttp.layer,
     BotSwitchHttp.layer,
+    AiHttp.layer,
     BotModelProxy.routeLayer,
     TelegramHttp.layer,
     VoiceHttp.layer,
@@ -1539,6 +1545,10 @@ const layerMakeServer = Layer.unwrap(
       ),
       // Below everything that starts bot work, so the switch is read before any of it is built.
       Layer.provideMerge(BotSwitch.layer.pipe(Layer.provide(BotStore.layer))),
+      // Below the settings and the providers: no key is read before its server is known.
+      Layer.provideMerge(
+        Layer.merge(AiStore.layer, KeyServers.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+      ),
       Layer.provideMerge(layerPlatformServices),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),
     );

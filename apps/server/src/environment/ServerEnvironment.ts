@@ -10,6 +10,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -19,6 +20,7 @@ import { resolveServerInstallation } from "../cli/invocation.ts";
 import { readAgentActivityPublishingActive } from "../cloud/config.ts";
 import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
+import { AiStore } from "../ai/AiStore.ts";
 import { BotSwitch } from "../bots/BotSwitch.ts";
 import * as ServerConfig from "../config.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
@@ -189,6 +191,7 @@ export const make = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const botSwitch = yield* BotSwitch;
+  const aiStore = yield* Effect.serviceOption(AiStore);
   const identity = yield* ServerEnvironmentIdentity;
   const hostPlatform = yield* HostProcess.Platform;
   const hostArchitecture = yield* HostProcess.Architecture;
@@ -305,18 +308,26 @@ export const make = Effect.gen(function* () {
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
     // Publishing opt-in and relay links change at runtime; read the capability per request.
-    getDescriptor: Effect.all([readAgentActivityPublishingActive(secrets), botSwitch.inForce]).pipe(
-      Effect.map(([agentActivityPublishing, { revision, enabled, changedAt }]) => ({
+    getDescriptor: Effect.all([
+      readAgentActivityPublishingActive(secrets),
+      botSwitch.inForce,
+      Option.match(aiStore, {
+        onNone: () => Effect.undefined,
+        onSome: ({ file }) => Effect.map(file, (ai) => ai.revision),
+      }),
+    ]).pipe(
+      Effect.map(([agentActivityPublishing, { revision, enabled, changedAt }, aiRevision]) => ({
         ...descriptor,
         capabilities: {
           ...descriptor.capabilities,
           agentActivityPublishing,
           superlab: {
             contract: 1,
-            features: ["switch"],
+            features: ["switch", ...(aiRevision === undefined ? [] : ["ai", "complete"])],
             switchRevision: revision,
             switchEnabled: enabled,
             switchChangedAt: changedAt,
+            ...(aiRevision === undefined ? {} : { aiRevision }),
           },
         },
       })),

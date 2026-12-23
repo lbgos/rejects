@@ -1,4 +1,9 @@
-import { AI_ENDPOINTS, type AuthEnvironmentScope } from "@t3tools/contracts";
+import {
+  AI_ENDPOINTS,
+  type AuthEnvironmentScope,
+  AuthProvidersManageScope,
+  AuthSettingsWriteScope,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -10,7 +15,8 @@ import {
   HttpServerResponse,
 } from "effect/http";
 import { authenticateHttpScope } from "../auth/http.ts";
-import { AiConnections, AiError, type AiErrorCode } from "./AiConnections.ts";
+import { AiConnections } from "./AiConnections.ts";
+import { AiError, type AiErrorCode } from "./AiError.ts";
 import type {
   AiChangedElsewhereError,
   AiStoreUnreadableError,
@@ -65,6 +71,9 @@ const route = <P extends Schema.Top, S extends Schema.Top>(
     endpoint.path,
     Effect.gen(function* () {
       yield* authenticateHttpScope(endpoint.scope);
+      // These change providers and their sign-ins, which need this scope everywhere else too.
+      if (endpoint.scope === AuthSettingsWriteScope)
+        yield* authenticateHttpScope(AuthProvidersManageScope);
       const request = yield* HttpServerRequest.HttpServerRequest;
       // A decoding error quotes the body, which may hold a key, so it is dropped here.
       const payload = yield* request.text.pipe(Effect.flatMap(decode), Effect.option);
