@@ -47,12 +47,7 @@ export type StoredConnection = typeof StoredConnection.Type;
 const StoredPreset = Schema.Struct({ ...AiPreset.fields, selection: ModelSelection });
 export type StoredPreset = typeof StoredPreset.Type;
 
-const StoredOwnModel = Schema.Struct({
-  ...AiOwnModel.fields,
-  selection: ModelSelection,
-  /** The bot's model before the last change here. A bot still on it has that change ahead. */
-  previous: Schema.optionalKey(ModelSelection),
-});
+const StoredOwnModel = Schema.Struct({ ...AiOwnModel.fields, selection: ModelSelection });
 export type StoredOwnModel = typeof StoredOwnModel.Type;
 
 const AiFile = Schema.StructWithRest(
@@ -63,6 +58,8 @@ const AiFile = Schema.StructWithRest(
     ownModel: Schema.Array(StoredOwnModel),
     /** The bots there before presets were taken over; it happens once. */
     presetsImported: Schema.optionalKey(Schema.Boolean),
+    /** Bots with a move ahead, and the model each still had when it was decided. */
+    moving: Schema.optionalKey(Schema.Record(Schema.String, ModelSelection)),
     usedFor: AiState.fields.usedFor,
     speak: AiState.fields.speak,
     realtime: AiState.fields.realtime,
@@ -134,6 +131,10 @@ export class AiStore extends Context.Service<
       E | AiChangedElsewhereError | AiStoreUnreadableError | AiStoreWriteError,
       R
     >;
+    /** Saves what the engine notes for itself and no page sees, so the revision stays. */
+    readonly note: (
+      next: (file: AiFile) => AiFile,
+    ) => Effect.Effect<void, AiStoreUnreadableError | AiStoreWriteError>;
   }
 >()("t3/ai/AiStore") {}
 
@@ -184,6 +185,17 @@ const make = Effect.gen(function* () {
         yield* write(saved);
         current = saved;
         return result;
+      },
+      Effect.uninterruptible,
+      changing.withPermit,
+    ),
+    note: Effect.fn("AiStore.note")(
+      function* (next) {
+        if (unreadable) return yield* new AiStoreUnreadableError();
+        const file = next(current);
+        if (file === current) return;
+        yield* write(file);
+        current = file;
       },
       Effect.uninterruptible,
       changing.withPermit,

@@ -233,7 +233,14 @@ const importBots = (
   };
 };
 
-/** Brings the file back in line with bots that an older version made, changed or deleted. */
+/** The model the file wants a bot on. */
+const targetOf = (file: AiFile, threadId: string): ModelSelection | undefined =>
+  (presetOf(file, threadId) ?? file.ownModel.find((own) => own.threadId === threadId))?.selection;
+
+/**
+ * Brings the file back in line with bots that an older version made, changed or deleted. A bot with
+ * neither its target nor the model it was to move from was changed by hand, and keeps that model.
+ */
 const matchBots = (
   file: AiFile,
   bots: ReadonlyArray<BotRecord>,
@@ -241,11 +248,10 @@ const matchBots = (
 ): AiFile => {
   let next = withoutBots(file, (id) => !bots.some((bot) => bot.threadId === id));
   for (const bot of bots) {
-    if (presetOf(next, bot.threadId)) continue;
-    const own = next.ownModel.find((entry) => entry.threadId === bot.threadId);
+    const target = targetOf(next, bot.threadId);
     const known =
-      own !== undefined &&
-      [own.selection, own.previous].some(
+      target !== undefined &&
+      [target, file.moving?.[bot.threadId]].some(
         (selection) =>
           selection !== undefined && modelSelectionsEqual(selection, bot.modelSelection),
       );
@@ -253,6 +259,11 @@ const matchBots = (
   }
   return next;
 };
+
+const noting = (
+  { moving: _before, ...file }: AiFile,
+  ahead: Readonly<Record<string, ModelSelection>>,
+): AiFile => (Object.keys(ahead).length === 0 ? file : { ...file, moving: ahead });
 
 const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
@@ -298,26 +309,46 @@ const make = Effect.gen(function* () {
   const crypto = yield* SecureRandom.SecureRandom;
   /** One change of any bot's model at a time, so a move never undoes a newer edit. */
   const moving = yield* Semaphore.make(1);
-  const waiting = new Set<string>();
+
+  /** Every bot whose model is not the one the file wants, with the model it still has. */
+  const movesAhead = Effect.fn("AiPresets.movesAhead")(function* (file: AiFile) {
+    const ids = [
+      ...file.presets.flatMap((preset) => preset.bots),
+      ...file.ownModel.map((own) => own.threadId),
+    ];
+    const ahead: Record<string, ModelSelection> = {};
+    for (const id of ids) {
+      const bot = yield* bots.get(ThreadId.make(id));
+      const target = targetOf(file, id);
+      if (bot && target && !modelSelectionsEqual(bot.modelSelection, target))
+        ahead[id] = bot.modelSelection;
+    }
+    return ahead;
+  });
+
+  const decide = (basedOn: number | null, next: (file: AiFile) => AiFile) =>
+    store.change(basedOn, (file) =>
+      Effect.gen(function* () {
+        const changed = next(file);
+        return [
+          undefined,
+          changed === file ? file : noting(changed, yield* movesAhead(changed)),
+        ] as const;
+      }),
+    );
 
   const change = (next: (file: AiFile) => AiFile) =>
-    store
-      .change(null, (file) => Effect.succeed([undefined, next(file)] as const))
-      .pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("The presets could not follow a bot.", { reason: error._tag }),
-        ),
-      );
+    decide(null, next).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("The presets could not follow a bot.", { reason: error._tag }),
+      ),
+    );
 
   // A provider may apply a new model inside the running turn, so a busy bot moves once it is idle.
   const move = Effect.fn("AiPresets.move")(
     function* (threadId: ThreadId, selection: ModelSelection) {
       const bot = yield* bots.get(threadId);
-      if (bot === undefined || modelSelectionsEqual(bot.modelSelection, selection)) {
-        waiting.delete(threadId);
-        return;
-      }
-      waiting.add(threadId);
+      if (bot === undefined || modelSelectionsEqual(bot.modelSelection, selection)) return;
       if ((yield* threads.getThreadShell(threadId))?.activeRunId) return;
       yield* threads.dispatch({
         type: "thread.model-selection.set",
@@ -331,7 +362,6 @@ const make = Effect.gen(function* () {
         // Only a lead's template says more than which model it runs on.
         ...(modelTemplate === "lead" ? { modelTemplate } : {}),
       }));
-      waiting.delete(threadId);
     },
     (effect, threadId) =>
       effect.pipe(
@@ -341,24 +371,32 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  const settle = Effect.fn("AiPresets.settle")(function* () {
-    const file = yield* store.file;
-    for (const preset of file.presets)
-      for (const id of preset.bots) yield* move(ThreadId.make(id), preset.selection);
-    for (const { threadId, selection, previous } of file.ownModel) {
-      const bot = previous && (yield* bots.get(ThreadId.make(threadId)));
-      if (bot && modelSelectionsEqual(bot.modelSelection, previous))
-        yield* move(bot.threadId, selection);
-    }
-  });
+  const settle = Effect.fn("AiPresets.settle")(
+    function* () {
+      const file = yield* store.file;
+      if (file.moving === undefined) return;
+      for (const id of Object.keys(file.moving)) {
+        const target = targetOf(file, id);
+        if (target !== undefined) yield* move(ThreadId.make(id), target);
+      }
+      const left = yield* movesAhead(file);
+      if (Object.keys(left).length === Object.keys(file.moving).length) return;
+      // A note that outlived its move would undo a later edit by hand back to the old model.
+      yield* store.note((current) => noting(current, left));
+    },
+    (effect) =>
+      effect.pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("A finished move could not be noted.", { reason: error._tag }),
+        ),
+      ),
+  );
 
   const commit = (
     basedOn: number | null,
     next: (file: AiFile) => AiFile,
   ): Effect.Effect<void, AiWriteError> =>
-    store
-      .change(basedOn, (file) => Effect.succeed([undefined, next(file)] as const))
-      .pipe(Effect.andThen(settle()), moving.withPermit, Effect.uninterruptible);
+    decide(basedOn, next).pipe(Effect.andThen(settle()), moving.withPermit, Effect.uninterruptible);
 
   /** The file the request saw. Checked again when saving, since asking for models takes time. */
   const fileAt = Effect.fn("AiPresets.fileAt")(function* (revision: number) {
@@ -410,10 +448,7 @@ const make = Effect.gen(function* () {
     if (file.presets.some((preset) => preset !== old && sameName(preset.name, name)))
       return yield* new AiError({ code: "name_taken", subject: name });
     // Fallbacks need the gate that holds what a bot on one does.
-    if (request.fallbackId !== null)
-      return yield* new AiError({
-        code: request.fallbackId === request.id ? "fallback_invalid" : "invalid",
-      });
+    if (request.fallbackId !== null) return yield* new AiError({ code: "fallback_invalid" });
     const kept = old !== undefined && sameChoice(old.choice, request.choice);
     const { choice, modelId, modelName, selection } = kept ? old : yield* resolve(request.choice);
     const sameModel =
@@ -522,7 +557,6 @@ const make = Effect.gen(function* () {
       modelName: resolved.modelName,
       unattended: request.unattended ?? (kept && old.unattended),
       selection: resolved.selection,
-      previous: bot.modelSelection,
     };
     yield* commit(request.revision, (current) => onOwnModel(current, own));
     return yield* connections.state;
@@ -554,11 +588,7 @@ const make = Effect.gen(function* () {
         })),
       );
       const ownModel = current.ownModel.map((own) =>
-        followed(own, offers, providers, (entry, { selection }) => ({
-          ...entry,
-          selection,
-          previous: own.selection,
-        })),
+        followed(own, offers, providers, (entry, { selection }) => ({ ...entry, selection })),
       );
       return presets.every((preset, index) => preset === current.presets[index]) &&
         ownModel.every((own, index) => own === current.ownModel[index])
@@ -594,6 +624,7 @@ const make = Effect.gen(function* () {
       );
       yield* change((current) => onOwnModel(current, own));
     }
+    yield* settle();
     return result;
   }, moving.withPermit);
 
@@ -615,10 +646,7 @@ const make = Effect.gen(function* () {
 
   yield* threads.streamDomainEvents.pipe(
     Stream.filter(
-      (event) =>
-        event.type === "run.updated" &&
-        waiting.has(event.threadId) &&
-        Threads.isTerminalRunStatus(event.payload.status),
+      (event) => event.type === "run.updated" && Threads.isTerminalRunStatus(event.payload.status),
     ),
     Stream.runForEach(() => settle().pipe(moving.withPermit)),
     Effect.forkScoped,

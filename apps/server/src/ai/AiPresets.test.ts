@@ -375,7 +375,7 @@ const FIXTURES: ReadonlyArray<
   [
     "a fallback before anything holds its actions",
     (p) => p.save({ ...oak8, fallbackId: "fast" }),
-    "Something here is not valid. Check it and try again.",
+    "A preset can't fall back to itself.",
   ],
   [
     "ChatGPT",
@@ -451,9 +451,7 @@ const FIXTURES: ReadonlyArray<
 
 const plain = (entries: ReadonlyArray<object>) =>
   entries.map((entry) =>
-    Object.fromEntries(
-      Object.entries(entry).filter(([key]) => key !== "selection" && key !== "previous"),
-    ),
+    Object.fromEntries(Object.entries(entry).filter(([key]) => key !== "selection")),
   );
 
 describe("AiPresets", () => {
@@ -553,6 +551,46 @@ describe("AiPresets", () => {
 
       world.movesLeft = Number.POSITIVE_INFINITY;
       assert.strictEqual(count(yield* modelsOf(yield* start(world))), 12);
+    }).pipe(Effect.scoped, Effect.provide(layerFiles())),
+  );
+
+  it.effect("a start keeps a model changed by hand meanwhile, also the one before the move", () =>
+    Effect.gen(function* () {
+      yield* seedFixture;
+      const world = yield* makeWorld;
+      const before = yield* start(world);
+      world.busy.add("bot-research");
+      const toOak = (model: string, revision: number) =>
+        before.presets.save({
+          revision,
+          id: "smart",
+          name: "Smart",
+          choice: { connectionId: "workshop", model },
+          fallbackId: null,
+        });
+      yield* toOak("oak-27b", 12);
+      yield* toOak("oak-8b", 13);
+      // An older version runs now and knows only the bot's own record.
+      yield* before.bots.edit(ThreadId.make("bot-main"), (current) => ({
+        ...current,
+        modelSelection: run("workshop", "oak-27b"),
+      }));
+      world.busy.clear();
+
+      const engine = yield* start(world);
+      const { presets, ownModel, moving } = yield* engine.file;
+      assert.deepStrictEqual(presets[0]?.bots, ["bot-research"]);
+      assert.deepStrictEqual(
+        ownModel.map((own) => [own.threadId, own.unattended]),
+        [
+          ["bot-ops", true],
+          ["bot-main", false],
+        ],
+      );
+      const models = yield* modelsOf(engine);
+      assert.deepStrictEqual(models.main, run("workshop", "oak-27b"));
+      assert.deepStrictEqual(models.research, runs(NIGHT));
+      assert.isUndefined(moving);
     }).pipe(Effect.scoped, Effect.provide(layerFiles())),
   );
 
