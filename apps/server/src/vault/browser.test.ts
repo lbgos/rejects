@@ -1,18 +1,20 @@
 // @effect-diagnostics nodeBuiltinImport:off - drives a local Chromium against local HTTP fixtures.
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Fiber from "effect/Fiber";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeDgram from "node:dgram";
+import * as NodeEvents from "node:events";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeStream from "node:stream";
 import {
   allowedBy,
   browserAgent,
@@ -279,6 +281,120 @@ it.each([
     desktop ? [false, "Linux", false] : [true, "Android", true],
   );
 });
+
+/** A browser with one tab, as far as the vault's CDP calls see it. */
+const fakeBrowsers = (page: { readonly asksToStay?: boolean; readonly keepsHistory?: boolean }) => {
+  const launched: Array<{ closed: boolean }> = [];
+  const launch = () => {
+    const state = { closed: false };
+    launched.push(state);
+    const stdin = new NodeStream.PassThrough();
+    const stdout = new NodeStream.PassThrough();
+    const proc = Object.assign(new NodeEvents.EventEmitter(), {
+      stdin,
+      stdout,
+      stderr: new NodeStream.PassThrough(),
+      kill: () => {
+        state.closed = true;
+        return true;
+      },
+    }) as unknown as NodeChildProcess.ChildProcessWithoutNullStreams;
+    const emit = (message: object) => stdout.write(`${JSON.stringify(message)}\0`);
+    let entries = [{ id: 1, url: "about:blank" }];
+    let leave = () => {};
+    const show = (url: string) => {
+      entries = [...entries, { id: entries.length + 1, url }];
+      emit({ method: "Page.frameNavigated", sessionId: "tab", params: { frame: { url } } });
+      emit({ method: "Page.loadEventFired", sessionId: "tab", params: {} });
+    };
+    const answer = (method: string, params: Record<string, string>): object | string => {
+      const url = entries.at(-1)!.url;
+      switch (method) {
+        case "Target.getTargets":
+          return { targetInfos: [{ targetId: "main", type: "page" }] };
+        case "Target.attachToTarget":
+          return { sessionId: "tab" };
+        case "Browser.getVersion":
+          return { product: "Chrome/156.0.0.0" };
+        case "Page.getFrameTree":
+          return { frameTree: { frame: { id: "main" } } };
+        case "Page.navigate":
+          if (page.asksToStay && url.startsWith("https:")) {
+            leave = () => show(params.url!);
+            emit({ method: "Page.javascriptDialogOpening", sessionId: "tab", params: {} });
+          } else show(params.url!);
+          return {};
+        case "Page.handleJavaScriptDialog":
+          leave();
+          leave = () => {};
+          return {};
+        case "Page.resetNavigationHistory":
+          if (page.keepsHistory && entries.some((entry) => entry.url.startsWith("https:")))
+            return "Not attached to an active page";
+          entries = entries.slice(-1);
+          return {};
+        case "Page.getNavigationHistory":
+          return { currentIndex: entries.length - 1, entries };
+        case "Runtime.evaluate":
+          return { result: { value: params.expression === "location.href" ? url : null } };
+        default:
+          return {};
+      }
+    };
+    let pending = "";
+    stdin.on("data", (chunk: Buffer) => {
+      const messages = (pending + chunk.toString("utf8")).split("\0");
+      pending = messages.pop() ?? "";
+      for (const text of messages) {
+        const { id, method, params } = JSON.parse(text);
+        const result = answer(method, params);
+        emit(typeof result === "string" ? { id, error: { message: result } } : { id, result });
+      }
+    });
+    return proc;
+  };
+  return { launched, browsers: makeBrowsers(sessionsHost("127.0.0.1"), launch) };
+};
+
+const ACCOUNT: Pin = { site: "account.example", origins: [] };
+
+it.live.each([
+  { page: "an ordinary page", browsersUsed: 1 },
+  { page: "a page that asks to stay", asksToStay: true, browsersUsed: 1 },
+  { page: "a page that cannot be emptied", keepsHistory: true, browsersUsed: 2 },
+])("a bot finds nothing of $page after the sheet", ({ browsersUsed, ...page }) =>
+  Effect.gen(function* () {
+    const { browsers, launched } = fakeBrowsers(page);
+    yield* Effect.addFinalizer(() => browsers.close("profile"));
+    yield* browsers.openSheet("profile", "https://account.example/login");
+    yield* browsers.closeSheet("profile");
+    const look = yield* Effect.flip(browsers.act("profile", ACCOUNT, { action: "snapshot" }));
+    assert.match(look.message, /The page is not on account\.example/);
+    const back = yield* Effect.flip(browsers.act("profile", ACCOUNT, { action: "back" }));
+    assert.match(back.message, /There is no earlier page/);
+    assert.lengthOf(launched, browsersUsed);
+  }).pipe(Effect.scoped),
+);
+
+it.live("a sheet its client left closes with its browser, however often bots ask", () =>
+  Effect.gen(function* () {
+    yield* Effect.acquireRelease(
+      Effect.sync(() => vi.useFakeTimers({ toFake: ["setInterval", "Date"] })),
+      () => Effect.sync(() => vi.useRealTimers()),
+    );
+    const { browsers, launched } = fakeBrowsers({});
+    yield* Effect.addFinalizer(() => browsers.close("profile"));
+    yield* browsers.openSheet("profile", "https://account.example/login");
+    const ask = Effect.flip(browsers.act("profile", ACCOUNT, { action: "back" }));
+    for (let minute = 0; minute < 3; minute++) {
+      assert.match((yield* ask).message, /sign-in sheet open/);
+      vi.advanceTimersByTime(60_000);
+    }
+    vi.advanceTimersByTime(30_000);
+    assert.deepEqual(launched, [{ closed: true }]);
+    assert.match((yield* ask).message, /There is no earlier page/);
+  }).pipe(Effect.scoped),
+);
 
 // quarantine: #2 Chromium popup and CDP calls time out at random.
 describe.skip("vault browser in Chromium", () => {
@@ -800,7 +916,7 @@ describe.skip("vault browser in Chromium", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.live("closing the sheet ends what it left open and blanks the page when no pin exists", () =>
+  it.live("closing the sheet ends what it left open and empties the tab", () =>
     Effect.gen(function* () {
       if (chromium === undefined) return;
       const home = yield* serve({ "/": socketPage("Home") });
@@ -810,6 +926,10 @@ describe.skip("vault browser in Chromium", () => {
       yield* browsers.closeSheet("profile");
       yield* Effect.promise(() => home.socketClosed("/hold"));
       assert.isFalse(browsers.sheetOpen("profile"));
+      const back = yield* Effect.flip(
+        browsers.act("profile", { site: home.site, origins: [] }, { action: "back" }),
+      );
+      assert.match(back.message, /There is no earlier page/);
       const again = yield* browsers.act(
         "profile",
         { site: home.site, origins: [] },
