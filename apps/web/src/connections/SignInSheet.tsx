@@ -90,8 +90,8 @@ export function SignInSheet({
 }: {
   environmentId: EnvironmentId;
   site: string;
-  /** The card it was opened from; none when opened from Connections. */
-  requestId?: string;
+  /** The card it was opened from; null when opened from Connections. */
+  requestId: string | null;
   onClose: (done: boolean) => void;
 }) {
   const phone = useMediaQuery("max-md");
@@ -288,7 +288,7 @@ export function SignInSheet({
     botRequest(environmentId, CONNECTIONS_ENDPOINTS.sheetClose, {
       site,
       done,
-      ...(requestId === undefined ? {} : { requestId }),
+      requestId,
     }).then(
       () => onClose(done),
       (error: unknown) => {

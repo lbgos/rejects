@@ -301,6 +301,7 @@ it.effect.each([
   { from: "a card the client names", opens: "Agents", names: "Research", granted: ["Research"] },
   { from: "the card that opened it", opens: "Research", granted: ["Research"] },
   { from: "Connections", granted: [] },
+  { from: "Connections, with a card opened since", opens: "Research", names: null, granted: [] },
 ] as const)("Done on a sheet from $from answers $granted only", (row) => {
   const { layer, launched, vaultCalls } = setup({ createdBy: "user" });
   return Effect.gen(function* () {
@@ -320,7 +321,11 @@ it.effect.each([
     assert.deepInclude(vaultCalls.find((c) => c.path === "/sheet/open")?.body, {
       refuse: ["bots.example.com"],
     });
-    yield* accounts.sheetClose("olx.ua", true, "names" in row ? cards[row.names] : undefined);
+    yield* accounts.sheetClose(
+      "olx.ua",
+      true,
+      "names" in row ? row.names && cards[row.names] : undefined,
+    );
     const granted = row.granted.map(() => research.threadId);
     assert.deepEqual((yield* store.read).accounts["olx.ua"], [
       kept,

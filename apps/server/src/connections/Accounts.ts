@@ -98,11 +98,11 @@ export class Accounts extends Context.Service<
       viewport: { readonly width: number; readonly height: number; readonly scale: number },
     ) => Effect.Effect<void, ConnectionsError>;
     readonly sheetInput: (site: string, input: SheetInput) => Effect.Effect<void, ConnectionsError>;
-    /** Done answers one card, `requestId` or else the one the sheet was opened from, and no other bot's. */
+    /** Done answers one card: `requestId`, none for null, or for an older page the one that opened the sheet. */
     readonly sheetClose: (
       site: string,
       done: boolean,
-      requestId?: string,
+      requestId?: string | null,
     ) => Effect.Effect<void, ConnectionsError>;
     readonly grant: (input: {
       readonly site: string;
@@ -567,7 +567,7 @@ const make = Effect.gen(function* () {
       asFailure(vault.call("/sheet/input", { site, input }, Ok)).pipe(Effect.asVoid),
     ),
     sheetClose: Effect.fn("Accounts.sheetClose")(function* (site, done, requestId) {
-      const card = requestId ?? openedFrom.get(site);
+      const card = requestId === undefined ? openedFrom.get(site) : requestId;
       yield* asFailure(vault.call("/sheet/close", { site, done }, Ok, { timeoutMs: 60_000 }));
       openedFrom.delete(site);
       if (!done) return;

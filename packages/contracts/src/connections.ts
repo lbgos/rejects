@@ -470,8 +470,8 @@ export const CONNECTIONS_ENDPOINTS = {
     payload: Schema.Struct({
       site: AccountSite,
       done: Schema.Boolean,
-      /** The card the sheet was opened from: Done answers that one only. */
-      requestId: Schema.optional(Schema.String),
+      /** The card the sheet was opened from, null for none: Done answers that one only. */
+      requestId: Schema.optional(Schema.NullOr(Schema.String)),
     }),
     success: Ok,
     scope: AuthOrchestrationOperateScope,
