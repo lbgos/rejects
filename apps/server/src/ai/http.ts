@@ -67,10 +67,10 @@ const route = <P extends Schema.Top, S extends Schema.Top>(
     "POST",
     endpoint.path,
     Effect.gen(function* () {
-      yield* authenticateHttpScope(endpoint.scope);
       // These change providers and their sign-ins, which need this scope everywhere else too.
-      if (endpoint.scope === AuthSettingsWriteScope)
-        yield* authenticateHttpScope(AuthProvidersManageScope);
+      yield* endpoint.scope === AuthSettingsWriteScope
+        ? authenticateHttpScope(endpoint.scope, AuthProvidersManageScope)
+        : authenticateHttpScope(endpoint.scope);
       const request = yield* HttpServerRequest.HttpServerRequest;
       // A decoding error quotes the body, which may hold a key, so it is dropped here.
       const payload = yield* request.text.pipe(Effect.flatMap(decode), Effect.option);

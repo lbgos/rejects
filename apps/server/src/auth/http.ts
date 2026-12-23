@@ -162,17 +162,10 @@ export function failEnvironmentNotFound(reason: EnvironmentResourceNotFoundReaso
   );
 }
 
-/**
- * `<img>` and WebSocket cannot set headers, so media routes (device hub, preview stream)
- * authenticate the way the `/ws` upgrade does: a cookie for browser sessions, or a short-lived
- * `wsTicket` minted over authenticated HTTP for bearer and DPoP clients.
- */
-export const authenticateHttpScope = Effect.fn("authenticateHttpScope")(function* (
-  requiredScope: AuthEnvironmentScope,
-) {
+export const authenticateHttpSession = Effect.fn("authenticateHttpSession")(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-  const session = yield* serverAuth.authenticateHttpRequest(request).pipe(
+  return yield* serverAuth.authenticateHttpRequest(request).pipe(
     Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
       failEnvironmentAuthInvalid(
         EnvironmentAuth.serverAuthCredentialReason(error),
@@ -183,12 +176,29 @@ export const authenticateHttpScope = Effect.fn("authenticateHttpScope")(function
       failEnvironmentInternal("internal_error", error),
     ),
   );
-  if (!session.scopes.includes(requiredScope)) {
-    return yield* failEnvironmentScopeRequired(requiredScope);
-  }
+});
+
+export const requireHttpScopes = Effect.fn("requireHttpScopes")(function* (
+  session: Effect.Success<ReturnType<typeof authenticateHttpSession>>,
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+) {
+  for (const scope of scopes)
+    if (!session.scopes.includes(scope)) return yield* failEnvironmentScopeRequired(scope);
+});
+
+export const authenticateHttpScope = Effect.fn("authenticateHttpScope")(function* (
+  ...requiredScopes: readonly [AuthEnvironmentScope, ...ReadonlyArray<AuthEnvironmentScope>]
+) {
+  const session = yield* authenticateHttpSession();
+  yield* requireHttpScopes(session, requiredScopes);
   return session;
 });
 
+/**
+ * `<img>` and WebSocket cannot set headers, so media routes (device hub, preview stream)
+ * authenticate the way the `/ws` upgrade does: a cookie for browser sessions, or a short-lived
+ * `wsTicket` minted over authenticated HTTP for bearer and DPoP clients.
+ */
 export const authenticateMediaRequest =
   /* Request instrumentation already owns the span; keep this helper in that context. */
   Effect.fnUntraced(function* (requiredScope: AuthEnvironmentScope) {

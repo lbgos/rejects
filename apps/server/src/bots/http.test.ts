@@ -87,7 +87,7 @@ const serve = () => {
 };
 
 describe("First run", () => {
-  it("a choice of model needs the settings scope; the older form keeps the operate one", async () => {
+  it("a choice of model needs both scopes of a preset; the older form keeps the operate one", async () => {
     const calls: Array<string> = [];
     const { handler, dispose } = HttpRouter.toWebHandler(
       setupRoute({
@@ -104,10 +104,16 @@ describe("First run", () => {
       return [response.status, await response.json()] as const;
     };
 
-    expect((await post("orchestration:operate", chosen))[0]).toBe(403);
-    expect((await post("settings:write", older))[0]).toBe(403);
+    for (const lacking of ["orchestration:operate", "settings:write", "providers:manage"])
+      expect((await post(lacking, chosen))[0]).toBe(403);
+    const both = "settings:write,providers:manage";
+    expect((await post(both, older))[0]).toBe(403);
+    // Too long to be read, so it is no choice and no setup either.
+    expect(
+      (await post(`${both},orchestration:operate`, { ...chosen, pad: "x".repeat(20_000) }))[0],
+    ).toBe(400);
     expect(calls).toEqual([]);
-    expect(await post("settings:write", { ...chosen, language: "xx" })).toEqual([
+    expect(await post(both, { ...chosen, language: "xx" })).toEqual([
       400,
       {
         error: {
@@ -116,12 +122,24 @@ describe("First run", () => {
         },
       },
     ]);
-    expect(await post("settings:write", chosen)).toEqual([
-      200,
-      { threadId: record.threadId, created: true },
-    ]);
+    expect(await post(both, chosen)).toEqual([200, { threadId: record.threadId, created: true }]);
     expect((await post("orchestration:operate", older))[1]).toMatchObject({ name: "Homelab" });
     expect(calls).toEqual(["choice", "setup"]);
+    await dispose();
+  });
+
+  it("reads no body of a caller without a session", async () => {
+    const refuses = Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+      authenticateHttpRequest: () =>
+        Effect.fail(new EnvironmentAuth.ServerAuthMissingCredentialError({})),
+    });
+    const { handler, dispose } = HttpRouter.toWebHandler(
+      setupRoute({} as never).pipe(Layer.provideMerge(refuses)),
+      { disableLogger: true },
+    );
+    const sent = request(BOTS_ENDPOINTS.setup.path, "", { language: "en", experience: "new" });
+    expect((await handler(sent)).status).toBe(401);
+    expect(sent.bodyUsed).toBe(false);
     await dispose();
   });
 });

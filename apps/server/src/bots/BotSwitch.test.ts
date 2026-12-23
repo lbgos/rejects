@@ -100,8 +100,8 @@ describe("BotSwitch", () => {
       assert.deepEqual(yield* botSwitch.inForce, { enabled: true, revision: 0, changedAt: null });
       const push = yield* serve(botSwitch, Effect.void);
 
-      const refused = yield* push(off, "orchestration:read,orchestration:operate");
-      assert.equal(refused.status, 403);
+      for (const lacking of ["orchestration:operate", "settings:write", "providers:manage"])
+        assert.equal((yield* push(off, lacking)).status, 403);
       assert.equal(yield* botSwitch.enabled, true);
 
       const { changedAt: _changedAt, ...noTime } = off;

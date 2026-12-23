@@ -5,6 +5,7 @@ import {
   BOTS_OFF_MESSAGE,
   BOTS_SETUP_WITH_CHOICE,
   AuthOrchestrationOperateScope,
+  AuthProvidersManageScope,
   STUCK_CONTROL_ENDPOINT,
   TAB_TRANSITION_ENDPOINT,
   editNote,
@@ -14,18 +15,20 @@ import {
   type BotDreamRun,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as ByteSize from "effect/ByteSize";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
+  HttpIncomingMessage,
   HttpRouter,
   HttpServerRequest,
   HttpServerResponse,
   HttpServerRespondable,
 } from "effect/http";
-import { authenticateHttpScope } from "../auth/http.ts";
+import { authenticateHttpScope, authenticateHttpSession, requireHttpScopes } from "../auth/http.ts";
 import { AiError } from "../ai/AiError.ts";
 import { refusal } from "../ai/http.ts";
 import * as WebPush from "../push/WebPush.ts";
@@ -116,21 +119,28 @@ const decodeAnyChoice = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ choice: Schema.Unknown })),
 );
 
-/** One path, two callers: with a `choice` it writes a preset, so it asks for the settings scope. */
+const SETUP_MAX_BYTES = 16_000;
+
+/** One path, two callers: with a `choice` it writes a preset, so it asks for the scopes of one. */
 export const setupRoute = (setup: BotSetup.BotSetup["Service"]) =>
   HttpRouter.add(
     "POST",
     BOTS_ENDPOINTS.setup.path,
     Effect.gen(function* () {
+      // Which scope it needs is in the body, and nobody without a session gets it read.
+      const session = yield* authenticateHttpSession();
       const request = yield* HttpServerRequest.HttpServerRequest;
-      const body = yield* request.text.pipe(Effect.orElseSucceed(() => ""));
+      const body = yield* request.text.pipe(
+        Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(SETUP_MAX_BYTES)),
+        Effect.orElseSucceed(() => ""),
+      );
       if (Option.isNone(yield* decodeAnyChoice(body).pipe(Effect.option))) {
-        yield* authenticateHttpScope(BOTS_ENDPOINTS.setup.scope);
+        yield* requireHttpScopes(session, [BOTS_ENDPOINTS.setup.scope]);
         const payload = yield* decodeSetup(body).pipe(Effect.option);
         if (Option.isNone(payload)) return failure(400, "Invalid request payload.");
         return HttpServerResponse.jsonUnsafe(yield* setup.setup(payload.value));
       }
-      yield* authenticateHttpScope(BOTS_SETUP_WITH_CHOICE.scope);
+      yield* requireHttpScopes(session, [BOTS_SETUP_WITH_CHOICE.scope, AuthProvidersManageScope]);
       const payload = yield* decodeSetupWithChoice(body).pipe(Effect.option);
       if (Option.isNone(payload)) return refusal(new AiError({ code: "invalid" }));
       return HttpServerResponse.jsonUnsafe(yield* setup.setupWithChoice(payload.value));

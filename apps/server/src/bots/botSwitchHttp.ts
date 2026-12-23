@@ -1,4 +1,4 @@
-import { BOT_SWITCH_ENDPOINT } from "@t3tools/contracts";
+import { AuthProvidersManageScope, BOT_SWITCH_ENDPOINT } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -24,7 +24,7 @@ export const route = <E>(botSwitch: BotSwitchShape, stop: Effect.Effect<void, E>
     "POST",
     BOT_SWITCH_ENDPOINT.path,
     Effect.gen(function* () {
-      yield* authenticateHttpScope(BOT_SWITCH_ENDPOINT.scope);
+      yield* authenticateHttpScope(BOT_SWITCH_ENDPOINT.scope, AuthProvidersManageScope);
       const request = yield* HttpServerRequest.HttpServerRequest;
       const payload = yield* request.text.pipe(Effect.flatMap(decode), Effect.option);
       if (Option.isNone(payload)) {
