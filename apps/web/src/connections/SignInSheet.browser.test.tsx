@@ -90,7 +90,12 @@ const mount = async (options: { popup?: boolean; focus?: unknown; touch?: boolea
   calls.deliver = null;
   await page.viewport(390, 844);
   return render(
-    <SignInSheet environmentId={environmentId} site="example.org" onClose={() => undefined} />,
+    <SignInSheet
+      environmentId={environmentId}
+      site="example.org"
+      requestId="card"
+      onClose={() => undefined}
+    />,
     { router: false },
   );
 };
@@ -194,7 +199,9 @@ it("closes from a pull on the handle, and a short pull springs back", async () =
     expect(document.querySelector<HTMLElement>("[data-sign-in-sheet]")!.style.transform).toBe(""),
   );
   pull(160);
-  await vi.waitFor(() => expect(sent("close")).toEqual([{ site: "example.org", done: false }]));
+  await vi.waitFor(() =>
+    expect(sent("close")).toEqual([{ site: "example.org", done: false, requestId: "card" }]),
+  );
 });
 
 it.each([
@@ -204,7 +211,9 @@ it.each([
   await using screen = await mount();
   await vi.waitFor(() => expect(sent("viewport")).toHaveLength(1));
   await screen.getByRole("button", { name: button }).click();
-  await vi.waitFor(() => expect(sent("close")).toEqual([{ site: "example.org", done }]));
+  await vi.waitFor(() =>
+    expect(sent("close")).toEqual([{ site: "example.org", done, requestId: "card" }]),
+  );
 });
 
 it("keeps a picture its own shape and maps taps by it when a newer page size arrives without one", async () => {

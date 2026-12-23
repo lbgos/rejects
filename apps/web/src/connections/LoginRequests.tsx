@@ -53,7 +53,7 @@ export function LoginRequestCards({
     refreshKey === null ? null : `${refreshKey}:${handled}`,
   );
   const [opening, setOpening] = useState<string | null>(null);
-  const [sheet, setSheet] = useState<string | null>(null);
+  const [sheet, setSheet] = useState<LoginRequest | null>(null);
   const phone = useMediaQuery("max-md");
   if (requests.length === 0 && sheet === null) return null;
 
@@ -63,7 +63,7 @@ export function LoginRequestCards({
       site: request.site,
       requestId: request.id,
     })
-      .then(() => setSheet(request.site), failed)
+      .then(() => setSheet(request), failed)
       .finally(() => setOpening(null));
   };
   const dismiss = (request: LoginRequest) =>
@@ -162,7 +162,8 @@ export function LoginRequestCards({
         : createPortal(
             <SignInSheet
               environmentId={environmentId}
-              site={sheet}
+              site={sheet.site}
+              requestId={sheet.id}
               onClose={() => {
                 setSheet(null);
                 setHandled((n) => n + 1);

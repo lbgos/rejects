@@ -98,7 +98,12 @@ export class Accounts extends Context.Service<
       viewport: { readonly width: number; readonly height: number; readonly scale: number },
     ) => Effect.Effect<void, ConnectionsError>;
     readonly sheetInput: (site: string, input: SheetInput) => Effect.Effect<void, ConnectionsError>;
-    readonly sheetClose: (site: string, done: boolean) => Effect.Effect<void, ConnectionsError>;
+    /** Done answers one card, `requestId` or else the one the sheet was opened from, and no other bot's. */
+    readonly sheetClose: (
+      site: string,
+      done: boolean,
+      requestId?: string,
+    ) => Effect.Effect<void, ConnectionsError>;
     readonly grant: (input: {
       readonly site: string;
       readonly botThreadId: ThreadId;
@@ -164,6 +169,8 @@ const make = Effect.gen(function* () {
   const threads = yield* Threads.ThreadManagementService;
   const crypto = yield* SecureRandom.SecureRandom;
   const { startedByUser, continueTask } = yield* makeContinuations;
+  /** The card each site's sheet was last opened from, for a client that does not name it on closing. */
+  const openedFrom = new Map<string, string | undefined>();
 
   const fail = (message: string) => new ConnectionsError({ message });
   const asFailure = <A, R>(
@@ -535,6 +542,7 @@ const make = Effect.gen(function* () {
     sheetOpen: Effect.fn("Accounts.sheetOpen")(function* ({ site, requestId }) {
       yield* refuseOwnHostsHere([site]);
       const request = (yield* store.read).loginRequests.find((r) => r.id === requestId);
+      openedFrom.set(site, requestId);
       yield* asFailure(
         vault.call(
           "/sheet/open",
@@ -558,11 +566,14 @@ const make = Effect.gen(function* () {
     sheetInput: Effect.fn("Accounts.sheetInput")((site, input) =>
       asFailure(vault.call("/sheet/input", { site, input }, Ok)).pipe(Effect.asVoid),
     ),
-    sheetClose: Effect.fn("Accounts.sheetClose")(function* (site, done) {
+    sheetClose: Effect.fn("Accounts.sheetClose")(function* (site, done, requestId) {
+      const card = requestId ?? openedFrom.get(site);
       yield* asFailure(vault.call("/sheet/close", { site, done }, Ok, { timeoutMs: 60_000 }));
+      openedFrom.delete(site);
       if (!done) return;
       // A check on the bot computer's screen is passed there, not in the account's sheet.
-      const onSheet = (r: LoginRequest) => r.site === site && r.check?.browser !== "computer";
+      const onSheet = (r: LoginRequest) =>
+        r.id === card && r.site === site && r.check?.browser !== "computer";
       const answered = (yield* store.read).loginRequests.filter(onSheet);
       yield* asFailure(
         store.mutate((file) => {

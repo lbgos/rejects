@@ -465,7 +465,12 @@ export const CONNECTIONS_ENDPOINTS = {
   },
   sheetClose: {
     path: "/api/connections/sheet/close",
-    payload: Schema.Struct({ site: AccountSite, done: Schema.Boolean }),
+    payload: Schema.Struct({
+      site: AccountSite,
+      done: Schema.Boolean,
+      /** The card the sheet was opened from: Done answers that one only. */
+      requestId: Schema.optional(Schema.String),
+    }),
     success: Ok,
     scope: AuthOrchestrationOperateScope,
   },

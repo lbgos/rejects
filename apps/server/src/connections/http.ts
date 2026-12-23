@@ -78,8 +78,8 @@ export const layer = Layer.unwrap(
       route(CONNECTIONS_ENDPOINTS.sheetInput, ({ site, input }) =>
         accounts.sheetInput(site, input).pipe(Effect.map(ok)),
       ),
-      route(CONNECTIONS_ENDPOINTS.sheetClose, ({ site, done }) =>
-        accounts.sheetClose(site, done).pipe(Effect.map(ok)),
+      route(CONNECTIONS_ENDPOINTS.sheetClose, ({ site, done, requestId }) =>
+        accounts.sheetClose(site, done, requestId).pipe(Effect.map(ok)),
       ),
       route(CONNECTIONS_ENDPOINTS.loginRequests, () => accounts.pending),
       route(CONNECTIONS_ENDPOINTS.secretChoosePage, ({ id }) => accounts.choosePage(id)),

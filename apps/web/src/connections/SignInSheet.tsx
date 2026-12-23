@@ -85,10 +85,13 @@ function useSheetBox(): SheetBox {
 export function SignInSheet({
   environmentId,
   site,
+  requestId,
   onClose,
 }: {
   environmentId: EnvironmentId;
   site: string;
+  /** The card it was opened from; none when opened from Connections. */
+  requestId?: string;
   onClose: (done: boolean) => void;
 }) {
   const phone = useMediaQuery("max-md");
@@ -282,7 +285,11 @@ export function SignInSheet({
 
   const close = (done: boolean) => {
     setClosing(true);
-    botRequest(environmentId, CONNECTIONS_ENDPOINTS.sheetClose, { site, done }).then(
+    botRequest(environmentId, CONNECTIONS_ENDPOINTS.sheetClose, {
+      site,
+      done,
+      ...(requestId === undefined ? {} : { requestId }),
+    }).then(
       () => onClose(done),
       (error: unknown) => {
         toastManager.add({

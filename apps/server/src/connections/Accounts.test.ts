@@ -87,7 +87,11 @@ const setup = (
         Layer.mock(BotStore.BotStore)({
           owner: (id) =>
             Effect.succeed(
-              id === research.threadId || id === WAKE || wakes.has(id) ? research : undefined,
+              id === research.threadId || id === WAKE || wakes.has(id)
+                ? research
+                : id === second.threadId
+                  ? second
+                  : undefined,
             ),
           get: (id) =>
             Effect.succeed(
@@ -239,6 +243,13 @@ const browse = (threadId: ThreadId, action: "open" | "type", loginHosts: string[
     );
   });
 
+/** Done on the sheet that the site's one card opened. */
+const tapDone = Effect.fnUntraced(function* (site: string) {
+  const accounts = yield* Accounts.Accounts;
+  const card = (yield* accounts.pending).find((request) => request.site === site);
+  yield* accounts.sheetClose(site, true, card?.id);
+});
+
 it.effect("a login request posts one card and push, and Done grants and wakes the bot", () => {
   const { layer, pushes, launched } = setup({ createdBy: "user" });
   return Effect.gen(function* () {
@@ -263,7 +274,7 @@ it.effect("a login request posts one card and push, and Done grants and wakes th
     });
     assert.deepEqual(pushes, ["Research needs you to sign in to olx.ua"]);
 
-    yield* accounts.sheetClose("olx.ua", true);
+    yield* tapDone("olx.ua");
     assert.deepEqual(yield* accounts.pending, []);
     assert.deepEqual((yield* (yield* Store.ConnectionStore).read).accounts["olx.ua"], [
       { botThreadId: research.threadId, scheduledWrites: false },
@@ -283,6 +294,43 @@ it.effect("a login request posts one card and push, and Done grants and wakes th
       "Research needs you to sign in to olx.ua",
       "Research needs you to sign in to olx.ua",
     ]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each([
+  { from: "a card the client names", opens: "Agents", names: "Research", granted: ["Research"] },
+  { from: "the card that opened it", opens: "Research", granted: ["Research"] },
+  { from: "Connections", granted: [] },
+] as const)("Done on a sheet from $from answers $granted only", (row) => {
+  const { layer, launched, vaultCalls } = setup({ createdBy: "user" });
+  return Effect.gen(function* () {
+    const accounts = yield* Accounts.Accounts;
+    const store = yield* Store.ConnectionStore;
+    const kept = { botThreadId: ThreadId.make("kept"), scheduledWrites: true };
+    yield* store.mutate((file) => ({ ...file, accounts: { "olx.ua": [kept] } }));
+    const cards: Record<string, string> = {};
+    for (const bot of [research, second]) {
+      yield* accounts.requestLogin(scope(bot.threadId), { site: "olx.ua", reason: "Read" });
+      cards[bot.name] = (yield* accounts.pending).find((r) => r.botThreadId === bot.threadId)!.id;
+    }
+    yield* accounts.sheetOpen({
+      site: "olx.ua",
+      ...("opens" in row ? { requestId: cards[row.opens] } : {}),
+    });
+    assert.deepInclude(vaultCalls.find((c) => c.path === "/sheet/open")?.body, {
+      refuse: ["bots.example.com"],
+    });
+    yield* accounts.sheetClose("olx.ua", true, "names" in row ? cards[row.names] : undefined);
+    const granted = row.granted.map(() => research.threadId);
+    assert.deepEqual((yield* store.read).accounts["olx.ua"], [
+      kept,
+      ...granted.map((botThreadId) => ({ botThreadId, scheduledWrites: false })),
+    ]);
+    assert.deepEqual(
+      (yield* accounts.pending).map((r) => r.id),
+      Object.values(cards).filter((id) => granted.length === 0 || id !== cards.Research),
+    );
+    assert.lengthOf(launched, granted.length);
   }).pipe(Effect.provide(layer));
 });
 
@@ -355,7 +403,7 @@ it.effect.each([
     return Effect.gen(function* () {
       const accounts = yield* Accounts.Accounts;
       yield* accounts.requestLogin(scope(thread), { site: "olx.ua", reason: "Message the seller" });
-      yield* accounts.sheetClose("olx.ua", true);
+      yield* tapDone("olx.ua");
       assert.deepEqual(dispatched, []);
       const [wake, ...more] = launched;
       if (wake === undefined) return assert.fail("No wake was launched.");
@@ -385,7 +433,7 @@ it.effect.each([
       reason: "Message the seller",
     });
     const [request] = yield* accounts.pending;
-    yield* accounts.sheetClose("olx.ua", true);
+    yield* tapDone("olx.ua");
     assert.deepEqual(launched, []);
     assert.deepEqual(kept, [
       {
@@ -581,7 +629,7 @@ it.effect("the card's page choice opens a sheet request that lets request_login 
     assert.deepEqual(pushes, []);
     assert.equal(yield* ask, Accounts.loginAsked("olx.ua"));
 
-    yield* accounts.sheetClose("olx.ua", true);
+    yield* tapDone("olx.ua");
     assert.lengthOf(launched, 1);
     // Disconnect forgets the choice: the next sign-in starts with the card again.
     yield* accounts.revoke("olx.ua");
@@ -741,7 +789,7 @@ it.effect(
         check: { label: "Cloudflare check", browser: "account" },
       });
 
-      yield* accounts.sheetClose("olx.ua", true);
+      yield* tapDone("olx.ua");
       assert.deepEqual(yield* accounts.pending, []);
       assert.lengthOf(launched, 1);
       assert.include(
@@ -777,7 +825,7 @@ it.effect("a check on the bot computer's screen ends with Done, not with the sig
       browser: "computer",
     });
     assert.match(stop, /shop\.example shows a Cloudflare check/);
-    yield* accounts.sheetClose("shop.example", true);
+    yield* tapDone("shop.example");
     const [request] = yield* accounts.pending;
     assert.deepInclude(request, {
       site: "shop.example",
