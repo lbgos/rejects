@@ -84,6 +84,10 @@ export interface BotSwitchShape {
    */
   readonly onSince: Effect.Effect<number | null>;
   readonly isBotThread: (id: ThreadId) => Effect.Effect<boolean>;
+  /** Every bot's own chat. */
+  readonly chats: Effect.Effect<ReadonlyArray<ThreadId>>;
+  /** A bot's own chat that goes on by itself after a restart: bots are on and it is under its cap. */
+  readonly resumesAfterRestart: (id: ThreadId) => Effect.Effect<boolean>;
   /** Runs a step that starts bot work, or refuses it. Switching off waits for the step to end. */
   readonly hold: <A, E, R>(start: Effect.Effect<A, E, R>) => Effect.Effect<A, E | BotsOffError, R>;
   /** `hold` for a step that may belong to a bot or not; asks only while bots are off. */
@@ -115,6 +119,8 @@ export const BotSwitch = Context.Reference<BotSwitchShape>("t3/bots/BotSwitch", 
     inForce: Effect.succeed(NEVER_TOLD),
     onSince: Effect.succeed(null),
     isBotThread: () => Effect.succeed(false),
+    chats: Effect.succeed([]),
+    resumesAfterRestart: () => Effect.succeed(false),
     hold: (start) => start,
     holdIf: (_isBotWork, start) => start,
     run: (work) => work,
@@ -335,6 +341,17 @@ const make = Effect.gen(function* () {
     })),
     onSince: Effect.sync(() => state.onSince),
     isBotThread: (id) => store.owner(id).pipe(Effect.map((bot) => bot !== undefined)),
+    chats: store.list.pipe(
+      Effect.map((bots) => bots.map(({ threadId }) => threadId)),
+      Effect.orElseSucceed(() => []),
+    ),
+    resumesAfterRestart: Effect.fnUntraced(function* (id) {
+      if (!state.enabled || (yield* store.owner(id))?.threadId !== id) return false;
+      return yield* store.assertBudget(id).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+    }),
     hold,
     holdIf,
     run,

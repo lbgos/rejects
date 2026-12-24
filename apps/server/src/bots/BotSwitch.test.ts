@@ -94,6 +94,41 @@ const serve = (botSwitch: BotSwitch.BotSwitchShape, stop: Effect.Effect<void>) =
   );
 
 describe("BotSwitch", () => {
+  it.effect("lets only a bot's own chat go on after a restart, on and under its cap", () =>
+    Effect.gen(function* () {
+      let capped = false;
+      const other = ThreadId.make("side");
+      const botSwitch = yield* Layer.build(
+        Layer.fresh(
+          BotSwitch.layer.pipe(
+            Layer.provide(
+              Layer.mock(BotStore.BotStore)({
+                // The bot owns both threads; only one is its chat.
+                owner: (id) =>
+                  Effect.succeed(
+                    id === BOT || id === other ? ({ threadId: BOT } as BotRecord) : undefined,
+                  ),
+                assertBudget: () =>
+                  capped
+                    ? Effect.fail(new BotStore.BotStoreError({ operation: "cap" }))
+                    : Effect.void,
+              }),
+            ),
+          ),
+        ),
+      ).pipe(Effect.map(Context.get(BotSwitch.BotSwitch)));
+      const resumes = Effect.forEach([BOT, other, ThreadId.make("deleted")], (id) =>
+        botSwitch.resumesAfterRestart(id),
+      );
+      assert.deepEqual(yield* resumes, [true, false, false]);
+      capped = true;
+      assert.deepEqual(yield* resumes, [false, false, false]);
+      capped = false;
+      yield* botSwitch.set(off, Effect.void);
+      assert.deepEqual(yield* resumes, [false, false, false]);
+    }).pipe(Effect.provide(layerFiles)),
+  );
+
   it.effect("answers the hub as the contract says, and takes no other credential", () =>
     Effect.gen(function* () {
       const botSwitch = yield* build;

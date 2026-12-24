@@ -399,6 +399,10 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
+  /** Whether the restart recovery asked for this run to be continued. */
+  readonly hasRestartContinuation: (runId: RunId) => Effect.Effect<boolean, OrchestratorV2Error>;
+  /** Starts the next waiting run of an idle thread; a run that cannot start fails or stays. */
+  readonly startQueuedRun: (threadId: ThreadId) => Effect.Effect<void, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
     threadId: ThreadId,
@@ -3437,6 +3441,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         })),
     ]);
   });
+
+  const hasRestartContinuation = Effect.fn("Orchestrator.hasRestartContinuation")(
+    function* (runId: RunId) {
+      return Option.isSome(yield* effectOutbox.get(`effect:restart-continuation:${runId}`));
+    },
+    Effect.mapError(
+      (cause) =>
+        new OrchestratorDispatchError({
+          commandId: CommandId.make("command:system:restart-continuation"),
+          commandType: "message.dispatch",
+          cause,
+        }),
+    ),
+  );
+  const startQueuedRun = Effect.fn("Orchestrator.startQueuedRun")(
+    function* (threadId: ThreadId) {
+      yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
+    },
+    Effect.mapError(
+      (cause) =>
+        new OrchestratorDispatchError({
+          commandId: CommandId.make("command:system:start-queued-run"),
+          commandType: "message.dispatch",
+          cause,
+        }),
+    ),
+  );
 
   const resumeQueuedRuns = Effect.gen(function* () {
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
@@ -11778,7 +11809,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ["runs", "messages", "nodes", "attempts", "subagents", "turnItems"],
       // Cancelling reads the queued run's own message and root node, never a settled leaf.
       {
-        turnItemTypes: [],
+        turnItemTypes: ["user_message"],
+        turnItemRunIds: [command.runId],
         messageRoles: ["user"],
         messageRunIds: [command.runId],
         omitSettledLeafNodes: true,
@@ -11812,6 +11844,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     yield* emitQueuedRunCancellation({ command, events, projection, run: queuedRun, now });
     const emitEvent = emit(events, command);
+    // A waiting message that a restart showed in the chat leaves it again, never sent.
+    for (const item of projection.turnItems) {
+      if (
+        item.type !== "user_message" ||
+        item.runId !== queuedRun.id ||
+        item.inputIntent !== "turn_start" ||
+        queuedRun.startedAt !== null
+      )
+        continue;
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId: command.threadId,
+        runId: queuedRun.id,
+        providerInstanceId: queuedRun.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...item,
+          inputIntent: "queued_turn",
+          status: "cancelled",
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
+    }
     const guest = queuedMessage?.context?.guest;
     if (guest !== undefined) {
       const thread = guestShareAfterCancelledSend(projection.thread, guest, now);
@@ -16306,6 +16362,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   return OrchestratorV2.of({
     resumeQueuedRuns,
+    hasRestartContinuation,
+    startQueuedRun,
     recoverDelegatedTasks,
     recoverDelegatedTask,
     cancelDelegatedTask,
