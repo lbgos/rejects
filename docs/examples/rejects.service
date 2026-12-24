@@ -17,6 +17,8 @@ ExecStart=/opt/node/bin/node /opt/rejects/apps/server/dist/bin.mjs serve --mode 
 Restart=on-failure
 RestartSec=5
 MemoryMax=1200M
+# Typed passwords pass through this process on the sign-in sheet: keep them out of core dumps.
+LimitCORE=0
 UMask=0027
 NoNewPrivileges=yes
 CapabilityBoundingSet=

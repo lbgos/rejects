@@ -416,6 +416,7 @@ export function ConnectionsScreen({
         <SignInSheet
           environmentId={environmentId}
           site={sheet}
+          requestId={null}
           onClose={() => {
             setSheet(null);
             refresh();

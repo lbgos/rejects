@@ -138,8 +138,13 @@ case "$port" in
 esac
 { [ "$port" -ge 1024 ] && [ "$port" -le 65535 ]; } || refuse
 mkdir -p "$HOME/profiles/$profile"
+# The last run's open tabs, in two copies, with what was typed on them. Sign-ins are in other files.
+rm -rf -- "$HOME/profiles/$profile/Default/Sessions" "$HOME/profiles/$profile/Default/Sessions_Encrypted"
+# What a person types on the sign-in sheet is in the browser's memory: no crash writes it to disk.
+ulimit -c 0
 exec '@BROWSER@' @HEADLESS@ --remote-debugging-pipe --user-data-dir="$HOME/profiles/$profile" \
   --no-first-run --no-default-browser-check --disable-dev-shm-usage --disable-gpu \
+  --disable-crash-reporter --disable-breakpad \
   --disable-blink-features=AutomationControlled --window-size=390,844 --lang=en-US \
   --proxy-server="http://127.0.0.1:$port" --proxy-bypass-list='<-loopback>' \
   --host-resolver-rules='MAP * ~NOTFOUND , EXCLUDE 127.0.0.1' \

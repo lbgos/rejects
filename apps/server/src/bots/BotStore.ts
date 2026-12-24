@@ -349,6 +349,8 @@ export class BotStore extends Context.Service<
     readonly closeLocalSignIn: Effect.Effect<void, BotStoreError>;
     /** Keeps a host the signed-in owner opened this app on. */
     readonly noteAppHost: (host: string) => Effect.Effect<void, BotStoreError>;
+    /** This app's own hosts and the sign-in page's in front of it, as far as the server knows them. */
+    readonly appHosts: Effect.Effect<ReadonlyArray<string>>;
     /** Why no bot may have an account on this site; undefined for any other site. */
     readonly signInRefusal: (site: string) => Effect.Effect<string | undefined>;
     readonly bridged: (id: ThreadId) => Effect.Effect<boolean>;
@@ -478,6 +480,10 @@ const make = Effect.gen(function* () {
     if (bot && total(bot.threadId, yield* now) >= bot.dailyTokenCap)
       return yield* new BotStoreError({ operation: "cap" });
   });
+  const appHosts = Effect.sync(() => [
+    ...(state.appHosts ?? []),
+    ...(config.trustedProxyAuth?.signInHost ? [config.trustedProxyAuth.signInHost] : []),
+  ]);
   return BotStore.of({
     localSignInOpen: Effect.sync(() => state.localSignInClosed !== true),
     closeLocalSignIn: mutate(() =>
@@ -494,13 +500,8 @@ const make = Effect.gen(function* () {
             }),
           );
     },
-    signInRefusal: (site) =>
-      Effect.sync(() =>
-        signInRefusal(site, [
-          ...(state.appHosts ?? []),
-          ...(config.trustedProxyAuth?.signInHost ? [config.trustedProxyAuth.signInHost] : []),
-        ]),
-      ),
+    appHosts,
+    signInRefusal: (site) => Effect.map(appHosts, (hosts) => signInRefusal(site, hosts)),
     stewardCursor: Effect.sync(() => state.steward?.sequence),
     stewardRemoved: Effect.sync(() => state.stewardRemoved === true),
     stewardDelivery: Effect.fn("BotStore.stewardDelivery")(function* (key) {

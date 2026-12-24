@@ -143,14 +143,15 @@ describe("browser API CORS", () => {
 });
 
 describe("untraced requests", () => {
-  it.effect("keeps signed URLs and private chats out of HTTP server spans", () =>
+  it.effect("keeps signed URLs, private chats and the sign-in sheet out of HTTP server spans", () =>
     Effect.gen(function* () {
       const serverSpans: Array<string> = [];
       const layerTracer = Layer.succeed(
         Tracer.Tracer,
         Tracer.make({
           span: (options) => {
-            if (options.kind === "server") serverSpans.push(options.name);
+            if (options.kind === "server" || options.name === "typed")
+              serverSpans.push(options.name);
             return new Tracer.NativeSpan(options);
           },
         }),
@@ -165,11 +166,19 @@ describe("untraced requests", () => {
             HttpServerResponse.empty(),
           );
           yield* router.add("POST", PRIVATE_CHAT_ENDPOINTS.open.path, HttpServerResponse.empty());
+          yield* router.add(
+            "POST",
+            "/api/connections/sheet/*",
+            Effect.withSpan(Effect.succeed(HttpServerResponse.empty()), "typed"),
+          );
           yield* router.add("GET", "/api/environment", HttpServerResponse.empty());
         }),
       );
       const services = yield* Layer.build(
-        HttpRouter.serve(layerRoutes, { disableListenLog: true, disableLogger: true }).pipe(
+        HttpRouter.serve(layerRoutes.pipe(Layer.provide(ServerHttp.layerUntracedSheet)), {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
           ServerHttp.withUntracedRequests,
           Layer.provideMerge(NodeHttpServer.layerTest),
           Layer.provide(layerTracer),
@@ -177,7 +186,7 @@ describe("untraced requests", () => {
       );
       const client = Context.get(services, HttpClient.HttpClient);
 
-      // Each URL is a bearer credential: url.full and url.path would carry it.
+      // A signed URL is a bearer credential; the sheet's spans would time each typed letter.
       for (const request of [
         HttpClientRequest.get(`${ASSET_ROUTE_PREFIX}/payload.signature/image.png`),
         HttpClientRequest.get(`${ASSET_ROUTE_PREFIX}/payload.signature/image.png?v=1`),
@@ -195,6 +204,7 @@ describe("untraced requests", () => {
           "/api/private/%6fpen",
           "/api/private/open;x=1",
         ].map((path) => HttpClientRequest.post(path)),
+        HttpClientRequest.post("/api/connections/sheet/input"),
       ]) {
         expect((yield* client.execute(request)).status).toBe(204);
       }

@@ -1,4 +1,8 @@
-import { type EnvironmentId, type AuthEnvironmentScope } from "@t3tools/contracts";
+import {
+  type EnvironmentId,
+  type AuthEnvironmentScope,
+  SIGN_IN_SHEET_PATH_PREFIX,
+} from "@t3tools/contracts";
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
 import { executeAtomQuery, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Effect from "effect/Effect";
@@ -65,6 +69,7 @@ export async function postToEnvironment(
     Effect.provideService(FetchHttpClient.RequestInit, {
       credentials: authorization === null ? "include" : "omit",
     }),
+    Effect.withTracerEnabled(!path.startsWith(SIGN_IN_SHEET_PATH_PREFIX)),
   );
   const result = await executeAtomQuery(appAtomRegistry, connectionAtomRuntime.atom(effect), {
     ...(signal ? { signal } : {}),

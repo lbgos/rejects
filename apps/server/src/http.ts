@@ -5,6 +5,7 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   PRIVATE_CHAT_ENDPOINTS,
+  SIGN_IN_SHEET_PATH_PREFIX,
 } from "@t3tools/contracts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { processSwapReturnPath } from "@t3tools/shared/processSwap";
@@ -399,6 +400,8 @@ for (const path of [
   AI_ENDPOINTS.saveConnection.path,
   AI_ENDPOINTS.complete.path,
   ...Object.values(PRIVATE_CHAT_ENDPOINTS).map((endpoint) => endpoint.path),
+  // What a person types on the sign-in sheet.
+  `${SIGN_IN_SHEET_PATH_PREFIX}*`,
   // Signed URLs carry bearer tokens in the path, so they never reach a trace.
   `${WEBHOOK_ROUTE_PREFIX}/*`,
   `${ASSET_ROUTE_PREFIX}/*`,
@@ -409,6 +412,17 @@ for (const path of [
 // HttpRouter.serve builds routes privately; provide the server-wide TracerDisabledWhen to the served layer.
 const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)(
   ({ url }) => untracedRoutes.find("GET", url) !== undefined,
+);
+
+/** The switch above drops only a request's own span; here the sign-in check and the calls inside go too. */
+export const layerUntracedSheet = HttpRouter.middleware(
+  (httpEffect) =>
+    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+      request.url.startsWith(SIGN_IN_SHEET_PATH_PREFIX)
+        ? Effect.withTracerEnabled(httpEffect, false)
+        : httpEffect,
+    ),
+  { global: true },
 );
 
 export const withUntracedRequests = Layer.provide(layerUntracedRequests);

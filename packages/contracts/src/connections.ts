@@ -376,6 +376,8 @@ export type SheetFrame = typeof SheetFrame.Type;
 
 const Ok = Schema.Struct({});
 
+/** Each request there is a few typed letters, so nothing may trace one: a span keeps their time. */
+export const SIGN_IN_SHEET_PATH_PREFIX = "/api/connections/sheet/";
 export const CONNECTIONS_ENDPOINTS = {
   state: {
     path: "/api/connections/state",
@@ -465,7 +467,12 @@ export const CONNECTIONS_ENDPOINTS = {
   },
   sheetClose: {
     path: "/api/connections/sheet/close",
-    payload: Schema.Struct({ site: AccountSite, done: Schema.Boolean }),
+    payload: Schema.Struct({
+      site: AccountSite,
+      done: Schema.Boolean,
+      /** The card the sheet was opened from, null for none: Done answers that one only. */
+      requestId: Schema.optional(Schema.NullOr(Schema.String)),
+    }),
     success: Ok,
     scope: AuthOrchestrationOperateScope,
   },

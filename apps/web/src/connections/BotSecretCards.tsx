@@ -72,7 +72,7 @@ export function BotSecretCards({
 }) {
   const [requests, setRequests] = useState<ReadonlyArray<BotSecret>>([]);
   const [handled, setHandled] = useState(0);
-  const [sheet, setSheet] = useState<string | null>(null);
+  const [sheet, setSheet] = useState<{ site: string; requestId: string } | null>(null);
   const key = refreshKey === null ? null : `${refreshKey}:${handled}`;
   const connected = Option.isSome(usePreparedConnection(environmentId));
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the server's open requests; the key marks when they may have changed
@@ -94,7 +94,7 @@ export function BotSecretCards({
     botRequest(environmentId, CONNECTIONS_ENDPOINTS.secretChoosePage, { id: card[0]!.id })
       .then(({ site, requestId }) =>
         botRequest(environmentId, CONNECTIONS_ENDPOINTS.sheetOpen, { site, requestId }).then(() =>
-          setSheet(site),
+          setSheet({ site, requestId }),
         ),
       )
       .then(refresh, (error: unknown) => {
@@ -120,7 +120,8 @@ export function BotSecretCards({
         : createPortal(
             <SignInSheet
               environmentId={environmentId}
-              site={sheet}
+              site={sheet.site}
+              requestId={sheet.requestId}
               onClose={() => {
                 setSheet(null);
                 refresh();

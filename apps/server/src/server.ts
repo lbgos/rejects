@@ -1075,6 +1075,7 @@ const layerMakeRoutes = layerMakeRoutesWithBots.pipe(
   Layer.provide(layerCommandReadiness),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),
+  Layer.provide(ServerHttp.layerUntracedSheet),
 );
 
 const layerMakeServer = Layer.unwrap(
