@@ -63,8 +63,9 @@ case "$cmd" in
     [ "$#" -eq 2 ] || refuse
     [ -d "$dir" ] || refuse
     rc=0
-    # Only what a sign-in needs: caches and components Chrome downloads by itself are left out.
-    tar -c -C "$dir" --exclude='*Cache*' --exclude='*cache*' --exclude='Crashpad' --exclude='Singleton*' \
+    # Only what a sign-in needs: caches and components Chrome downloads by itself are left out, and so
+    # are the open tabs, which hold what was typed on them.
+    tar -c -C "$dir" --exclude='./Default/Sessions' --exclude='./Default/Sessions_Encrypted' --exclude='*Cache*' --exclude='*cache*' --exclude='Crashpad' --exclude='Singleton*' \
       --exclude='BrowserMetrics*' --exclude='WasmTtsEngine' --exclude='OnDeviceHeadSuggestModel' \
       --exclude='CertificateRevocation' --exclude='ActorSafetyLists' --exclude='optimization_guide*' \
       --exclude='Safe Browsing*' --exclude='component_crx_cache' --exclude='extensions_crx_cache' \
@@ -85,6 +86,8 @@ rm -rf -- "$dir/Default/Sessions" "$dir/Default/Sessions_Encrypted"
 tmp="/run/tools-sessions/$inst/.tmp-$profile"
 rm -rf -- "$tmp"; mkdir -- "$tmp"
 export TMPDIR="$tmp"
+# What a person types on the sign-in sheet is in the browser's memory: no crash writes it to disk.
+ulimit -c 0
 set -- --remote-debugging-pipe "--user-data-dir=$dir" --no-first-run --no-default-browser-check \
   --disable-dev-shm-usage --disk-cache-size=1048576 --disable-crash-reporter --password-store=basic \
   --disable-blink-features=AutomationControlled --window-size=390,844 --lang=en-US \
