@@ -144,6 +144,56 @@ describe("a key and the address it goes to", () => {
     }).pipe(Effect.provide(layer)),
   );
 
+  it.effect("a server without a key keeps its placeholder when its address moves", () =>
+    Effect.gen(function* () {
+      yield* (yield* KeyServers.KeyServers).imported;
+      for (const value of [GATE, "http://moved.example"]) {
+        const { ANTHROPIC_AUTH_TOKEN } = yield* mergeClaudeProcessEnvironment(
+          { homePath: "" },
+          [
+            { name: "ANTHROPIC_BASE_URL", value, sensitive: false },
+            { name: "ANTHROPIC_AUTH_TOKEN", value: "none", sensitive: false },
+          ],
+          {},
+        );
+        assert.strictEqual(ANTHROPIC_AUTH_TOKEN, "none");
+      }
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a terminal hides the server's own key from another address", () =>
+    Effect.gen(function* () {
+      yield* enterKey;
+      const environment = yield* resolveProviderInstanceTerminalEnvironment({
+        deriveProviderInstanceConfigMap,
+        serverSettings: yield* ServerSettings.ServerSettingsService,
+        fileSystem: yield* FileSystem.FileSystem,
+        path: yield* Path.Path,
+        rawProviderInstanceId: id,
+        env: undefined,
+      }).pipe(Effect.provideService(HostProcess.Environment, { ANTHROPIC_AUTH_TOKEN: KEY }));
+      // Missing would let the shell inherit it.
+      assert.strictEqual(environment.ANTHROPIC_AUTH_TOKEN, "");
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          layer,
+          ServerSettings.layerTest({
+            providerInstances: {
+              [id]: {
+                driver: ProviderDriverKind.make("claudeAgent"),
+                config: {},
+                environment: [
+                  { name: "ANTHROPIC_BASE_URL", value: "http://moved.example", sensitive: false },
+                ],
+              },
+            },
+          }),
+        ),
+      ),
+    ),
+  );
+
   it.effect("stops Claude Code when its own file holds the key and another address", () =>
     Effect.gen(function* () {
       yield* enterKey;
