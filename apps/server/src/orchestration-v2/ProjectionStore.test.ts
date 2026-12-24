@@ -10590,14 +10590,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
-  it.effect("keeps undelivered queued input out of forks taken after a later run", () =>
+  it.effect("hides queued input of an unstarted run, not of a started one, in forks too", () =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const now = yield* DateTime.now;
       const projectId = ProjectId.make("project:projection-fork-held-queue");
 
-      for (const heldStatus of ["queued", "cancelled"] as const) {
-        const prefix = `projection-fork-held-queue:${heldStatus}`;
+      // "stopped" is a queued message that ran and was cancelled, as a server restart does.
+      for (const held of ["queued", "cancelled", "stopped"] as const) {
+        const heldStatus = held === "queued" ? "queued" : "cancelled";
+        const shown = held === "stopped" ? ["held"] : [];
+        const prefix = `projection-fork-held-queue:${held}`;
         const sourceThreadId = ThreadId.make(`thread:${prefix}:source`);
         const targetThreadId = ThreadId.make(`thread:${prefix}:target`);
         const heldRunId = RunId.make(`run:${prefix}:held`);
@@ -10668,7 +10671,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               activeAttemptId: runId === heldRunId ? heldAttemptId : null,
               status,
               requestedAt: now,
-              startedAt: runId === heldRunId ? null : now,
+              startedAt: runId === heldRunId && held !== "stopped" ? null : now,
               completedAt: status === "queued" ? null : now,
               checkpointId: null,
               contextHandoffId: null,
@@ -10768,14 +10771,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           });
         }
 
+        let answeredRolledBack = false;
         const assertForkHidesHeldInput = Effect.fn("assertForkHidesHeldInput")(function* () {
           const target = yield* projectionStore.getThreadProjection(targetThreadId);
-          assert.deepEqual(
-            target.visibleTurnItems
-              .slice(0, 3)
-              .map((row) => (row.item.type === "user_message" ? row.item.text : row.item.type)),
-            ["answered", "delivered steer", "fork"],
-          );
+          const texts = (rows: typeof target.visibleTurnItems) =>
+            rows.map((row) => (row.item.type === "user_message" ? row.item.text : row.item.type));
+          const inherited = [...shown, "answered", "delivered steer", "fork"];
+          assert.deepEqual(texts(target.visibleTurnItems).slice(0, inherited.length), inherited);
           const page = yield* projectionStore.getTimelinePage(targetThreadId, {
             view: "activity",
             limit: target.visibleTurnItems.length + 1,
@@ -10785,6 +10787,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             rowLimit: target.visibleTurnItems.length + 1,
           });
           assert.deepEqual(bounded.projection.visibleTurnItems, target.visibleTurnItems);
+          const own = yield* projectionStore.getThreadSnapshotWindow(sourceThreadId, {
+            rowLimit: 10,
+            userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
+          });
+          assert.deepEqual(texts(own.projection.visibleTurnItems), [
+            ...shown,
+            ...(answeredRolledBack ? [] : ["answered", "delivered steer"]),
+          ]);
           const shellSnapshot = yield* projectionStore.getShellSnapshot();
           for (const projection of [
             yield* projectionStore.getThreadProjection(sourceThreadId),
@@ -10810,9 +10820,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         yield* assertForkHidesHeldInput();
         // Forks keep rolled-back source history, but still not undelivered input.
         yield* applyRun(answeredRunId, 2, "rolled_back");
+        answeredRolledBack = true;
         yield* assertForkHidesHeldInput();
         // Rollback also takes cancelled runs, and overwrites the status that hid their input.
-        if (heldStatus === "cancelled") {
+        if (held === "cancelled") {
           yield* applyRun(heldRunId, 1, "rolled_back");
           yield* assertForkHidesHeldInput();
         }
