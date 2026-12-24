@@ -80,6 +80,8 @@ port="$3"
 case "$port" in "" | *[!0-9]*) refuse ;; esac
 { [ "$port" -ge 1024 ] && [ "$port" -le 65535 ]; } || refuse
 mkdir -p -- "$dir"
+# The last run's open tabs, in two copies, with what was typed on them. Sign-ins are in other files.
+rm -rf -- "$dir/Default/Sessions" "$dir/Default/Sessions_Encrypted"
 tmp="/run/tools-sessions/$inst/.tmp-$profile"
 rm -rf -- "$tmp"; mkdir -- "$tmp"
 export TMPDIR="$tmp"
