@@ -81,6 +81,19 @@ export const enterCgroup = (
     ? { command, args }
     : { command: "/bin/sh", args: ["-c", ENTER_SCRIPT, "bot-sandbox", procs, command, ...args] };
 
+// Runs nothing without the filter's file; bwrap itself refuses one the kernel does not take.
+const FILTER_SCRIPT =
+  '[ -r "$1" ] || { echo "bot sandbox: could not read $1" >&2; exit 126; }; exec 9<"$1"; shift; exec "$@"';
+
+/** `command` is bwrap; it closes the filter's descriptor before the sandboxed command starts. */
+export const withFilter = (filter: string, bwrap: string, args: ReadonlyArray<string>) => ({
+  command: "/bin/sh",
+  args: ["-c", FILTER_SCRIPT, "bot-sandbox", filter, bwrap, "--seccomp", "9", ...args],
+});
+
+/** Exits 0 when it may not listen. Only our filter refuses that; a container has a filter of its own. */
+export const FILTER_PROBE = `const s=require("node:net").createServer();s.on("error",(e)=>process.exit(e.code==="EPERM"?0:1));s.listen(0,"127.0.0.1",()=>process.exit(1));`;
+
 export const LOOPBACK_PROBE = `const s=require("node:net").connect(Number(process.argv[1]),"127.0.0.1");s.on("connect",()=>process.exit(0));s.on("error",()=>process.exit(1));setTimeout(()=>process.exit(1),3000);`;
 
 export const netRuleMissingReason = (detail: string) =>
@@ -383,6 +396,9 @@ export const sandboxedDriverReason = (driver: string) => {
 
 export const brokenBwrapReason = (detail: string) =>
   `The bot sandbox is on, but bubblewrap cannot create a sandbox on this server (${detail}), so the bot did not run. Unprivileged user namespaces must work, and the server's systemd unit must not set RestrictSUIDSGID=yes; or ${SANDBOX_OFF_HINT}.`;
+
+export const filterMissingReason = (detail: string) =>
+  `The bot sandbox needs a filter that keeps bots off this machine's own sockets, but it cannot be loaded (${detail}), so the bot did not run. The server needs an x86-64 or arm64 processor and a kernel with CONFIG_SECCOMP_FILTER; or ${SANDBOX_OFF_HINT}.`;
 
 /** A command that refuses to run: it prints why and exits 126, for spawn paths that cannot fail. */
 export const refusalCommand = (reason: string) => ({
