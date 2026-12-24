@@ -24,6 +24,7 @@ import {
 } from "@t3tools/contracts";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -54,12 +55,15 @@ import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { type AiAddress, isInsecure, lookUp, parseAddress, sendTo } from "./address.ts";
 import { AiError } from "./AiError.ts";
 import {
-  type AiChangedElsewhereError,
+  AiChangedElsewhereError,
   type AiFile,
   AiStore,
   type AiStoreUnreadableError,
   AiStoreWriteError,
+  isUnattended,
   type StoredConnection,
+  type StoredOwnModel,
+  type StoredPreset,
 } from "./AiStore.ts";
 import { KeyServers } from "./KeyServers.ts";
 import {
@@ -83,7 +87,13 @@ import {
   startCodexSignIn,
 } from "./signIn.ts";
 import { NO_KEY } from "./claudeKeys.ts";
-import { type AiSource, keyHeaders, readSources, SERVICE_ADDRESS } from "./sources.ts";
+import {
+  type AiSource,
+  keyHeaders,
+  readSources,
+  serverBehind,
+  SERVICE_ADDRESS,
+} from "./sources.ts";
 
 /** One connection's server, fixed at the address that was checked when it was opened. */
 export interface AiReach {
@@ -153,6 +163,8 @@ export class AiConnections extends Context.Service<
     ) => Effect.Effect<AiReach, AiError>;
     /** Only for private chat, which connects from a place of its own. Others use `open`. */
     readonly privateTarget: (connectionId: string) => Effect.Effect<AiPrivateTarget, AiError>;
+    /** The server behind each connection that has one. */
+    readonly servers: Effect.Effect<ReadonlyMap<string, string | undefined>>;
     /** Tells which of two models on this connection is the newer one. */
     readonly isNewer: (
       connectionId: string,
@@ -277,6 +289,18 @@ const decodeObject = Schema.decodeUnknownOption(
 const isSameRecord = Schema.toEquivalence(Schema.Unknown);
 const AUTH_REFUSED = /\b401\b|authenticat|\/login|oauth token|credentials/i;
 
+/** Said once at start: before, bots' model calls and text generators went through the proxy. */
+const warnOfProxy = Effect.fnUntraced(function* (sources: ReadonlyArray<AiSource>) {
+  const host = yield* HostProcess.Environment;
+  const isBehindProxy = Object.entries(host).some(
+    ([name, value]) => /^(https?|all)_proxy$/i.test(name) && value?.trim(),
+  );
+  if (!isBehindProxy || !sources.some(({ configured, address }) => configured && address)) return;
+  yield* Effect.logWarning(
+    "This server has a proxy in its environment, but AI connections with an address connect directly. One that can only be reached through the proxy will not answer.",
+  );
+});
+
 const make = Effect.gen(function* () {
   const store = yield* AiStore;
   const keys = yield* KeyServers;
@@ -321,26 +345,29 @@ const make = Effect.gen(function* () {
   const botsNow = botStore.list.pipe(Effect.orElseSucceed((): ReadonlyArray<BotSummary> => []));
   const nowMs = Effect.map(DateTime.now, DateTime.toEpochMillis);
 
-  /** Reading a vault can ask the person to unlock it, so only a request that needs the key does. */
-  const allSources = (settings: ServerSettings, readSecrets: boolean) =>
-    readSources(settings, (reference) =>
-      readSecrets
-        ? secrets.read([reference]).pipe(Effect.map(([value]) => value))
-        : Effect.undefined,
+  /** Reading a vault can ask the person to unlock it, so a request reads the key it needs only. */
+  const allSources = (settings: ServerSettings, secretOf?: string) =>
+    readSources(
+      settings,
+      (id) => (reference) =>
+        id === secretOf
+          ? secrets.read([reference]).pipe(Effect.map(([value]) => value))
+          : Effect.undefined,
     ).pipe(Effect.provideService(KeyServers, keys), Effect.provideContext(services));
 
   // Every key and address is known before the first change can move one.
   yield* settingsNow.pipe(
-    Effect.flatMap((settings) => allSources(settings, false)),
+    Effect.flatMap((settings) => allSources(settings)),
+    Effect.tap(warnOfProxy),
     Effect.andThen(keys.imported),
   );
 
-  const view = Effect.fnUntraced(function* (readSecrets = false) {
+  const view = Effect.fnUntraced(function* (secretOf?: string) {
     const [settings, file, bots] = yield* Effect.all([settingsNow, store.file, botsNow]);
     const added = new Set(
       file.connections.filter(({ kind }) => kind !== undefined).map(({ id }) => id),
     );
-    const sources = (yield* allSources(settings, readSecrets)).filter(
+    const sources = (yield* allSources(settings, secretOf)).filter(
       ({ id, configured }) =>
         configured ||
         added.has(id) ||
@@ -351,6 +378,8 @@ const make = Effect.gen(function* () {
     return { settings, file, bots, sources: sources.slice(0, 50) };
   });
   type View = Effect.Success<ReturnType<typeof view>>;
+  const serversOf = ({ sources }: View) =>
+    new Map(sources.map((source) => [source.id, serverBehind(source)]));
 
   const recordOf = (file: AiFile, id: string) => file.connections.find((entry) => entry.id === id);
   const withRecord = (file: AiFile, record: StoredConnection): AiFile => ({
@@ -671,8 +700,21 @@ const make = Effect.gen(function* () {
     const connections = yield* Effect.forEach(current.sources, (source) =>
       describe(current, source, snapshots, sandboxed),
     );
-    const { revision, presets, ownModel, usedFor, speak, realtime } = current.file;
-    return { revision, connections, presets, ownModel, usedFor, speak, realtime } satisfies AiState;
+    const { revision, usedFor, speak, realtime } = current.file;
+    const servers = serversOf(current);
+    const shown = <Entry extends StoredPreset | StoredOwnModel>(entry: Entry): Entry => ({
+      ...entry,
+      unattended: isUnattended(entry, servers.get(entry.choice.connectionId)),
+    });
+    return {
+      revision,
+      connections,
+      presets: current.file.presets.map(shown),
+      ownModel: current.file.ownModel.map(shown),
+      usedFor,
+      speak,
+      realtime,
+    } satisfies AiState;
   });
 
   /** Tries what was not tried yet, and waits a little for it. Slower ones finish on their own. */
@@ -704,8 +746,8 @@ const make = Effect.gen(function* () {
     return yield* stateOf(yield* view());
   }).pipe(Effect.withSpan("AiConnections.state"));
 
-  const find = Effect.fnUntraced(function* (id: string, readSecrets = false) {
-    const current = yield* view(readSecrets);
+  const find = Effect.fnUntraced(function* (id: string, readSecret = false) {
+    const current = yield* view(readSecret ? id : undefined);
     const source = current.sources.find((candidate) => candidate.id === id);
     if (source === undefined) return yield* new AiError({ code: "unknown_item" });
     return { ...current, source, record: recordOf(current.file, id) };
@@ -781,6 +823,8 @@ const make = Effect.gen(function* () {
       return isNewerIn(yield* catalogOf(driverOf(source, snapshot)));
     },
   );
+
+  const servers = Effect.map(view(), serversOf);
 
   const planModels = Effect.fnUntraced(function* (source: AiSource) {
     const snapshot = snapshotOf(yield* providers.getProviders, source.id);
@@ -867,7 +911,7 @@ const make = Effect.gen(function* () {
       return yield* new AiError({ code: "invalid" });
     const driver = request.kind === "claude" ? CLAUDE : CODEX;
     const usual = defaultInstanceIdForDriver(driver);
-    const all = yield* allSources(current.settings, false);
+    const all = yield* allSources(current.settings);
     const isUsualFree =
       !current.sources.some(({ id }) => id === usual) &&
       all.some(({ id, kind }) => id === usual && kind === request.kind);
@@ -891,12 +935,12 @@ const make = Effect.gen(function* () {
     return withRecord(current.file, { ...recordOf(current.file, id), id, kind: request.kind });
   });
 
-  const saveServer = Effect.fn("AiConnections.saveServer")(function* (
-    request: AiConnectionSaveRequest,
-    current: View,
-    source: AiSource | undefined,
-  ) {
-    const { file, settings } = current;
+  /** Everything about a save that takes the network. It writes nothing, so nobody waits for it. */
+  const askServer = Effect.fn("AiConnections.askServer")(function* ({
+    request,
+    current: { file },
+    source,
+  }: Wanted) {
     const record = source === undefined ? undefined : recordOf(file, source.id);
     const managed = source === undefined ? undefined : managedBy(record, source);
     const fromHub = request.managedBy === "local_models";
@@ -945,10 +989,9 @@ const make = Effect.gen(function* () {
     const cleared =
       isOtherServer &&
       [...file.presets, ...file.ownModel].some(
-        ({ choice, unattended }) => unattended && choice.connectionId === source?.id,
+        (entry) => entry.choice.connectionId === source?.id && isUnattended(entry, before.server),
       );
 
-    const id = source?.id ?? freeId(settings, file, request.name);
     const name = fromHub && source !== undefined ? nameOf(source) : request.name;
     const statement =
       request.ownHardware === undefined
@@ -966,7 +1009,8 @@ const make = Effect.gen(function* () {
         ? (["statement"] as const)
         : []),
     ];
-    const isSameKey = key === undefined || (key === source?.key && source.keyAllowed);
+    // Tied again is enough for the same key: a vault's reference stays instead of a copy.
+    const isSameKey = key === undefined || key === source?.key;
     const changesSettings =
       source === undefined || isMoved || !isSameKey || name !== nameOf(source) || losesKey;
 
@@ -1002,6 +1046,38 @@ const make = Effect.gen(function* () {
         : isOtherServer
           ? undefined
           : record?.offers;
+
+    return {
+      address,
+      key,
+      name,
+      service,
+      managed,
+      found,
+      inspected,
+      learned,
+      offers,
+      statement,
+      stillMissing,
+      isMoved,
+      isSameKey,
+      changesSettings,
+      losesKey,
+      losesStatement,
+      cleared,
+    };
+  });
+
+  const writeServer = Effect.fn("AiConnections.writeServer")(function* (
+    { request, current, source }: Wanted,
+    asked: Effect.Success<ReturnType<typeof askServer>>,
+  ) {
+    const { file, settings } = current;
+    const { address, key, name, service, managed, found, inspected, learned, offers } = asked;
+    const { statement, stillMissing, isMoved, isSameKey, changesSettings } = asked;
+    const { losesKey, losesStatement, cleared } = asked;
+    const record = source === undefined ? undefined : recordOf(file, source.id);
+    const id = source?.id ?? freeId(settings, file, request.name);
 
     // Also the same key as before: entering it again is what says that it belongs here now.
     if (key !== undefined) yield* keys.tie(key, address.server);
@@ -1067,7 +1143,7 @@ const make = Effect.gen(function* () {
                     ? `${address.base}${prefix}`
                     : generator.baseUrl,
                 apiKey:
-                  key ??
+                  (isSameKey ? undefined : key) ??
                   (losesKey || generator === undefined || generator.apiKey === ""
                     ? ""
                     : typeof generator.apiKey === "string"
@@ -1081,7 +1157,7 @@ const make = Effect.gen(function* () {
       }
     }
     if (Option.isSome(inspected)) {
-      const saved = (yield* view(true)).sources.find((candidate) => candidate.id === id);
+      const saved = (yield* view(id)).sources.find((candidate) => candidate.id === id);
       if (saved !== undefined)
         yield* remember(id, {
           about: aboutOf(saved),
@@ -1096,7 +1172,9 @@ const make = Effect.gen(function* () {
       ...(record?.kind !== undefined || source === undefined
         ? { kind: record?.kind ?? request.kind }
         : {}),
-      ...(fromHub || record?.managedBy !== undefined ? { managedBy: "local_models" as const } : {}),
+      ...(request.managedBy !== undefined || record?.managedBy !== undefined
+        ? { managedBy: "local_models" as const }
+        : {}),
       ...(statement === undefined
         ? {}
         : { statement: { server: address.server, ownHardware: statement } }),
@@ -1104,9 +1182,8 @@ const make = Effect.gen(function* () {
       ...(stillMissing.length === 0 ? {} : { missing: stillMissing }),
       ...(offers === undefined ? {} : { offers }),
     };
-    const loosened = <Choice extends AiFile["presets"][number] | AiFile["ownModel"][number]>(
-      choice: Choice,
-    ): Choice => (choice.choice.connectionId === id ? { ...choice, unattended: false } : choice);
+    const loosened = <Entry extends StoredPreset | StoredOwnModel>(entry: Entry): Entry =>
+      entry.choice.connectionId === id ? { ...entry, unattended: false } : entry;
     const isUnchanged = record !== undefined && isSameRecord(record, next);
     const changed =
       !changesSettings && (isUnchanged || (record === undefined && Object.keys(next).length === 1))
@@ -1127,38 +1204,60 @@ const make = Effect.gen(function* () {
     };
   });
 
+  /** The request with what it is about, or why it can't be. */
+  const wantedFrom = Effect.fnUntraced(function* (request: AiConnectionSaveRequest, file: AiFile) {
+    const id =
+      request.managedBy === "local_models"
+        ? file.connections.find(({ managedBy }) => managedBy === "local_models")?.id
+        : request.id;
+    const current = { ...(yield* view(id)), file };
+    const source = current.sources.find((candidate) => candidate.id === id);
+    if (request.id !== undefined && source === undefined)
+      return yield* new AiError({ code: "unknown_item" });
+    if (source?.backing === "other") return yield* new AiError({ code: "managed_elsewhere" });
+    if (source !== undefined && kindOf(recordOf(file, source.id), source) !== request.kind)
+      return yield* new AiError({ code: "invalid" });
+    const isRenamed = !(request.managedBy === "local_models" && source !== undefined);
+    const name = request.name.trim();
+    if (!name) return yield* new AiError({ code: "invalid" });
+    const same = current.sources.find(
+      (other) => other.id !== source?.id && nameOf(other).toLowerCase() === name.toLowerCase(),
+    );
+    if (isRenamed && same !== undefined)
+      return yield* new AiError({ code: "name_taken", subject: nameOf(same) });
+    return { request: { ...request, name }, current, source };
+  });
+  type Wanted = Effect.Success<ReturnType<typeof wantedFrom>>;
+
   const save: AiConnections["Service"]["save"] = Effect.fn("AiConnections.save")(
     function* (request) {
-      const dropped = yield* store.change(request.revision, (file) =>
+      const file = yield* store.file;
+      // The answer for an old revision or an unreadable file is the store's to give.
+      const isPlan = request.kind === "claude" || request.kind === "chatgpt";
+      const early =
+        isPlan || file.revision !== request.revision
+          ? undefined
+          : yield* wantedFrom(request, file).pipe(
+              Effect.flatMap((wanted) =>
+                Effect.map(askServer(wanted), (asked) => ({ wanted, asked })),
+              ),
+            );
+      const dropped = yield* store.change(request.revision, (now) =>
         Effect.gen(function* () {
-          const current = { ...(yield* view(true)), file };
-          const source =
-            request.managedBy === "local_models"
-              ? current.sources.find(({ id }) => recordOf(file, id)?.managedBy === "local_models")
-              : request.id === undefined
-                ? undefined
-                : current.sources.find(({ id }) => id === request.id);
-          if (request.id !== undefined && source === undefined)
-            return yield* new AiError({ code: "unknown_item" });
-          if (source?.backing === "other") return yield* new AiError({ code: "managed_elsewhere" });
-          if (source !== undefined && kindOf(recordOf(file, source.id), source) !== request.kind)
-            return yield* new AiError({ code: "invalid" });
-          const isRenamed = !(request.managedBy === "local_models" && source !== undefined);
-          const name = request.name.trim();
-          if (!name) return yield* new AiError({ code: "invalid" });
-          const same = current.sources.find(
-            (other) =>
-              other.id !== source?.id && nameOf(other).toLowerCase() === name.toLowerCase(),
+          const wanted = yield* wantedFrom(request, now);
+          if (isPlan)
+            return {
+              file: yield* savePlan(wanted.request, wanted.current, wanted.source),
+              dropped: [],
+            };
+          if (early === undefined) return yield* new AiChangedElsewhereError();
+          // The settings page doesn't change the revision.
+          const [before, after] = [early.wanted.source, wanted.source].map(
+            (source) => source && editsOf(source, recordOf(now, source.id)),
           );
-          if (isRenamed && same !== undefined)
-            return yield* new AiError({ code: "name_taken", subject: nameOf(same) });
-          const wanted = { ...request, name };
-          const saved =
-            request.kind === "claude" || request.kind === "chatgpt"
-              ? { file: yield* savePlan(wanted, current, source), dropped: [] }
-              : yield* saveServer(wanted, current, source);
-          return [saved.dropped, saved.file] as const;
-        }),
+          if (before !== after) return yield* new AiChangedElsewhereError();
+          return yield* writeServer(wanted, early.asked);
+        }).pipe(Effect.map(({ dropped, file }) => [dropped, file] as const)),
       );
       // A Save is a person waiting, so what did not answer before is asked again at once.
       if (request.id !== undefined) probeFailed.delete(request.id);
@@ -1553,11 +1652,12 @@ const make = Effect.gen(function* () {
     complete,
     open,
     privateTarget,
+    servers,
     isNewer,
     changes,
   });
 });
 
-export const layer = Layer.effect(AiConnections, make).pipe(
-  Layer.provide(SecretResolverLayer.layer),
-);
+/** Needs a resolver for keys that are kept in a vault. */
+export const layerWithoutSecrets = Layer.effect(AiConnections, make);
+export const layer = layerWithoutSecrets.pipe(Layer.provide(SecretResolverLayer.layer));

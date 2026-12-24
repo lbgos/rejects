@@ -21,6 +21,7 @@ import {
   NO_KEY,
   withKeysOf,
 } from "./claudeKeys.ts";
+import { isRemoteServer } from "./enteredKeys.ts";
 import { KeyServers } from "./KeyServers.ts";
 
 export const SERVICE_ADDRESS: Readonly<Record<Exclude<AiService, "custom">, string>> = {
@@ -43,6 +44,8 @@ export interface AiSource {
   readonly kind: AiConnectionKind;
   readonly service?: AiService;
   readonly address?: AiAddress;
+  /** The other server a tool with its own configuration connects to. */
+  readonly remote?: string;
   readonly api: { readonly kind: "anthropic" | "openai"; readonly prefix: string };
   /** The key as headers; empty when there is none, or when it belongs to another server. */
   readonly headers: Readonly<Record<string, string>>;
@@ -55,7 +58,10 @@ export interface AiSource {
   readonly configured: boolean;
 }
 
-export type ReadSecret = (reference: SecretReference) => Effect.Effect<string | undefined>;
+type ReadSecret = (reference: SecretReference) => Effect.Effect<string | undefined>;
+
+/** The server behind a connection; undefined for a plan and for a tool that runs here. */
+export const serverBehind = ({ address, remote }: AiSource) => address?.server ?? remote;
 
 const literal = (value: SettingsSecretValue, read: ReadSecret) =>
   isSecretReference(value) ? read(value) : Effect.succeed(value);
@@ -129,7 +135,7 @@ const claudeSource = Effect.fn("sources.claudeSource")(function* (
 /** Everything in the settings that could be a connection, turned off or not in use included. */
 export const readSources = Effect.fn("sources.readSources")(function* (
   settings: ServerSettings,
-  read: ReadSecret,
+  readFor: (id: string) => ReadSecret,
 ) {
   const keys = yield* KeyServers;
   const sources: Array<AiSource> = [];
@@ -137,16 +143,20 @@ export const readSources = Effect.fn("sources.readSources")(function* (
     const configured =
       Object.hasOwn(settings.providerInstances, id) && resolveProviderInstanceEnabled(instance);
     if (instance.driver === "claudeAgent") {
-      sources.push(yield* claudeSource(id, instance, configured, read));
+      sources.push(yield* claudeSource(id, instance, configured, readFor(id)));
       continue;
     }
     const isCodex = instance.driver === "codex";
+    const remote = isRemoteServer(instance.config)
+      ? serverOf(instance.config.serverUrl)
+      : undefined;
     sources.push({
       id,
       name: instance.displayName ?? (isCodex ? "ChatGPT" : undefined),
       backing: isCodex ? "codex" : "other",
       kind: isCodex ? "chatgpt" : "key",
       ...(isCodex ? {} : { service: "custom" }),
+      ...(remote === undefined ? {} : { remote }),
       api: { kind: "openai", prefix: "" },
       headers: {},
       key: undefined,
@@ -157,7 +167,7 @@ export const readSources = Effect.fn("sources.readSources")(function* (
     });
   }
   for (const [id, generator] of Object.entries(settings.textGenerators)) {
-    const key = (yield* literal(generator.apiKey, read))?.trim() || undefined;
+    const key = (yield* literal(generator.apiKey, readFor(id)))?.trim() || undefined;
     const address = parseAddress(withoutVersion(generator.baseUrl));
     const service = serviceAt(address?.server);
     const keyUnread = key === undefined && isSecretReference(generator.apiKey);

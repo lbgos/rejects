@@ -9,15 +9,18 @@ import {
   type BotSummary,
   ProviderDriverKind,
   ProviderInstanceId,
+  SecretProviderId,
   type ServerProvider,
   type ServerSettingsPatch,
   ThreadId,
 } from "@t3tools/contracts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
@@ -67,6 +70,9 @@ const signedIn = (instanceId: string, driver: string) =>
   }) as unknown as ServerProvider;
 
 interface World {
+  readonly environment?: Record<string, string>;
+  /** What a vault holds; the names read from it are kept in `reads`. */
+  readonly vault?: { readonly secrets: Record<string, string>; readonly reads: Array<string> };
   readonly bots?: ReadonlyArray<BotSummary>;
   readonly providers?: ReadonlyArray<ServerProvider>;
 }
@@ -77,12 +83,17 @@ const layerDisk = SqlitePersistence.layerMemory.pipe(
   Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
 );
 
-const start = Effect.fn("start")(function* ({ bots = [], providers = [] }: World = {}) {
+const start = Effect.fn("start")(function* ({
+  bots = [],
+  providers = [],
+  environment = {},
+  vault = { secrets: {}, reads: [] },
+}: World = {}) {
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const keyServers = KeyServers.layer.pipe(Layer.provide(ServerSecretStore.layer));
   const built = yield* Layer.build(
     Layer.fresh(
-      Layer.mergeAll(AiConnections.layer, TextGenerators.layer).pipe(
+      Layer.mergeAll(AiConnections.layerWithoutSecrets, TextGenerators.layer).pipe(
         Layer.provideMerge(
           ServerSettings.layer.pipe(
             Layer.provide(ServerSecretStore.layer),
@@ -101,10 +112,19 @@ const start = Effect.fn("start")(function* ({ bots = [], providers = [] }: World
             getInstance: () => Effect.undefined,
           }),
           ModelManifest.layerTest,
+          Layer.mock(SecretResolver.SecretResolver)({
+            read: (references) =>
+              Effect.sync(() =>
+                references.map(({ reference }) => {
+                  vault.reads.push(reference);
+                  return vault.secrets[reference];
+                }),
+              ),
+          }),
         ]),
         Layer.provideMerge(Layer.merge(AiStore.layer, keyServers)),
         Layer.provide([
-          Layer.succeed(HostProcess.Environment, {}),
+          Layer.succeed(HostProcess.Environment, environment),
           Layer.succeed(HostProcess.HomeDirectory, stateDir),
         ]),
       ),
@@ -267,6 +287,159 @@ describe("AiConnections", () => {
     }).pipe(run(local)),
   );
 
+  it.live("unattended counts only for the server it was allowed for", () =>
+    Effect.gen(function* () {
+      const gate = yield* fakeServer({ key: undefined });
+      const other = yield* fakeServer({ key: undefined });
+      const { ai, save, settings, store } = yield* start();
+      const request = { kind: "server", name: "Gate" } as const;
+      yield* save({ ...request, address: gate.at("gate.example") });
+      const choice = { connectionId: "gate", model: "oak-27b" };
+      const own = {
+        threadId: "bot-Ops",
+        choice,
+        modelName: "Oak 27B",
+        selection: { instanceId: ProviderInstanceId.make("gate"), model: "oak-27b" },
+        ...AiStore.allowance(true, `http://gate.example:${gate.port}`),
+      };
+      yield* store.change(null, (file) =>
+        Effect.succeed([undefined, { ...file, ownModel: [own] }] as const),
+      );
+      const isAllowed = Effect.map(ai.state, ({ ownModel }) => ownModel[0]?.unattended);
+      assert.isTrue(yield* isAllowed);
+
+      const instanceId = ProviderInstanceId.make("gate");
+      const instance = (yield* settings.getSettings).providerInstances[instanceId]!;
+      const pageMovesTo = (server: typeof gate) =>
+        settings.updateProviderInstance({
+          operation: "upsert",
+          instanceId,
+          instance: {
+            ...instance,
+            environment: (instance.environment ?? []).map((entry) =>
+              entry.name === "ANTHROPIC_BASE_URL"
+                ? { ...entry, value: server.at("gate.example") }
+                : entry,
+            ),
+          },
+        });
+      yield* pageMovesTo(other);
+      assert.isFalse(yield* isAllowed);
+      yield* pageMovesTo(gate);
+      assert.isTrue(yield* isAllowed);
+      const { dropped } = yield* save({
+        ...request,
+        id: "gate",
+        address: other.at("gate.example"),
+      });
+      assert.deepStrictEqual(dropped, ["unattended"]);
+      assert.isFalse(yield* isAllowed);
+    }).pipe(run(local)),
+  );
+
+  it.live("reads one vault secret, and ties it at a new address without copying it", () =>
+    Effect.gen(function* () {
+      const gate = yield* fakeServer({ key: KEY });
+      const moved = yield* fakeServer({ key: KEY });
+      const vault = { secrets: { "op://a/gate": KEY, "op://a/shed": OTHER_KEY }, reads: [] };
+      const generator = (address: string, reference: string) => ({
+        kind: "openaiCompatible" as const,
+        baseUrl: `${address}/v1`,
+        apiKey: { provider: SecretProviderId.make("personal"), reference },
+        enabled: true,
+      });
+      const [gateId, shedId] = [ProviderInstanceId.make("gate"), ProviderInstanceId.make("shed")];
+      const first = yield* start({ vault });
+      yield* first.settings.updateSettings({
+        textGenerators: {
+          [gateId]: { ...generator(gate.at("gate.example"), "op://a/gate"), label: "Gate" },
+          [shedId]: { ...generator(gate.at("gate.example"), "op://a/shed"), label: "Shed" },
+        },
+      });
+      yield* first.ai.state;
+      assert.deepStrictEqual(vault.reads, []);
+      const models = { connectionId: "gate", job: "bots" } as const;
+      yield* first.ai.models(models);
+      assert.deepStrictEqual([...new Set<string>(vault.reads)], ["op://a/gate"]);
+
+      const at = generator(moved.at("gate.example"), "op://a/gate");
+      yield* first.settings.updateSettings({
+        textGenerators: { [gateId]: { ...at, label: "Gate" } },
+      });
+      assert.strictEqual(yield* codeOf(first.ai.models(models)), "key_rejected");
+      yield* first.save({ id: "gate", kind: "key", name: "Gate", key: KEY });
+      assert.lengthOf((yield* first.ai.models(models)).models, 1);
+      assert.deepStrictEqual(
+        (yield* first.settings.getSettings).textGenerators[gateId]?.apiKey,
+        at.apiKey,
+      );
+    }).pipe(run(local)),
+  );
+
+  it.live("a Save waits for the server without holding up others, and sees their changes", () => {
+    let meanwhile: Effect.Effect<void> = Effect.void;
+    return Effect.gen(function* () {
+      const gate = yield* fakeServer({ key: undefined });
+      const { save, store, settings } = yield* start();
+      const request = { kind: "server", name: "Gate", address: gate.at("gate.example") } as const;
+      let isDone = false;
+      meanwhile = store
+        .change(null, (file) => Effect.succeed([undefined, file] as const))
+        .pipe(Effect.andThen(Effect.sync(() => (isDone = true))), Effect.orDie, Effect.asVoid);
+      yield* save(request);
+      assert.isTrue(isDone);
+
+      const instanceId = ProviderInstanceId.make("gate");
+      const instance = (yield* settings.getSettings).providerInstances[instanceId]!;
+      meanwhile = settings
+        .updateProviderInstance({
+          operation: "upsert",
+          instanceId,
+          instance: { ...instance, displayName: "Renamed on the page" },
+        })
+        .pipe(Effect.orDie, Effect.asVoid);
+      const elsewhere = { ...request, id: "gate", address: `${request.address}/v2` };
+      assert.strictEqual(yield* codeOf(save(elsewhere)), "AiChangedElsewhereError");
+      const kept = (yield* settings.getSettings).providerInstances[instanceId];
+      assert.strictEqual(kept?.displayName, "Renamed on the page");
+    }).pipe(
+      Effect.provideService(HostLookup, () =>
+        Effect.suspend(() => {
+          const now = meanwhile;
+          meanwhile = Effect.void;
+          return Effect.as(now, ["127.0.0.1"]);
+        }),
+      ),
+      Effect.scoped,
+      Effect.provide(layerDisk),
+    );
+  });
+
+  it.live("says once at start that a proxy is not used, and never which one", () =>
+    Effect.gen(function* () {
+      const gate = yield* fakeServer({ key: undefined });
+      const lines: Array<string> = [];
+      const capture = Logger.layer([
+        Logger.make(({ message }) => void lines.push(JSON.stringify(message))),
+      ]);
+      const warnings = (environment: Record<string, string>) =>
+        Effect.gen(function* () {
+          lines.length = 0;
+          const { ai } = yield* start({ environment });
+          yield* ai.state;
+          yield* ai.state;
+          return lines.filter((line) => line.includes("proxy")).length;
+        }).pipe(Effect.provide(capture));
+      const environment = { https_proxy: "http://me:not-a-real-key-4c2e@proxy.example" };
+      assert.strictEqual(yield* warnings(environment), 0);
+      const { save } = yield* start();
+      yield* save({ kind: "server", name: "Gate", address: gate.at("gate.example") });
+      assert.strictEqual(yield* warnings({}), 0);
+      assert.strictEqual(yield* warnings(environment), 1);
+      assert.notInclude(lines.join(), "proxy.example");
+    }).pipe(run(local)),
+  );
+
   it.live("the hub's Local models record is found by its mark and keeps the person's answer", () =>
     Effect.gen(function* () {
       const old = yield* fakeServer({ key: undefined });
@@ -418,7 +591,7 @@ describe("AiConnections", () => {
         const id = name.toLowerCase();
         const address = server.at("gate.example");
         yield* save({ kind: "key", service: "custom", name, address, key: KEY });
-        assert.notInclude((yield* connection(id))?.uses, "private");
+        assert.notInclude((yield* connection(id))?.uses ?? [], "private");
         yield* save({ id, kind: "key", name, ownHardware: true });
         assert.deepStrictEqual((yield* connection(id))?.uses, [...expected]);
       }

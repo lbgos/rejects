@@ -114,6 +114,8 @@ const makeWorld = Effect.gen(function* () {
   return {
     offers: offers(),
     providers: [] as ReadonlyArray<ServerProvider>,
+    /** Where each connection leads. */
+    servers: new Map<string, string>(),
     busy: new Set<string>(),
     /** Moves the engine may still make before it is cut off. */
     movesLeft: Number.POSITIVE_INFINITY,
@@ -150,6 +152,7 @@ const start = (world: World) => {
         complete: refuse,
         open: refuse,
         privateTarget: refuse,
+        servers: Effect.sync(() => world.servers),
         isNewer: () =>
           Effect.succeed(
             isNewerIn([
@@ -528,9 +531,18 @@ describe("AiPresets", () => {
       const botsFile = yield* stateFile("bots.json");
       const before = yield* fs.readFileString(botsFile);
       const world = yield* makeWorld;
+      world.servers.set("anthropic-key", "https://api.anthropic.com:443");
       const engine = yield* start(world);
 
       const { presets, ownModel, usedFor, revision } = yield* engine.file;
+      assert.deepStrictEqual(
+        [...presets, ...ownModel].map(({ unattendedServer }) => unattendedServer),
+        [
+          "https://api.anthropic.com:443",
+          undefined,
+          ...ownModel.map(() => "https://api.anthropic.com:443"),
+        ],
+      );
       assert.deepStrictEqual(
         presets.map(({ name, choice, unattended, bots }) => [name, choice, unattended, bots]),
         [
@@ -553,6 +565,26 @@ describe("AiPresets", () => {
       assert.strictEqual((yield* engine.file).revision, revision);
       assert.strictEqual(yield* fs.readFileString(botsFile), before);
       assert.strictEqual(yield* Queue.size(world.moved), 0);
+    }).pipe(Effect.scoped, Effect.provide(layerFiles())),
+  );
+
+  it.effect("a preset saved again stays unattended until its connection leads elsewhere", () =>
+    Effect.gen(function* () {
+      yield* seedFixture;
+      const world = yield* makeWorld;
+      const { presets, file } = yield* start(world);
+      const { id, name, choice } = SMART;
+      const save = Effect.fn("save")(function* (allowed: { readonly unattended?: boolean }) {
+        const { revision } = yield* file;
+        yield* presets.save({ revision, id, name, choice, fallbackId: null, ...allowed });
+        const { unattended, unattendedServer } = (yield* file).presets[0]!;
+        return [unattended, unattendedServer];
+      });
+      assert.deepStrictEqual(yield* save({}), [true, undefined]);
+      world.servers.set("anthropic-key", "https://gate.example:443");
+      assert.deepStrictEqual(yield* save({}), [false, undefined]);
+      assert.deepStrictEqual(yield* save({ unattended: true }), [true, "https://gate.example:443"]);
+      assert.deepStrictEqual(yield* save({}), [true, "https://gate.example:443"]);
     }).pipe(Effect.scoped, Effect.provide(layerFiles())),
   );
 

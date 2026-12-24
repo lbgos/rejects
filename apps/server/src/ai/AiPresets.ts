@@ -42,6 +42,8 @@ import {
   AiChangedElsewhereError,
   type AiFile,
   AiStore,
+  allowance,
+  isUnattended,
   type StoredOwnModel,
   type StoredPreset,
 } from "./AiStore.ts";
@@ -155,15 +157,17 @@ const onOwnModel = (file: AiFile, own: StoredOwnModel): AiFile => {
   return { ...rest, ownModel: [...rest.ownModel, own] };
 };
 
+const NOT_ALLOWED = allowance(false, undefined);
+
 const ownModelOf = (
   bot: Pick<BotRecord, "threadId" | "modelSelection">,
   providers: ReadonlyArray<ServerProvider>,
-  unattended: boolean,
+  allowed: Pick<StoredOwnModel, "unattended" | "unattendedServer">,
 ): StoredOwnModel => ({
   threadId: bot.threadId,
   choice: choiceOf(bot.modelSelection),
   modelName: modelNameOf(providers, bot.modelSelection),
-  unattended,
+  ...allowed,
   selection: bot.modelSelection,
 });
 
@@ -188,6 +192,7 @@ const importBots = (
   file: AiFile,
   bots: ReadonlyArray<BotRecord>,
   providers: ReadonlyArray<ServerProvider>,
+  servers: ReadonlyMap<string, string | undefined>,
 ): AiFile => {
   const imported = { ...file, presetsImported: true };
   if (bots.every((bot) => bot.threadId === STEWARD_THREAD_ID)) return imported;
@@ -218,7 +223,7 @@ const importBots = (
         modelId: selection.model,
         modelName: modelNameOf(providers, selection),
         fallbackId: null,
-        unattended: on.length > 0,
+        ...allowance(on.length > 0, servers.get(selection.instanceId)),
         bots: on.map((bot) => bot.threadId),
         selection,
       },
@@ -229,7 +234,9 @@ const importBots = (
     ...placed,
     ownModel: bots
       .filter((bot) => presetOf(placed, bot.threadId) === undefined)
-      .map((bot) => ownModelOf(bot, providers, true)),
+      .map((bot) =>
+        ownModelOf(bot, providers, allowance(true, servers.get(bot.modelSelection.instanceId))),
+      ),
   };
 };
 
@@ -255,7 +262,7 @@ const matchBots = (
         (selection) =>
           selection !== undefined && modelSelectionsEqual(selection, bot.modelSelection),
       );
-    if (!known) next = onOwnModel(next, ownModelOf(bot, providers, false));
+    if (!known) next = onOwnModel(next, ownModelOf(bot, providers, NOT_ALLOWED));
   }
   return next;
 };
@@ -478,6 +485,7 @@ const make = Effect.gen(function* () {
           }),
     };
     if (request.dryRun !== true) {
+      const server = (yield* connections.servers).get(choice.connectionId);
       const preset: StoredPreset = {
         id: old?.id ?? newPresetId(file, name),
         name,
@@ -485,7 +493,7 @@ const make = Effect.gen(function* () {
         modelId,
         modelName,
         fallbackId: null,
-        unattended: request.unattended ?? (kept && old.unattended),
+        ...allowance(request.unattended ?? (kept && isUnattended(old, server)), server),
         bots: old?.bots ?? [],
         selection,
       };
@@ -561,11 +569,12 @@ const make = Effect.gen(function* () {
     const old = file.ownModel.find((own) => own.threadId === bot.threadId);
     const kept = old !== undefined && sameChoice(old.choice, request.choice);
     const resolved = kept ? old : yield* resolve(request.choice);
+    const server = (yield* connections.servers).get(resolved.choice.connectionId);
     const own: StoredOwnModel = {
       threadId: bot.threadId,
       choice: resolved.choice,
       modelName: resolved.modelName,
-      unattended: request.unattended ?? (kept && old.unattended),
+      ...allowance(request.unattended ?? (kept && isUnattended(old, server)), server),
       selection: resolved.selection,
     };
     yield* commit(request.revision, (current) => onOwnModel(current, own));
@@ -633,7 +642,7 @@ const make = Effect.gen(function* () {
       const own = ownModelOf(
         { threadId, modelSelection: selection },
         yield* registry.getProviders,
-        false,
+        NOT_ALLOWED,
       );
       yield* change((current) => onOwnModel(current, own));
     }
@@ -647,9 +656,10 @@ const make = Effect.gen(function* () {
   yield* Effect.gen(function* () {
     const all = yield* bots.list;
     const providers = yield* registry.getProviders;
+    const servers = yield* connections.servers;
     yield* change((file) =>
       matchBots(
-        file.presetsImported === true ? file : importBots(file, all, providers),
+        file.presetsImported === true ? file : importBots(file, all, providers, servers),
         all,
         providers,
       ),
@@ -736,7 +746,7 @@ const make = Effect.gen(function* () {
                   (entry) => entry && modelSelectionsEqual(entry.selection, bot.modelSelection),
                 );
         return preset === undefined
-          ? onOwnModel(file, ownModelOf(bot, providers, false))
+          ? onOwnModel(file, ownModelOf(bot, providers, NOT_ALLOWED))
           : onPreset(file, bot.threadId, preset.id);
       });
     }, moving.withPermit),

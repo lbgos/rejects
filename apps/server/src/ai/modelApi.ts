@@ -196,7 +196,8 @@ export const readsPictures = Effect.fn("modelApi.readsPictures")(function* (
   return status === 200 && takesImages(field(body, "modalities")) === true;
 });
 
-const catalogEntry = (catalog: ReadonlyArray<ProviderCatalogModel>, id: string) => {
+type Named = Pick<ProviderCatalogModel, "slug" | "aliases">;
+const catalogEntry = <Entry extends Named>(catalog: ReadonlyArray<Entry>, id: string) => {
   const bare = id.slice(id.lastIndexOf("/") + 1).toLowerCase();
   return catalog.find(
     ({ slug, aliases }) =>
@@ -206,7 +207,7 @@ const catalogEntry = (catalog: ReadonlyArray<ProviderCatalogModel>, id: string) 
 
 /** Whether the catalog lists `candidate` before `current`. For a model it doesn't know, nobody can say. */
 export const isNewerIn =
-  (catalog: ReadonlyArray<ProviderCatalogModel>) => (candidate: string, current: string) => {
+  (catalog: ReadonlyArray<Named>) => (candidate: string, current: string) => {
     const [next, now] = [candidate, current].map((id) => catalogEntry(catalog, id));
     return next !== undefined && now !== undefined && catalog.indexOf(next) < catalog.indexOf(now);
   };

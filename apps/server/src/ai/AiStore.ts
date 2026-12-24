@@ -52,12 +52,27 @@ const StoredConnection = Schema.Struct({
 });
 export type StoredConnection = typeof StoredConnection.Type;
 
-/** `selection` is exactly what the preset's bots run on, so a start needs no model list. */
-const StoredPreset = Schema.Struct({ ...AiPreset.fields, selection: ModelSelection });
+const stored = {
+  /** Exactly what the bots run on, so a start needs no model list. */
+  selection: ModelSelection,
+  /** Where the connection led when the person allowed `unattended`; missing for a plan. */
+  unattendedServer: Schema.optionalKey(Server),
+};
+const StoredPreset = Schema.Struct({ ...AiPreset.fields, ...stored });
 export type StoredPreset = typeof StoredPreset.Type;
 
-const StoredOwnModel = Schema.Struct({ ...AiOwnModel.fields, selection: ModelSelection });
+const StoredOwnModel = Schema.Struct({ ...AiOwnModel.fields, ...stored });
 export type StoredOwnModel = typeof StoredOwnModel.Type;
+
+type Allowance = Pick<StoredPreset, "unattended" | "unattendedServer">;
+/** What to store when the person allows it, or not, for the server a connection leads to now. */
+export const allowance = (unattended: boolean, server: string | undefined): Allowance => ({
+  unattended,
+  ...(unattended && server !== undefined ? { unattendedServer: server } : {}),
+});
+/** It counts for the server it was said about, however the address was changed since. */
+export const isUnattended = (entry: Allowance, server: string | undefined) =>
+  entry.unattended && entry.unattendedServer === server;
 
 const AiFile = Schema.StructWithRest(
   Schema.Struct({

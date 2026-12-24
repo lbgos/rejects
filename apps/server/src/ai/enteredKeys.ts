@@ -21,7 +21,7 @@ interface KeySlot {
 }
 
 const RemoteServer = Schema.Struct({ serverUrl: Schema.String, serverPassword: Schema.Unknown });
-const isRemoteServer = Schema.is(RemoteServer);
+export const isRemoteServer = Schema.is(RemoteServer);
 
 const typed = (value: unknown) =>
   typeof value === "string" && value.trim() && ![SECRET_REDACTED, NO_KEY].includes(value.trim())
