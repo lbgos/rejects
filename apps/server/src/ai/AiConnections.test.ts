@@ -16,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -297,7 +298,7 @@ describe("AiConnections", () => {
         const open = yield* fakeServer({ key: undefined, routes });
         const closed = yield* fakeServer({ key: OTHER_KEY, routes });
         const halfOpen = yield* fakeServer({ key: OTHER_KEY, routes, isListOpen: true });
-        const { save, store, connection } = yield* start();
+        const { ai, save, store, connection } = yield* start();
         const request = { kind: "server", name: "Gate" } as const;
         const uses: ReadonlyArray<AiJob> = ["bots", "ask", "sorting", "private", "listen"];
         const stuck = {
@@ -336,6 +337,43 @@ describe("AiConnections", () => {
         names["moved.example"] = ["127.0.0.1"];
         yield* save({ ...request, id: "gate" });
         assert.deepInclude(yield* connection("gate"), { state: "ready", uses });
+
+        // Off while it moved, with no key in it: reading the state 30 s later asks again.
+        let held: Promise<void> | undefined;
+        const spare = yield* fakeServer({ key: undefined, routes, holds: () => held });
+        names["off.example"] = [];
+        assert.strictEqual((yield* move(spare, "off.example")).shown.state, "unreachable");
+        names["off.example"] = ["127.0.0.1"];
+        const changes = yield* Stream.toQueue(ai.changes, { capacity: "unbounded" });
+        const read = Effect.map(ai.state, ({ connections }) => connections[0]!.state);
+        assert.strictEqual(yield* read, "unreachable");
+        assert.lengthOf(spare.requests, 0);
+        const answering = Promise.withResolvers<void>();
+        held = answering.promise;
+        const clock = yield* Clock.Clock;
+        const later = () => clock.currentTimeMillisUnsafe() + 31_000;
+        // Nothing times out on this clock, so a read that waited for the server would hang.
+        assert.strictEqual(
+          yield* read.pipe(
+            Effect.provideService(Clock.Clock, {
+              currentTimeMillisUnsafe: later,
+              currentTimeMillis: Effect.sync(later),
+              currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+              currentTimeNanos: clock.currentTimeNanos,
+              monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+              monotonicTimeNanos: clock.monotonicTimeNanos,
+              sleep: () => Effect.never,
+            }),
+          ),
+          "unreachable",
+        );
+        answering.resolve();
+        yield* Stream.fromQueue(changes).pipe(
+          Stream.mapEffect(() => read),
+          Stream.filter((state) => state === "ready"),
+          Stream.take(1),
+          Stream.runDrain,
+        );
 
         // One that an earlier version left stuck.
         yield* store.change(null, (file) =>

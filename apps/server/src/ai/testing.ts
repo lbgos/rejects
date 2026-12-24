@@ -23,6 +23,8 @@ interface FakeServerOptions {
   readonly redirectTo?: string;
   /** What llama.cpp says at `/props`. */
   readonly props?: object;
+  /** Holds every answer back while this returns a promise. */
+  readonly holds?: () => Promise<void> | undefined;
   /** Cuts the line on every POST, or says 503 instead. */
   readonly isBusy?: (path: string) => "cut" | "503" | undefined;
 }
@@ -68,9 +70,14 @@ export const fakeServer = Effect.fn("ai.testing.fakeServer")(function* (
             request.socket.destroy();
             return;
           }
-          const [status, content] = reply(received);
-          response.writeHead(status, { "content-type": "application/json" });
-          response.end(JSON.stringify(content));
+          const answer = () => {
+            const [status, content] = reply(received);
+            response.writeHead(status, { "content-type": "application/json" });
+            response.end(JSON.stringify(content));
+          };
+          const held = options.holds?.();
+          if (held === undefined) answer();
+          else void held.then(answer);
         });
       });
       created.listen(0, "127.0.0.1", () => resume(Effect.succeed(created)));

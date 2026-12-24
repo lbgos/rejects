@@ -359,6 +359,8 @@ const make = Effect.gen(function* () {
       yield* PubSub.publish(changed, undefined);
   });
   const checking = new Map<string, Fiber.Fiber<void>>();
+  /** Unreachable ones being asked again. A state read doesn't wait for these. */
+  const retrying = new Set<string>();
   /** When a connection's routes were last tried without an answer from all of them. */
   const probeFailed = new Map<string, number>();
   const codexSignIns = new Map<string, CodexSignIn>();
@@ -621,9 +623,8 @@ const make = Effect.gen(function* () {
       return false;
     const known = checked.get(source.id);
     if (known?.about !== aboutOf(source)) return true;
-    // Whether it wants a key is still open.
-    if (known.state === "unreachable" && lacksKey(source, record))
-      return now - known.at >= PROBE_AGAIN_MS;
+    // A server that was off can be back, and nobody has to save it again for that.
+    if (known.state === "unreachable") return now - known.at >= PROBE_AGAIN_MS;
     return (
       known.state === "ready" &&
       needsProbe(source, record) &&
@@ -765,9 +766,17 @@ const make = Effect.gen(function* () {
     const now = yield* nowMs;
     for (const source of sources) {
       if (!needsCheck(file, source, now) || checking.has(source.id)) continue;
+      const known = checked.get(source.id);
+      if (known?.about === aboutOf(source) && known.state === "unreachable")
+        retrying.add(source.id);
       const fiber = yield* check(source).pipe(
         Effect.ignore,
-        Effect.ensuring(Effect.sync(() => checking.delete(source.id))),
+        Effect.ensuring(
+          Effect.sync(() => {
+            checking.delete(source.id);
+            retrying.delete(source.id);
+          }),
+        ),
         Effect.forkIn(scope),
       );
       checking.set(source.id, fiber);
@@ -778,7 +787,10 @@ const make = Effect.gen(function* () {
         ? [located(source.id, source.address).pipe(Effect.ignore)]
         : [],
     );
-    yield* Effect.all([...local, ...[...checking.values()].map((fiber) => Fiber.await(fiber))], {
+    const first = [...checking].flatMap(([id, fiber]) =>
+      retrying.has(id) ? [] : [Fiber.await(fiber)],
+    );
+    yield* Effect.all([...local, ...first], {
       concurrency: "unbounded",
       discard: true,
     }).pipe(Effect.timeoutOption("3 seconds"));
