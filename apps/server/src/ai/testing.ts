@@ -13,6 +13,8 @@ export interface FakeRequest {
 interface FakeServerOptions {
   /** The only key it takes; undefined: it asks for none. */
   readonly key: string | undefined;
+  /** It shows its model list to anybody; only the rest wants the key. */
+  readonly isListOpen?: boolean;
   readonly models?: ReadonlyArray<object>;
   /** The POST routes it has, such as `/v1/messages`. */
   readonly routes?: ReadonlyArray<string>;
@@ -34,7 +36,8 @@ export const fakeServer = Effect.fn("ai.testing.fakeServer")(function* (
     const { key, models = [{ id: "oak-27b" }], routes = ["/v1/messages"] } = options;
     const path = request.url?.split("?")[0] ?? "";
     const given = request.headers.authorization ?? request.headers["x-api-key"];
-    if (key !== undefined && given !== `Bearer ${key}` && given !== key)
+    const isOpen = options.isListOpen === true && path === "/v1/models";
+    if (key !== undefined && !isOpen && given !== `Bearer ${key}` && given !== key)
       return [401, { error: { message: `bad key ${String(given)}` } }];
     if (options.props !== undefined && path === "/props") return [200, options.props];
     if (request.method === "GET")

@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - Effect's Crypto has no synchronous digest.
+import * as NodeCrypto from "node:crypto";
 import {
   type AiCompleteAnswer,
   type AiCompleteRequest,
@@ -247,6 +249,33 @@ const needsProbe = ({ service = "custom", ...source }: AiSource, record?: Stored
     statementOf(record, source.address.server) === true) &&
   offersOf(record, source.address.server) === undefined;
 
+/** Its key stayed behind when it moved, and nobody has entered another one. */
+const lacksKey = (source: AiSource, record: StoredConnection | undefined) =>
+  record?.missing?.includes("key") === true && source.key === undefined && !source.keyUnread;
+
+/** Without a key only an own server is worth a try; a known service always wants one. */
+const isWorthAsking = (source: AiSource, record: StoredConnection | undefined) =>
+  source.keyAllowed && (!lacksKey(source, record) || (source.service ?? "custom") === "custom");
+
+/** What of a connection makes a hub read again. Its state comes and goes, so that is left out. */
+const digestOf = (connections: ReadonlyArray<AiConnection>) =>
+  NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify(
+        connections.map(({ id, kind, service, name, place, address, keySetAt, uses }) => [
+          id,
+          kind,
+          service,
+          name,
+          place,
+          address,
+          keySetAt,
+          uses,
+        ]),
+      ),
+    )
+    .digest("base64url");
+
 const usersOf = (id: string, file: AiFile, bots: ReadonlyArray<BotSummary>) => {
   const onPreset = new Set(file.presets.flatMap((preset) => preset.bots));
   const ownModel = new Map(
@@ -418,8 +447,10 @@ const make = Effect.gen(function* () {
         ({ code }) => code === "wrong_api",
         (error) =>
           offeredJobs(server, "/v1").pipe(
-            Effect.flatMap(({ jobs }) =>
-              jobs.length > 0 ? Effect.succeed({ prefix: "/v1", listed: [] }) : Effect.fail(error),
+            Effect.flatMap(({ offers }) =>
+              offers.jobs.length > 0
+                ? Effect.succeed({ prefix: "/v1", listed: [] })
+                : Effect.fail(error),
             ),
           ),
       ),
@@ -440,16 +471,15 @@ const make = Effect.gen(function* () {
     const wasPublic = record?.publicServer === address.server;
     if (statementOf(record, address.server) === true && wasPublic !== found.public) {
       yield* store
-        .change(null, (file) => {
+        .note((file) => {
           const current = recordOf(file, id);
-          if (current === undefined) return Effect.succeed([undefined, file] as const);
+          if (current === undefined) return Effect.succeed(file);
           const { publicServer: _previous, ...rest } = current;
-          return Effect.succeed([
-            undefined,
+          return Effect.succeed(
             withRecord(file, found.public ? { ...rest, publicServer: address.server } : rest),
-          ] as const);
+          );
         })
-        .pipe(Effect.ignore({ log: true }));
+        .pipe(Effect.andThen(announce()), Effect.ignore({ log: true }));
     }
     return found;
   });
@@ -506,17 +536,22 @@ const make = Effect.gen(function* () {
     prefix: string,
     models: AiModels,
   ) {
-    const { jobs, chat } = yield* offeredJobs(server, prefix);
+    const { offers, isRefused } = yield* offeredJobs(server, prefix);
     yield* store
-      .change(null, (file) =>
+      .note((file) =>
         Effect.gen(function* () {
-          const record = recordOf(file, source.id) ?? { id: source.id };
+          const now = (yield* view()).sources.find(({ id }) => id === source.id);
+          // It moved on while it was asked.
+          if (now?.address?.base !== server.address.base) return file;
+          const { missing = [], ...record } = recordOf(file, source.id) ?? { id: source.id };
+          const isFree = lacksKey(now, { ...record, missing }) && !isRefused;
+          const left = isFree ? missing.filter((part) => part !== "key") : missing;
           const settings = yield* settingsNow;
           const generator = settings.textGenerators[ProviderInstanceId.make(source.id)];
           if (
             generator !== undefined &&
             record.kind !== undefined &&
-            jobs.includes("bots") &&
+            offers.jobs.includes("bots") &&
             usersOf(source.id, file, yield* botsNow).length === 0
           ) {
             yield* saveSettings(
@@ -537,22 +572,31 @@ const make = Effect.gen(function* () {
               ),
             );
           }
-          const offers = { server: server.address.server, jobs, chat };
-          return [undefined, withRecord(file, { ...record, offers })] as const;
+          return withRecord(file, {
+            ...record,
+            ...(left.length === 0 ? {} : { missing: left }),
+            offers: { server: server.address.server, ...offers },
+          });
         }),
       )
-      .pipe(Effect.ignore({ log: true }));
+      .pipe(Effect.andThen(announce()), Effect.ignore({ log: true }));
+    if (isRefused && lacksKey(source, recordOf(yield* store.file, source.id)))
+      return yield* new AiError({ code: "key_rejected" });
   });
 
   const check = Effect.fn("AiConnections.check")(function* (source: AiSource) {
     const outcome = yield* Effect.gen(function* () {
       const server = yield* serverFor(source);
       const { prefix, models } = yield* inspect(server);
-      if (needsProbe(source, recordOf(yield* store.file, source.id)))
+      const record = recordOf(yield* store.file, source.id);
+      if (needsProbe(source, record) || lacksKey(source, record))
         yield* learn(source, server, prefix, models).pipe(
           Effect.andThen(Effect.sync(() => probeFailed.delete(source.id))),
           // The list did answer, so the connection works; only its jobs stay unknown.
-          Effect.catch(() => Effect.map(nowMs, (at) => probeFailed.set(source.id, at))),
+          Effect.catchIf(
+            ({ code }) => code !== "key_rejected",
+            () => Effect.map(nowMs, (at) => probeFailed.set(source.id, at)),
+          ),
         );
       return models;
     }).pipe(Effect.result);
@@ -573,15 +617,13 @@ const make = Effect.gen(function* () {
 
   const needsCheck = (file: AiFile, source: AiSource, now: number) => {
     const record = recordOf(file, source.id);
-    if (
-      source.address === undefined ||
-      !source.keyAllowed ||
-      source.keyUnread ||
-      record?.missing?.includes("key")
-    )
+    if (source.address === undefined || source.keyUnread || !isWorthAsking(source, record))
       return false;
     const known = checked.get(source.id);
     if (known?.about !== aboutOf(source)) return true;
+    // Whether it wants a key is still open.
+    if (known.state === "unreachable" && lacksKey(source, record))
+      return now - known.at >= PROBE_AGAIN_MS;
     return (
       known.state === "ready" &&
       needsProbe(source, record) &&
@@ -647,7 +689,8 @@ const make = Effect.gen(function* () {
     const current = isCurrent ? found : undefined;
     const isPlan = source.kind === "claude" || source.kind === "chatgpt";
     const isService = source.service !== undefined && source.service !== "custom";
-    const missingKey = !source.keyAllowed || record?.missing?.includes("key") === true;
+    const missingKey =
+      !source.keyAllowed || (lacksKey(source, record) && current?.state !== "unreachable");
     const state: AiConnection["state"] = isPlan
       ? planState(source.id, snapshot)
       : source.backing === "other"
@@ -741,8 +784,24 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.timeoutOption("3 seconds"));
   });
 
+  const announce = Effect.fn("AiConnections.announce")(function* () {
+    const digest = Effect.map(Effect.flatMap(view(), stateOf), ({ connections }) =>
+      digestOf(connections),
+    );
+    if ((yield* digest) === (yield* store.file).announced) return;
+    yield* store.announce((file) =>
+      Effect.map(digest, (announced) =>
+        announced === file.announced ? file : { ...file, announced },
+      ),
+    );
+  });
+
   const state = Effect.gen(function* () {
     yield* refresh(yield* view());
+    const current = yield* view();
+    const shown = yield* stateOf(current);
+    if (digestOf(shown.connections) === current.file.announced) return shown;
+    yield* announce().pipe(Effect.ignore);
     return yield* stateOf(yield* view());
   }).pipe(Effect.withSpan("AiConnections.state"));
 
@@ -850,7 +909,7 @@ const make = Effect.gen(function* () {
 
   const modelsOf = Effect.fnUntraced(function* (file: AiFile, source: AiSource) {
     if (source.address === undefined) return yield* planModels(source);
-    if (!source.keyAllowed || recordOf(file, source.id)?.missing?.includes("key"))
+    if (!isWorthAsking(source, recordOf(file, source.id)))
       return yield* new AiError({ code: "key_rejected" });
     const known = checked.get(source.id);
     const listed =
@@ -1037,6 +1096,7 @@ const make = Effect.gen(function* () {
         ? undefined
         : service === "custom"
           ? yield* offeredJobs(server, inspected.value.prefix).pipe(
+              Effect.map(({ offers }) => offers),
               Effect.orElseSucceed(() => undefined),
             )
           : { jobs: SERVICE_JOBS[service] };
@@ -1195,6 +1255,7 @@ const make = Effect.gen(function* () {
               : {}),
           };
     return {
+      id,
       file: changed,
       dropped: [
         ...(losesKey ? (["key"] as const) : []),
@@ -1229,38 +1290,54 @@ const make = Effect.gen(function* () {
   });
   type Wanted = Effect.Success<ReturnType<typeof wantedFrom>>;
 
+  /** Undefined when the engine learned something about the connection while its server was asked. */
+  const tryToSave = Effect.fn("AiConnections.tryToSave")(function* (
+    request: AiConnectionSaveRequest,
+  ) {
+    const file = yield* store.file;
+    const wanted = yield* wantedFrom(request, file);
+    const asked = yield* askServer(wanted);
+    const id = wanted.source?.id;
+    return yield* store.change(request.revision, (now) =>
+      Effect.gen(function* () {
+        if (id !== undefined && !isSameRecord(recordOf(file, id), recordOf(now, id)))
+          return [undefined, now] as const;
+        const again = yield* wantedFrom(request, now);
+        // The settings page raises no revision while somebody's save waits for a server.
+        const [before, after] = [wanted.source, again.source].map(
+          (source) => source && editsOf(source, recordOf(now, source.id)),
+        );
+        if (before !== after) return yield* new AiChangedElsewhereError();
+        const { file: next, ...saved } = yield* writeServer(again, asked);
+        return [saved, next] as const;
+      }),
+    );
+  });
+
   const save: AiConnections["Service"]["save"] = Effect.fn("AiConnections.save")(
     function* (request) {
-      const file = yield* store.file;
-      // The answer for an old revision or an unreadable file is the store's to give.
-      const isPlan = request.kind === "claude" || request.kind === "chatgpt";
-      const early =
-        isPlan || file.revision !== request.revision
-          ? undefined
-          : yield* wantedFrom(request, file).pipe(
-              Effect.flatMap((wanted) =>
-                Effect.map(askServer(wanted), (asked) => ({ wanted, asked })),
-              ),
-            );
-      const dropped = yield* store.change(request.revision, (now) =>
-        Effect.gen(function* () {
-          const wanted = yield* wantedFrom(request, now);
-          if (isPlan)
-            return {
-              file: yield* savePlan(wanted.request, wanted.current, wanted.source),
-              dropped: [],
-            };
-          if (early === undefined) return yield* new AiChangedElsewhereError();
-          // The settings page doesn't change the revision.
-          const [before, after] = [early.wanted.source, wanted.source].map(
-            (source) => source && editsOf(source, recordOf(now, source.id)),
-          );
-          if (before !== after) return yield* new AiChangedElsewhereError();
-          return yield* writeServer(wanted, early.asked);
-        }).pipe(Effect.map(({ dropped, file }) => [dropped, file] as const)),
-      );
-      // A Save is a person waiting, so what did not answer before is asked again at once.
-      if (request.id !== undefined) probeFailed.delete(request.id);
+      let saved: { readonly id?: string; readonly dropped: AiConnectionSaveAnswer["dropped"] };
+      if (request.kind === "claude" || request.kind === "chatgpt")
+        saved = yield* store.change(request.revision, (file) =>
+          Effect.gen(function* () {
+            const wanted = yield* wantedFrom(request, file);
+            const next = yield* savePlan(wanted.request, wanted.current, wanted.source);
+            return [{ dropped: [] }, next] as const;
+          }),
+        );
+      else {
+        // Before the server is asked: an old form gets its answer at once.
+        if (!(yield* store.accepts(request.revision))) return yield* new AiChangedElsewhereError();
+        const done = (yield* tryToSave(request)) ?? (yield* tryToSave(request));
+        if (done === undefined) return yield* new AiChangedElsewhereError();
+        saved = done;
+      }
+      const { id, dropped } = saved;
+      // A Save is a person waiting, so what is still open is asked again at once.
+      if (id !== undefined) {
+        probeFailed.delete(id);
+        if (recordOf(yield* store.file, id)?.missing?.includes("key")) checked.delete(id);
+      }
       yield* PubSub.publish(changed, undefined);
       return { state: yield* state, dropped };
     },
@@ -1626,20 +1703,24 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(asked, (source) => check(source).pipe(Effect.ignore), { discard: true });
   }).pipe(Effect.delay(FAMILIES_ASKED_EVERY), Effect.forever, Effect.forkScoped);
 
+  const settingsChanges = settingsService.streamChanges.pipe(
+    Stream.map(({ providerInstances, textGenerators }) => ({ providerInstances, textGenerators })),
+    Stream.changesWith(isSameRecord),
+    Stream.map(constVoid),
+  );
   const changes = Stream.mergeAll(
     [
       Stream.fromPubSub(changed),
       providers.streamChanges.pipe(Stream.map(constVoid)),
-      settingsService.streamChanges.pipe(
-        Stream.map(({ providerInstances, textGenerators }) => ({
-          providerInstances,
-          textGenerators,
-        })),
-        Stream.changesWith(isSameRecord),
-        Stream.map(constVoid),
-      ),
+      settingsChanges,
     ],
     { concurrency: "unbounded" },
+  );
+  // The file can also have changed while this server was off.
+  yield* Stream.merge(Stream.make(undefined), settingsChanges).pipe(
+    Stream.buffer({ capacity: 1, strategy: "sliding" }),
+    Stream.runForEach(() => announce().pipe(Effect.ignore({ log: true }))),
+    Effect.forkScoped,
   );
 
   return AiConnections.of({

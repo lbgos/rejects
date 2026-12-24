@@ -48,6 +48,27 @@ describe("AiStore", () => {
     }).pipe(Effect.scoped, Effect.provide(layerFiles)),
   );
 
+  it.effect("a change only the engine tells of raises the revision and ends no open form", () =>
+    Effect.gen(function* () {
+      const store = yield* build;
+      const save = (basedOn: number) =>
+        store
+          .change(basedOn, (file) => Effect.succeed([undefined, { ...file, step: basedOn }]))
+          .pipe(
+            Effect.result,
+            Effect.map(({ _tag }) => _tag),
+          );
+      assert.strictEqual(yield* save(0), "Success");
+      for (const step of ["a", "b"])
+        yield* store.announce((file) => Effect.succeed({ ...file, step }));
+      assert.strictEqual((yield* store.file).revision, 3);
+      assert.deepStrictEqual(
+        [yield* save(0), yield* save(4), yield* save(1), yield* save(3)],
+        ["Failure", "Failure", "Success", "Failure"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerFiles)),
+  );
+
   it.effect("leaves a file it can't read alone", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -82,6 +82,8 @@ const AiFile = Schema.StructWithRest(
     ownModel: Schema.Array(StoredOwnModel),
     /** The bots there before presets were taken over; it happens once. */
     presetsImported: Schema.optionalKey(Schema.Boolean),
+    /** What the last revision told of the connections, as a digest. */
+    announced: Schema.optionalKey(Schema.String),
     /** Bots with a move ahead, and the model each still had when it was decided. */
     moving: Schema.optionalKey(Schema.Record(Schema.String, ModelSelection)),
     usedFor: AiState.fields.usedFor,
@@ -155,10 +157,19 @@ export class AiStore extends Context.Service<
       E | AiChangedElsewhereError | AiStoreUnreadableError | AiStoreWriteError,
       R
     >;
-    /** Saves what the engine notes for itself and no page sees, so the revision stays. */
-    readonly note: (
-      next: (file: AiFile) => AiFile,
-    ) => Effect.Effect<void, AiStoreUnreadableError | AiStoreWriteError>;
+    /** Whether a save may be based on this revision: nobody changed anything since. */
+    readonly accepts: (revision: number) => Effect.Effect<boolean>;
+    /** Saves what the engine notes for itself, so the revision stays. */
+    readonly note: <E, R>(
+      next: (file: AiFile) => Effect.Effect<AiFile, E, R>,
+    ) => Effect.Effect<void, E | AiStoreUnreadableError | AiStoreWriteError, R>;
+    /**
+     * Raises the revision for what the engine found out by itself, so that a hub reads again. An
+     * open form is still based on what the person saw, so its save goes through.
+     */
+    readonly announce: <E, R>(
+      next: (file: AiFile) => Effect.Effect<AiFile, E, R>,
+    ) => Effect.Effect<void, E | AiStoreUnreadableError | AiStoreWriteError, R>;
   }
 >()("t3/ai/AiStore") {}
 
@@ -185,6 +196,10 @@ const make = Effect.gen(function* () {
     }),
   );
 
+  /** The last revision somebody's change made. A restart forgets it, and then only the current one counts. */
+  let acceptedFrom = current.revision;
+  const accepts = (revision: number) => revision >= acceptedFrom && revision <= current.revision;
+
   const write = Effect.fn("AiStore.write")(
     function* (file: AiFile) {
       const contents = yield* encodeFile(file);
@@ -201,25 +216,38 @@ const make = Effect.gen(function* () {
     change: Effect.fn("AiStore.change")(
       function* (basedOn, next) {
         if (unreadable) return yield* new AiStoreUnreadableError();
-        if (basedOn !== null && basedOn !== current.revision)
-          return yield* new AiChangedElsewhereError();
+        if (basedOn !== null && !accepts(basedOn)) return yield* new AiChangedElsewhereError();
         const [result, file] = yield* next(current);
         if (file === current) return result;
         const saved = { ...file, revision: current.revision + 1 };
         yield* write(saved);
         current = saved;
+        acceptedFrom = saved.revision;
         return result;
       },
       Effect.uninterruptible,
       changing.withPermit,
     ),
+    accepts: Effect.fn("AiStore.accepts")((revision) => Effect.sync(() => accepts(revision))),
     note: Effect.fn("AiStore.note")(
       function* (next) {
         if (unreadable) return yield* new AiStoreUnreadableError();
-        const file = next(current);
+        const file = yield* next(current);
         if (file === current) return;
         yield* write(file);
         current = file;
+      },
+      Effect.uninterruptible,
+      changing.withPermit,
+    ),
+    announce: Effect.fn("AiStore.announce")(
+      function* (next) {
+        if (unreadable) return yield* new AiStoreUnreadableError();
+        const file = yield* next(current);
+        if (file === current) return;
+        const saved = { ...file, revision: current.revision + 1 };
+        yield* write(saved);
+        current = saved;
       },
       Effect.uninterruptible,
       changing.withPermit,

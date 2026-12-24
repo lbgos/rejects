@@ -398,7 +398,7 @@ const make = Effect.gen(function* () {
       const left = yield* movesAhead(file);
       if (Object.keys(left).length === Object.keys(file.moving).length) return;
       // A note that outlived its move would undo a later edit by hand back to the old model.
-      yield* store.note((current) => noting(current, left));
+      yield* store.note((current) => Effect.succeed(noting(current, left)));
     },
     (effect) =>
       effect.pipe(
@@ -416,9 +416,8 @@ const make = Effect.gen(function* () {
 
   /** The file the request saw. Checked again when saving, since asking for models takes time. */
   const fileAt = Effect.fn("AiPresets.fileAt")(function* (revision: number) {
-    const file = yield* store.file;
-    if (file.revision !== revision) return yield* new AiChangedElsewhereError();
-    return file;
+    if (!(yield* store.accepts(revision))) return yield* new AiChangedElsewhereError();
+    return yield* store.file;
   });
 
   const connectionForBots = Effect.fn("AiPresets.connectionForBots")(function* (id: string) {

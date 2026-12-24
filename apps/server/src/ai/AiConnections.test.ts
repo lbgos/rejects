@@ -256,7 +256,7 @@ describe("AiConnections", () => {
   it.live("a save to another server drops the key, the statement and what was cleared", () =>
     Effect.gen(function* () {
       const gate = yield* fakeServer({ key: KEY });
-      const other = yield* fakeServer({ key: undefined });
+      const other = yield* fakeServer({ key: OTHER_KEY });
       const { ai, save, connection } = yield* start();
       const request = { kind: "key", service: "custom", name: "Gate" } as const;
       yield* save({ ...request, address: gate.at("gate.example"), key: KEY, ownHardware: true });
@@ -286,6 +286,127 @@ describe("AiConnections", () => {
       assert.notInclude(JSON.stringify([moved, again, back, yield* ai.state]), "not-a-real-key");
     }).pipe(run(local)),
   );
+
+  it.live(
+    "a connection moved to another server is asked for a key only if that one wants it",
+    () => {
+      const names: Names = { ...local };
+      return Effect.gen(function* () {
+        const routes = ["/v1/messages", "/v1/chat/completions", "/v1/audio/transcriptions"];
+        const gate = yield* fakeServer({ key: KEY, routes });
+        const open = yield* fakeServer({ key: undefined, routes });
+        const closed = yield* fakeServer({ key: OTHER_KEY, routes });
+        const halfOpen = yield* fakeServer({ key: OTHER_KEY, routes, isListOpen: true });
+        const { save, store, connection } = yield* start();
+        const request = { kind: "server", name: "Gate" } as const;
+        const uses: ReadonlyArray<AiJob> = ["bots", "ask", "sorting", "private", "listen"];
+        const stuck = {
+          state: "unchecked" as const,
+          detail: "The address changed. Enter the key again.",
+        };
+        const move = (server: typeof gate, host = "moved.example", key?: string) =>
+          save({
+            ...request,
+            id: "gate",
+            address: server.at(host),
+            ownHardware: true,
+            ...(key === undefined ? {} : { key }),
+          }).pipe(Effect.map(({ state, dropped }) => ({ dropped, shown: state.connections[0]! })));
+        yield* save({ ...request, address: gate.at("gate.example"), key: KEY });
+
+        const free = yield* move(open);
+        assert.deepStrictEqual(free.dropped, ["key"]);
+        assert.deepInclude(free.shown, { state: "ready", place: "local", uses });
+        assert.notProperty(free.shown, "detail");
+
+        for (const server of [closed, halfOpen]) {
+          yield* move(gate, "gate.example", KEY);
+          assert.deepInclude((yield* move(server)).shown, stuck);
+        }
+        yield* save({ ...request, id: "gate", key: OTHER_KEY });
+        assert.strictEqual((yield* connection("gate"))?.state, "ready");
+
+        // Away while it moved: that says nothing about a key, and the next Save asks again.
+        yield* move(gate, "gate.example", KEY);
+        names["moved.example"] = [];
+        assert.deepInclude((yield* move(open)).shown, {
+          state: "unreachable",
+          detail: "No answer",
+        });
+        names["moved.example"] = ["127.0.0.1"];
+        yield* save({ ...request, id: "gate" });
+        assert.deepInclude(yield* connection("gate"), { state: "ready", uses });
+
+        // One that an earlier version left stuck.
+        yield* store.change(null, (file) =>
+          Effect.succeed([
+            undefined,
+            {
+              ...file,
+              connections: file.connections.map(({ offers: _offers, ...record }) => ({
+                ...record,
+                missing: ["key" as const],
+              })),
+            },
+          ] as const),
+        );
+        const healed = yield* (yield* start()).connection("gate");
+        assert.deepInclude(healed, { state: "ready", uses });
+        assert.notProperty(healed, "detail");
+        for (const { requests } of [open, closed, halfOpen])
+          assert.notInclude(JSON.stringify(requests), KEY);
+        assert.deepStrictEqual(sentKeys(open), []);
+      }).pipe(run(names));
+    },
+  );
+
+  it.live("the revision tells of every change a hub has to read, and ends no open form", () => {
+    let busy: "cut" | undefined = "cut";
+    return Effect.gen(function* () {
+      const shed = yield* fakeServer({ key: undefined, isBusy: () => busy });
+      const other = yield* fakeServer({ key: undefined });
+      const { ai, save } = yield* start();
+      yield* save({ kind: "server", name: "Shed", address: shed.at("gate.example") });
+      const form = yield* ai.state;
+      assert.deepStrictEqual(form.connections[0]?.uses, []);
+
+      // Found out in the background, and nobody reads the state.
+      busy = undefined;
+      const restarted = yield* start();
+      yield* restarted.ai.models({ connectionId: "shed", job: "bots" });
+      const seen = yield* restarted.store.file;
+      assert.isAbove(seen.revision, form.revision);
+      const read = yield* restarted.ai.state;
+      assert.strictEqual(read.revision, seen.revision);
+      assert.deepStrictEqual(read.connections[0]?.uses, ["bots", "ask", "sorting"]);
+      assert.strictEqual((yield* restarted.ai.state).revision, seen.revision);
+
+      // Moved on the engine's own page.
+      const instanceId = ProviderInstanceId.make("shed");
+      const instance = (yield* restarted.settings.getSettings).providerInstances[instanceId]!;
+      const moveTo = (server: typeof shed) =>
+        restarted.settings.updateProviderInstance({
+          operation: "upsert",
+          instanceId,
+          instance: {
+            ...instance,
+            environment: (instance.environment ?? []).map((entry) =>
+              entry.name === "ANTHROPIC_BASE_URL"
+                ? { ...entry, value: server.at("gate.example") }
+                : entry,
+            ),
+          },
+        });
+      yield* moveTo(other);
+      const moved = yield* restarted.ai.state;
+      assert.isAbove(moved.revision, read.revision);
+      const person = { id: "shed", kind: "server", name: "Workshop" } as const;
+      const saved = yield* restarted.ai.save({ ...person, revision: read.revision });
+      assert.strictEqual(saved.state.connections[0]?.name, "Workshop");
+      const late = restarted.ai.save({ ...person, name: "Barn", revision: moved.revision });
+      assert.strictEqual(yield* codeOf(late), "AiChangedElsewhereError");
+    }).pipe(run(local));
+  });
 
   it.live("unattended counts only for the server it was allowed for", () =>
     Effect.gen(function* () {
@@ -388,6 +509,24 @@ describe("AiConnections", () => {
         .pipe(Effect.andThen(Effect.sync(() => (isDone = true))), Effect.orDie, Effect.asVoid);
       yield* save(request);
       assert.isTrue(isDone);
+
+      // What the engine itself finds out about it meanwhile is kept, and refuses nothing.
+      const learned = ["bots", "listen"] as const;
+      meanwhile = store
+        .announce((file) =>
+          Effect.succeed({
+            ...file,
+            connections: file.connections.map((record) => ({
+              ...record,
+              offers: { server: `http://gate.example:${gate.port}`, jobs: learned, chat: true },
+            })),
+          }),
+        )
+        .pipe(Effect.orDie);
+      const { state } = yield* save({ kind: "server", id: "gate", name: "Barn" });
+      assert.strictEqual(state.connections[0]?.name, "Barn");
+      const [record] = (yield* store.file).connections;
+      assert.deepStrictEqual(record?.offers?.jobs, learned);
 
       const instanceId = ProviderInstanceId.make("gate");
       const instance = (yield* settings.getSettings).providerInstances[instanceId]!;

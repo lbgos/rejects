@@ -135,10 +135,13 @@ const hasRoute = Effect.fnUntraced(function* (
     ),
   );
   // A server that is only busy says so on the other routes too, and those decide.
-  if (BUSY.includes(status) && isOptional) return false;
+  if (BUSY.includes(status) && isOptional) return "no";
   if (BUSY.includes(status))
     return yield* new AiError({ code: "connection_timeout", subject: server.address.host });
-  return typeof body === "object" && body !== null && ![401, 403, 404, 405, 501].includes(status);
+  if (status === 401 || status === 403) return "refused";
+  return typeof body === "object" && body !== null && ![404, 405, 501].includes(status)
+    ? "yes"
+    : "no";
 });
 
 /** Fails when any route got no HTTP answer: that says nothing about what the server can do. */
@@ -155,12 +158,17 @@ export const offeredJobs = Effect.fn("modelApi.offeredJobs")(function* (
     ],
     { concurrency: "unbounded" },
   );
+  const runs = bots === "yes" || chat === "yes";
   const jobs: ReadonlyArray<AiJob> = [
-    ...(bots ? (["bots"] as const) : []),
-    ...(bots || chat ? (["ask", "sorting"] as const) : []),
-    ...(listen ? (["listen"] as const) : []),
+    ...(bots === "yes" ? (["bots"] as const) : []),
+    ...(runs ? (["ask", "sorting"] as const) : []),
+    ...(listen === "yes" ? (["listen"] as const) : []),
   ];
-  return { jobs, chat };
+  return {
+    offers: { jobs, chat: chat === "yes" },
+    /** It lets nobody in without another key. */
+    isRefused: !runs && (bots === "refused" || chat === "refused"),
+  };
 });
 
 const isObject = (value: unknown): value is Readonly<Record<string, unknown>> =>
