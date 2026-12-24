@@ -150,7 +150,13 @@ requirements, use the
 [OpenRouter Claude Code guide](https://openrouter.ai/docs/cookbook/coding-agents/claude-code-integration).
 
 A key belongs to the address it was entered for. If you change `ANTHROPIC_BASE_URL` to another
-host, port or `http`/`https`, enter the key again too; until then Claude Code runs without it.
+host, port or `http`/`https`, enter the key again too; until then Claude Code runs without it. If
+both the address and the key are in Claude Code's own `settings.json`, T3 Code does not start Claude
+Code after such a change and tells you to enter the key again. In a terminal you start Claude Code
+yourself, and it reads that file without this check.
+
+Test, model lists and bots in the sandbox connect to the address directly, not through a proxy set
+with `HTTPS_PROXY` or similar. If only the proxy can reach the address, they get no answer.
 
 ## Other routers
 

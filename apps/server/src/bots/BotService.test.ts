@@ -39,6 +39,7 @@ const provider = {
 
 /** What the presets choose from: more than the provider list above has. */
 const layerConnections = Layer.mock(AiConnections)({
+  servers: Effect.succeed(new Map()),
   state: Effect.succeed({
     connections: [{ id: "claudeAgent", name: "Claude", uses: ["bots"] }],
   } as never),

@@ -22,6 +22,9 @@ environment, like other [secrets](./secrets.md), and can come from a secret prov
 being typed in. A key belongs to the address you entered it for. If you change the base URL to
 another host, port or `http`/`https`, enter the key again; until then the generator does not answer.
 
+The environment connects to the address directly. A proxy set with `HTTPS_PROXY` or similar is not
+used, so an address that only the proxy can reach does not work.
+
 T3 Code lists the service's models to check the connection, then shows the model picker for each
 text task so you can switch any of them to the new generator, or keep what they use. **Test** next
 to a picker has the chosen model answer a tiny prompt, which proves the key works; some services

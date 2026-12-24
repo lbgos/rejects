@@ -49,7 +49,11 @@ settings. So the scheme, host and port each key was entered for are kept beside 
 [`KeyServers`](../../apps/server/src/ai/KeyServers.ts). Code that sends a key, or hands one to a
 process, asks it first, and its requests go through [`address.ts`](../../apps/server/src/ai/address.ts),
 which pins the looked-up address and uses no proxy and no redirect. Claude Code itself connects on
-its own, so outside the bot sandbox only the check at launch protects its key.
+its own, so outside the bot sandbox only the check at launch protects its key. Claude's own
+settings.json wins over the environment of its process, so ask `claudeRoute` in
+[`claudeKeys.ts`](../../apps/server/src/ai/claudeKeys.ts) for the address and key, never the
+environment. A key in that file can't be held back, which is why every start of Claude Code runs
+`makeClaudeKeyCheck` first and refuses. A terminal has no such check: the person starts it there.
 
 ## Setup must not happen as a health-check side effect
 
