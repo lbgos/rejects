@@ -42,6 +42,8 @@ import {
   brokenBwrapReason,
   bwrapArgs,
   enterCgroup,
+  FILTER_PROBE,
+  filterMissingReason,
   fingerprint,
   type HiddenPaths,
   hostPathOf,
@@ -67,7 +69,9 @@ import {
   secretPathsIn,
   secretPathsInEnv,
   shQuote,
+  withFilter,
 } from "./sandbox.ts";
+import { type FilterKind, sandboxFilter } from "./sandboxFilter.ts";
 
 export interface SandboxCommand {
   readonly command: string;
@@ -155,6 +159,44 @@ type Probed<A> = A | { readonly reason: string };
 const INTERPRETERS = new Set(["node", "bun", "deno"]);
 const SANDBOX_INTERNAL_ENVIRONMENT = { T3_BOT_SANDBOX: "1" } as const;
 
+type Filters = Readonly<Record<FilterKind, string>>;
+
+/** Writes the filters into `dir`, which no sandbox shows, and tries one: the file alone proves nothing. */
+export const loadFilters = Effect.fn("BotSandbox.loadFilters")(
+  function* (bwrap: string, dir: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const runner = yield* ProcessRunner.ProcessRunner;
+    const arch = yield* HostProcess.Architecture;
+    const files: Filters = {
+      bot: path.join(dir, "bot-sandbox-filter.bot"),
+      browser: path.join(dir, "bot-sandbox-filter.browser"),
+    };
+    for (const kind of ["bot", "browser"] as const) {
+      const bytes = sandboxFilter(arch, kind);
+      if (bytes === undefined) return { reason: filterMissingReason(`no filter for ${arch}`) };
+      yield* fs.writeFile(`${files[kind]}.new`, bytes, { mode: 0o600 });
+      yield* fs.rename(`${files[kind]}.new`, files[kind]);
+    }
+    const probe = withFilter(files.bot, bwrap, [
+      "--unshare-all",
+      "--share-net",
+      "--die-with-parent",
+      "--ro-bind",
+      "/",
+      "/",
+      process.execPath,
+      "-e",
+      FILTER_PROBE,
+    ]);
+    const result = yield* runner.run({ ...probe, timeout: "10 seconds" });
+    if (result.code === 0) return { files };
+    const detail = result.stderr.trim().split("\n")[0] || "a sandbox ran without it";
+    return { reason: filterMissingReason(detail) };
+  },
+  Effect.catch((error) => Effect.succeed({ reason: filterMissingReason(error.message) })),
+);
+
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -164,6 +206,9 @@ const make = Effect.gen(function* () {
   const hostEnvironment = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
   const modelProxy = yield* BotModelProxy;
+  const services = yield* Effect.context<
+    FileSystem.FileSystem | Path.Path | ProcessRunner.ProcessRunner
+  >();
   const toolEnvironment = {
     ...buildBotToolEnvironment(hostEnvironment),
     ...SANDBOX_INTERNAL_ENVIRONMENT,
@@ -198,9 +243,9 @@ const make = Effect.gen(function* () {
   const enabled = Effect.map(settings, (value) => value.enabled);
 
   // A working bwrap stays working; a missing or broken one is checked again on the next run.
-  let bwrap: string | undefined;
-  const probeBwrap: Effect.Effect<Probed<{ readonly bwrap: string }>> = Effect.gen(function* () {
-    if (bwrap !== undefined) return { bwrap };
+  let working: { readonly bwrap: string; readonly filters: Filters } | undefined;
+  const probeBwrap: Effect.Effect<Probed<NonNullable<typeof working>>> = Effect.gen(function* () {
+    if (working !== undefined) return working;
     const resolved = yield* resolve("bwrap", hostEnvironment);
     if (resolved === null) return { reason: missingBwrapReason() };
     const result = yield* runner
@@ -220,8 +265,12 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.option);
     if (result._tag === "Some" && result.value.code === 0) {
-      bwrap = resolved;
-      return { bwrap };
+      const filters = yield* loadFilters(resolved, config.stateDir).pipe(
+        Effect.provideContext(services),
+      );
+      if (filters.reason !== undefined) return { reason: filters.reason };
+      working = { bwrap: resolved, filters: filters.files };
+      return working;
     }
     const detail =
       result._tag === "None"
@@ -278,7 +327,7 @@ const make = Effect.gen(function* () {
     const current = yield* settings;
     return sandboxAbsence({
       platform,
-      bwrap: bwrap !== undefined || (yield* resolve("bwrap", hostEnvironment)) !== null,
+      bwrap: working !== undefined || (yield* resolve("bwrap", hostEnvironment)) !== null,
       networkOpen: !current.enabled || current.network === "open",
       networkSetUp:
         paths !== undefined &&
@@ -289,6 +338,7 @@ const make = Effect.gen(function* () {
   const probe: Effect.Effect<
     Probed<{
       readonly bwrap: string;
+      readonly filters: Filters;
       readonly procs: string | undefined;
       readonly loaded?: string | undefined;
     }>
@@ -298,11 +348,20 @@ const make = Effect.gen(function* () {
     const sandbox = yield* probeBwrap;
     if ("reason" in sandbox) return sandbox;
     const current = yield* settings;
-    if (!current.enabled || current.network === "open")
-      return { bwrap: sandbox.bwrap, procs: undefined };
+    if (!current.enabled || current.network === "open") return { ...sandbox, procs: undefined };
     const network = yield* probeNetwork;
-    return "reason" in network ? network : { bwrap: sandbox.bwrap, ...network };
+    return "reason" in network ? network : { ...sandbox, ...network };
   });
+
+  const sandboxed = (
+    ready: { readonly bwrap: string; readonly filters: Filters },
+    kind: FilterKind,
+    procs: string | undefined,
+    args: ReadonlyArray<string>,
+  ) => {
+    const filtered = withFilter(ready.filters[kind], ready.bwrap, args);
+    return enterCgroup(procs, filtered.command, filtered.args);
+  };
 
   const networkFor = Effect.fn("BotSandbox.networkFor")(function* (
     slug: string,
@@ -707,7 +766,7 @@ const make = Effect.gen(function* () {
       },
     });
     // An unresolved command still runs inside the sandbox, where it fails to start.
-    return enterCgroup(network.procs, ready.bwrap, [...sandboxArgs, "--", resolved ?? command]);
+    return sandboxed(ready, "bot", network.procs, [...sandboxArgs, "--", resolved ?? command]);
   });
 
   return BotSandbox.of({
@@ -770,7 +829,7 @@ const make = Effect.gen(function* () {
       const slug = slugFor(botThreadId);
       const base = yield* homeLayout(slug, botThreadId, hostEnvironment);
       const network = yield* networkFor(slug, ready);
-      return enterCgroup(network.procs, ready.bwrap, [
+      return sandboxed(ready, "bot", network.procs, [
         ...bwrapArgs({
           ...base,
           hidden: yield* hiddenPaths,
@@ -789,7 +848,7 @@ const make = Effect.gen(function* () {
       const closed = yield* store.closeLocalSignIn.pipe(Effect.option);
       if (closed._tag === "None") return "The server could not save its state.";
       const network = yield* networkFor(MEDIA_SLUG, ready);
-      return enterCgroup(network.procs, ready.bwrap, [
+      return sandboxed(ready, "bot", network.procs, [
         ...bwrapArgs({ ...mediaLayout(workDir, binaries), hidden: yield* hiddenPaths }),
         "--",
       ]);
@@ -816,7 +875,7 @@ const make = Effect.gen(function* () {
       // Playwright appends Chromium's flags and talks CDP over fds 3 and 4, which bwrap keeps.
       const executable = path.join(root, slug, "chromium");
       const network = yield* networkFor(slug, ready);
-      const launch = enterCgroup(network.procs, ready.bwrap, [...args, "--", resolved]);
+      const launch = sandboxed(ready, "browser", network.procs, [...args, "--", resolved]);
       yield* fs
         .writeFileString(
           executable,

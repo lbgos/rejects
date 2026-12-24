@@ -63,6 +63,20 @@ ExecReload=+/usr/local/sbin/bot-sandbox-net --bots /var/lib/rejects/userdata/bot
 
 `Delegate=yes` lets the server's user move processes into the cgroup; `ProtectControlGroups=yes` would keep `/sys/fs/cgroup` read-only for it. nft resolves the cgroup when the table loads, and systemd makes a new cgroup on each start, so the table is reloaded there, in one transaction. This works in an unprivileged LXC container with nesting.
 
+### Filter
+
+The network rule sees only what leaves over IP, and the host's network namespace holds more. So bwrap also loads a seccomp filter (`apps/server/src/bots/sandboxFilter.ts`) around every sandbox. It refuses:
+
+- Unix sockets, because abstract names are shared with the whole machine, every netlink protocol but routing, and all other socket families. Pipes between a program's own processes still work.
+- `listen`, so nothing in a sandbox takes calls from the network, not even with `"network": "open"`.
+- new user namespaces, the kernel keyring, `io_uring` and 32-bit calls.
+
+Programs that need a Unix socket or a server of their own do not run in a bot's shell: tmux, an SSH agent or `ControlMaster`, Python's `multiprocessing.Manager`, a local web server.
+
+The browser has a filter of its own that allows Unix sockets and `listen`, because Chromium does not start without its profile lock. Only Chromium itself can use them, not a page and not the bot's shell. It does run without its inner sandbox, so a page that breaks out of Chromium's renderer reaches the machine's abstract sockets.
+
+The server writes both filters to `<stateDir>/bot-sandbox-filter.*` and tries one before the first run. If it does not load, or has no effect, no bot runs, and each run fails with the reason; `doctor` shows it too. It needs an x86-64 or arm64 processor.
+
 ### Local network access per bot
 
 The owner grants one bot more local destinations in Edit bot → Local network access: IPv4 `host:port` or `CIDR:port` (TCP), one per line, /24 or narrower, in a private range (`10/8`, `100.64/10`, `172.16/12`, `192.168/16`). The route refuses anything else, and the script loads only the canonical form the server writes. The route needs the settings scope, which only the owner's sessions hold; bot edits, MCP tools and the bridge never change the list. It is stored as the bot's `localNetwork` in `bots.json`.
@@ -123,4 +137,4 @@ Check the unit's settings without restarting it: `systemd-run -q -p User=<user> 
 
 ## Checks
 
-As the server's user, through a bot turn or `computer_shell`, each of these fails: reading `<stateDir>/statev2.sqlite`, `<stateDir>/secrets/*`, the vault directory, `<stateDir>/bots/<other bot>/*`, `<stateDir>/sandbox/<other bot>/*`, any browser profile, the trusted proxy's secret file, and a real provider key (`.credentials.json`, `config.toml`, `auth.json`, the host's `settings.json`). `curl http://127.0.0.1:<port>/api/auth/session` answers `"authenticated":false`. The sandbox's `settings.json` holds only the model route and a token, which the provider refuses. `ls` in the workspace shows only the bot's own files. With the network restricted, `curl` from a bot's shell to another port on `127.0.0.1` or to a LAN address fails at once, while the listed endpoints and public sites answer.
+As the server's user, through a bot turn or `computer_shell`, each of these fails: reading `<stateDir>/statev2.sqlite`, `<stateDir>/secrets/*`, the vault directory, `<stateDir>/bots/<other bot>/*`, `<stateDir>/sandbox/<other bot>/*`, any browser profile, the trusted proxy's secret file, and a real provider key (`.credentials.json`, `config.toml`, `auth.json`, the host's `settings.json`). `curl http://127.0.0.1:<port>/api/auth/session` answers `"authenticated":false`. The sandbox's `settings.json` holds only the model route and a token, which the provider refuses. `ls` in the workspace shows only the bot's own files. `unshare -U true` answers `Operation not permitted`. With the network restricted, `curl` from a bot's shell to another port on `127.0.0.1` or to a LAN address fails at once, while the listed endpoints and public sites answer.

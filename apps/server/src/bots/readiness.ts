@@ -18,9 +18,14 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import * as ProcessRunner from "../processRunner.ts";
-import type { SandboxState } from "./BotSandbox.ts";
+import { loadFilters, type SandboxState } from "./BotSandbox.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
-import { sandboxAbsence, sandboxCgroupProcs, SandboxSettings } from "./sandbox.ts";
+import {
+  filterMissingReason,
+  sandboxAbsence,
+  sandboxCgroupProcs,
+  SandboxSettings,
+} from "./sandbox.ts";
 
 export interface ReadinessPaths {
   readonly stateDir: string;
@@ -368,13 +373,21 @@ export const outsideSandboxState = Effect.fn("BotReadiness.outsideSandbox")(func
       Effect.map((result) => result.code === 0),
       Effect.orElseSucceed(() => false),
     );
-  return works
-    ? ({ kind: "ready" } satisfies SandboxState)
-    : ({
-        kind: "broken",
-        reason:
-          "bubblewrap cannot create a sandbox here: unprivileged user namespaces must work, see docs/operations/bot-sandbox.md.",
-      } satisfies SandboxState);
+  if (!works)
+    return {
+      kind: "broken",
+      reason:
+        "bubblewrap cannot create a sandbox here: unprivileged user namespaces must work, see docs/operations/bot-sandbox.md.",
+    } satisfies SandboxState;
+  // The server's own files stay untouched: doctor can run as another user.
+  const filters = yield* fs.makeTempDirectoryScoped({ prefix: "bot-sandbox-filter-" }).pipe(
+    Effect.flatMap((dir) => loadFilters(bwrap!, dir)),
+    Effect.scoped,
+    Effect.catch((error) => Effect.succeed({ reason: filterMissingReason(error.message) })),
+  );
+  return filters.reason !== undefined
+    ? ({ kind: "broken", reason: filters.reason } satisfies SandboxState)
+    : ({ kind: "ready" } satisfies SandboxState);
 });
 
 const MARK = { ok: "ok", off: "off", missing: "missing", error: "error" } as const;
