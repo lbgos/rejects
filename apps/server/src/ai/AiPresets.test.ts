@@ -759,7 +759,10 @@ describe("AiPresets", () => {
   ])("an old app saves a bot with $edit", ({ input, on }) =>
     Effect.gen(function* () {
       yield* seedFixture;
-      const engine = yield* start(yield* makeWorld);
+      const world = yield* makeWorld;
+      const haiku = { slug: "claude-haiku-5-5", name: "Claude Haiku 5.5" };
+      world.providers = [{ instanceId: "openrouter", models: [haiku] }] as never;
+      const engine = yield* start(world);
       const main = ThreadId.make("bot-main");
       yield* engine.bots.edit(main, (current) => ({ ...current, modelTemplate: "opus" }));
       const saved = yield* engine.presets.handEdit(main, input, (modelSelection) =>
@@ -772,6 +775,9 @@ describe("AiPresets", () => {
       );
       const own = (yield* engine.file).ownModel.find((entry) => entry.threadId === main);
       assert.strictEqual(own?.unattended, on === undefined ? false : undefined);
+      // The name its connection gives it, so nothing has to correct it afterwards.
+      if (input.modelSelection.model === haiku.slug)
+        assert.strictEqual(own?.modelName, "Haiku 5.5");
     }).pipe(Effect.scoped, Effect.provide(layerFiles())),
   );
 });

@@ -6,6 +6,7 @@ import {
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { shortModelName } from "./modelApi.ts";
 
 /** Each driver names its reasoning control its own way. */
 const EFFORT_OPTION_IDS: ReadonlySet<string> = new Set([
@@ -66,13 +67,11 @@ const servedModel = (
     .find((provider) => provider.instanceId === selection.instanceId)
     ?.models.find((model) => model.slug === selection.model);
 
+/** As the connection's list names it: another name would be corrected later, as one more revision. */
 export const modelNameOf = (
   providers: ReadonlyArray<ServerProvider>,
   selection: Pick<ModelSelection, "instanceId" | "model">,
-): string => {
-  const model = servedModel(providers, selection);
-  return (model?.shortName ?? model?.name ?? selection.model).slice(0, 120);
-};
+): string => shortModelName(servedModel(providers, selection)?.name ?? selection.model);
 
 const effortOptionId = (
   providers: ReadonlyArray<ServerProvider>,
