@@ -311,6 +311,8 @@ const fakeBrowsers = (page: {
   readonly stuck?: boolean;
   readonly tabStays?: boolean;
   readonly opensNothing?: boolean;
+  /** Sites answer once this has resolved, and the first one with an error. */
+  readonly held?: Promise<void>;
   readonly settings?: "fails" | "hangs";
 }) => {
   const launched: Array<{ closed: boolean }> = [];
@@ -319,6 +321,10 @@ const fakeBrowsers = (page: {
   let settingsAsked = () => {};
   const askedSettings = new Promise<void>((resolve) => {
     settingsAsked = resolve;
+  });
+  let siteAsked = () => {};
+  const askedSite = new Promise<void>((resolve) => {
+    siteAsked = resolve;
   });
   const launch = () => {
     const state = { closed: false };
@@ -338,6 +344,7 @@ const fakeBrowsers = (page: {
     const tabs = new Map([["tab1", ["about:blank"]]]);
     let opened = 1;
     let box: string | undefined;
+    let failing = page.held !== undefined;
     const answer = (
       method: string,
       params: Record<string, string>,
@@ -404,9 +411,17 @@ const fakeBrowsers = (page: {
       pending = messages.pop() ?? "";
       for (const text of messages) {
         const { id, method, params, sessionId } = JSON.parse(text);
-        const result = answer(method, params, sessionId);
-        if (result !== undefined)
+        const reply = (result: object | string) =>
           emit(typeof result === "string" ? { id, error: { message: result } } : { id, result });
+        if (page.held && method === "Page.navigate" && params.url.startsWith("https:")) {
+          siteAsked();
+          const result = failing ? "No answer" : answer(method, params, sessionId);
+          failing = false;
+          void page.held.then(() => reply(result ?? {}));
+          continue;
+        }
+        const result = answer(method, params, sessionId);
+        if (result !== undefined) reply(result);
       }
     });
     return proc;
@@ -414,7 +429,7 @@ const fakeBrowsers = (page: {
   const browsers = makeBrowsers(sessionsHost("127.0.0.1"), launch, {
     warn: (line) => void warnings.push(line),
   });
-  return { launched, answers, warnings, askedSettings, browsers };
+  return { launched, answers, warnings, askedSettings, askedSite, browsers };
 };
 
 const ACCOUNT: Pin = { site: "account.example", origins: [] };
@@ -489,6 +504,49 @@ it.live("a sheet that fails to open is closed for bots", () =>
   }).pipe(Effect.scoped),
 );
 
+it.live("a sheet opened while the one before it fails stays open", () =>
+  Effect.gen(function* () {
+    const held = Promise.withResolvers<void>();
+    const { browsers, launched, askedSite } = fakeBrowsers({ held: held.promise });
+    yield* Effect.addFinalizer(() => browsers.close("profile"));
+    const first = yield* Effect.forkChild(Effect.flip(browsers.openSheet("profile", SHEET)));
+    yield* Effect.promise(() => askedSite);
+    const second = yield* Effect.forkChild(browsers.openSheet("profile", SHEET), {
+      startImmediately: true,
+    });
+    held.resolve();
+    assert.match((yield* Fiber.join(first)).message, /No answer/);
+    yield* Fiber.join(second);
+    assert.isTrue(browsers.sheetOpen("profile"));
+    assert.deepEqual(launched, [{ closed: false }]);
+  }).pipe(Effect.scoped),
+);
+
+it.live.each([{ opening: "none" }, { opening: "one that waits for the bot" }])(
+  "Cancel with no sheet open and $opening leaves the bot's browser alone",
+  ({ opening }) =>
+    Effect.gen(function* () {
+      const held = Promise.withResolvers<void>();
+      const { browsers, launched, askedSite } = fakeBrowsers({ held: held.promise });
+      yield* Effect.addFinalizer(() => browsers.close("profile"));
+      const bot = yield* Effect.forkChild(
+        Effect.flip(browsers.act("profile", ACCOUNT, { action: "open", url: SHEET })),
+      );
+      yield* Effect.promise(() => askedSite);
+      const sheet = yield* Effect.forkChild(
+        opening === "none" ? Effect.void : Effect.flip(browsers.openSheet("profile", SHEET)),
+        { startImmediately: true },
+      );
+      yield* passing(5_000, browsers.closeSheet("profile"));
+      assert.deepEqual(launched, [{ closed: false }]);
+      held.resolve();
+      assert.match((yield* Fiber.join(bot)).message, /No answer/);
+      const refused = yield* Fiber.join(sheet);
+      if (refused) assert.match(refused.message, /The sheet is closed/);
+      assert.isFalse(browsers.sheetOpen("profile"));
+    }).pipe(Effect.scoped),
+);
+
 it.live.each(["fails", "hangs"] as const)(
   "an account opens when the browser's settings page %s",
   (settings) =>
@@ -496,7 +554,7 @@ it.live.each(["fails", "hangs"] as const)(
       const { browsers, warnings, askedSettings } = fakeBrowsers({ settings });
       yield* Effect.addFinalizer(() => browsers.close("profile"));
       const open = browsers.openSheet("profile", SHEET);
-      yield* settings === "hangs" ? passing(3_000, open, askedSettings) : open;
+      yield* settings === "hangs" ? passing(10_000, open, askedSettings) : open;
       assert.isTrue(browsers.sheetOpen("profile"));
       assert.lengthOf(warnings, 1);
       assert.notInclude(warnings[0], "account.example");
