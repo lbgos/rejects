@@ -119,10 +119,14 @@ export const provesKey = Effect.fn("modelApi.provesKey")(function* (
 });
 
 /** A gateway that can't reach what is behind it, or a server with too much to do: ask again later. */
-const NO_ANSWER = [429, 502, 503, 504];
+const BUSY = [429, 502, 503, 504];
 
 /** An empty request costs nothing: a server that has the route answers it with a JSON error. */
-const hasRoute = Effect.fnUntraced(function* (server: ModelServer, path: string) {
+const hasRoute = Effect.fnUntraced(function* (
+  server: ModelServer,
+  path: string,
+  isOptional = false,
+) {
   const { status, body } = yield* inTime(
     server,
     exchange(
@@ -130,7 +134,9 @@ const hasRoute = Effect.fnUntraced(function* (server: ModelServer, path: string)
       request(server, HttpClientRequest.post, path).pipe(HttpClientRequest.bodyJsonUnsafe({})),
     ),
   );
-  if (NO_ANSWER.includes(status))
+  // A server that is only busy says so on the other routes too, and those decide.
+  if (BUSY.includes(status) && isOptional) return false;
+  if (BUSY.includes(status))
     return yield* new AiError({ code: "connection_timeout", subject: server.address.host });
   return typeof body === "object" && body !== null && ![401, 403, 404, 405, 501].includes(status);
 });
@@ -145,7 +151,7 @@ export const offeredJobs = Effect.fn("modelApi.offeredJobs")(function* (
       // Claude Code adds /v1 itself.
       hasRoute(server, "/v1/messages"),
       hasRoute(server, `${prefix}/chat/completions`),
-      hasRoute(server, `${prefix}/audio/transcriptions`),
+      hasRoute(server, `${prefix}/audio/transcriptions`, true),
     ],
     { concurrency: "unbounded" },
   );

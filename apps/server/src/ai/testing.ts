@@ -22,7 +22,7 @@ interface FakeServerOptions {
   /** What llama.cpp says at `/props`. */
   readonly props?: object;
   /** Cuts the line on every POST, or says 503 instead. */
-  readonly isBusy?: () => "cut" | "503" | undefined;
+  readonly isBusy?: (path: string) => "cut" | "503" | undefined;
 }
 
 /** A model server that keeps every request it gets, headers included. */
@@ -39,7 +39,7 @@ export const fakeServer = Effect.fn("ai.testing.fakeServer")(function* (
     if (options.props !== undefined && path === "/props") return [200, options.props];
     if (request.method === "GET")
       return path === "/v1/models" ? [200, { data: models }] : [404, { error: {} }];
-    if (options.isBusy?.() === "503") return [503, { error: {} }];
+    if (options.isBusy?.(path) === "503") return [503, { error: {} }];
     if (!routes.includes(path)) return [404, { error: {} }];
     if (request.body === "{}") return [400, { error: { message: "model is missing" } }];
     const content = options.answer?.() ?? "The one named tank.";
@@ -61,7 +61,7 @@ export const fakeServer = Effect.fn("ai.testing.fakeServer")(function* (
             response.writeHead(307, { location: `${options.redirectTo}${url ?? ""}` }).end();
             return;
           }
-          if (method === "POST" && options.isBusy?.() === "cut") {
+          if (method === "POST" && options.isBusy?.(url ?? "") === "cut") {
             request.socket.destroy();
             return;
           }

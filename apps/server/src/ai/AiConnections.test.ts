@@ -576,6 +576,18 @@ describe("AiConnections", () => {
     }).pipe(run(local));
   });
 
+  it.live("a speech route that never works takes nothing else away", () =>
+    Effect.gen(function* () {
+      const shed = yield* fakeServer({
+        key: undefined,
+        isBusy: (path) => (path.includes("/audio/") ? "503" : undefined),
+      });
+      const { save, connection } = yield* start();
+      yield* save({ kind: "server", name: "Shed", address: shed.at("gate.example") });
+      assert.deepStrictEqual((yield* connection("shed"))?.uses, ["bots", "ask", "sorting"]);
+    }).pipe(run(local)),
+  );
+
   it.live("private chat is offered only where chat completions are", () =>
     Effect.gen(function* () {
       const claudeOnly = yield* fakeServer({ key: KEY });
