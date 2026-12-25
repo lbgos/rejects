@@ -10,6 +10,7 @@ import {
   DEFAULT_BOT_DAILY_TOKEN_CAP,
   isBotKickoffMessage,
   MemoryNote,
+  siteOf,
   ThreadId,
   type OrchestrationV2AppThread,
 } from "@t3tools/contracts";
@@ -29,6 +30,7 @@ import { webAllowed } from "../mcp/BotTools.ts";
 import { botInstructions, workerInstructions } from "./instructions.ts";
 import { webBots } from "./WebBrowser.ts";
 import { setDefaultChatLanguage } from "./language.ts";
+import { signInRefusal } from "./signInRefusal.ts";
 import { STEWARD_THREAD_ID } from "./steward.ts";
 import { scheduleTimeZone } from "../scheduledTasks/Schedule.ts";
 import { legacyNote } from "./memory.ts";
@@ -38,6 +40,7 @@ export const MESSAGES_PER_HOUR = 20;
 export const UNREPORTED_TURN_TOKENS = 50_000;
 const DAY_MS = 86_400_000;
 export const WAKES_KEPT = 24;
+const APP_HOSTS_KEPT = 20;
 const Wake = Schema.Struct({
   threadId: ThreadId,
   botThreadId: ThreadId,
@@ -141,6 +144,10 @@ const State = Schema.Struct({
   /** The user's shared notes before `BotMemoryStore`; read once to import them, then left as is. */
   userMemory: Schema.optional(BotMemory),
   mainBot: Schema.optional(ThreadId),
+  /** Once a bot could have run, this server no longer signs in local browsers by itself. */
+  localSignInClosed: Schema.optional(Schema.Boolean),
+  /** Hosts the owner opened this app on; no bot signs in there. */
+  appHosts: Schema.optional(Schema.Array(Schema.String)),
   preferences: Schema.optional(BotPreferences),
   onboarding: Schema.optional(Onboarding),
   messages: Schema.Record(
@@ -168,12 +175,20 @@ const RENAMED_TOOLS: Readonly<Record<string, string>> = { youtube_transcript: "v
 const renameTools = (tools: ReadonlyArray<string>) => [
   ...new Set(tools.map((tool) => RENAMED_TOOLS[tool] ?? tool)),
 ];
+/** The built-in bot is there from the first start, so it counts only once it runs. */
+const addedBot = (bot: { readonly threadId: ThreadId }) => bot.threadId !== STEWARD_THREAD_ID;
 const upgrade = (stored: typeof StoredState.Type, at: string): typeof State.Type => {
   const { bots, userMemory, ...rest } = stored;
   const raiseCaps = stored.capFloor !== DEFAULT_BOT_DAILY_TOKEN_CAP;
   return {
     ...rest,
     capFloor: DEFAULT_BOT_DAILY_TOKEN_CAP,
+    ...(stored.localSignInClosed ||
+    bots.some(addedBot) ||
+    Object.keys(stored.usage).length > 0 ||
+    Object.keys(stored.owners).length > 0
+      ? { localSignInClosed: true }
+      : {}),
     bots: bots.map(({ memory, ...stored }) => {
       // A stop reason describes the cap that was hit, so raising the cap clears it.
       const { stopReason: _stopped, ...raised } = stored;
@@ -325,6 +340,19 @@ export class BotStore extends Context.Service<
      * cannot make its bots. The message that started the claimed run keeps it.
      */
     readonly endApprovalOnMessage: (messageId: string) => Effect.Effect<void, BotStoreError>;
+    /**
+     * Whether a loopback server may still sign in a local browser without a credential: no bot was
+     * ever added and none ever ran. It never opens again, since a deleted bot can leave a browser
+     * tab or a process behind.
+     */
+    readonly localSignInOpen: Effect.Effect<boolean>;
+    readonly closeLocalSignIn: Effect.Effect<void, BotStoreError>;
+    /** Keeps a host the signed-in owner opened this app on. */
+    readonly noteAppHost: (host: string) => Effect.Effect<void, BotStoreError>;
+    /** This app's own hosts and the sign-in page's in front of it, as far as the server knows them. */
+    readonly appHosts: Effect.Effect<ReadonlyArray<string>>;
+    /** Why no bot may have an account on this site; undefined for any other site. */
+    readonly signInRefusal: (site: string) => Effect.Effect<string | undefined>;
     readonly bridged: (id: ThreadId) => Effect.Effect<boolean>;
     readonly setBridged: (ids: ReadonlySet<ThreadId>) => Effect.Effect<void>;
   }
@@ -443,6 +471,7 @@ const make = Effect.gen(function* () {
       : save({
           ...state,
           bots: [...state.bots.filter((b) => b.threadId !== bot.threadId), bot],
+          ...(addedBot(bot) ? { localSignInClosed: true } : {}),
         });
   const assertBudget = Effect.fn("BotStore.assertBudget")(function* (id: ThreadId) {
     const bot = owner(id);
@@ -451,7 +480,28 @@ const make = Effect.gen(function* () {
     if (bot && total(bot.threadId, yield* now) >= bot.dailyTokenCap)
       return yield* new BotStoreError({ operation: "cap" });
   });
+  const appHosts = Effect.sync(() => [
+    ...(state.appHosts ?? []),
+    ...(config.trustedProxyAuth?.signInHost ? [config.trustedProxyAuth.signInHost] : []),
+  ]);
   return BotStore.of({
+    localSignInOpen: Effect.sync(() => state.localSignInClosed !== true),
+    closeLocalSignIn: mutate(() =>
+      state.localSignInClosed ? Effect.void : save({ ...state, localSignInClosed: true }),
+    ),
+    noteAppHost: (host) => {
+      const site = siteOf(host)?.split(":")[0];
+      return site === undefined || state.appHosts?.includes(site)
+        ? Effect.void
+        : mutate(() =>
+            save({
+              ...state,
+              appHosts: [...(state.appHosts ?? []).slice(1 - APP_HOSTS_KEPT), site],
+            }),
+          );
+    },
+    appHosts,
+    signInRefusal: (site) => Effect.map(appHosts, (hosts) => signInRefusal(site, hosts)),
     stewardCursor: Effect.sync(() => state.steward?.sequence),
     stewardRemoved: Effect.sync(() => state.stewardRemoved === true),
     stewardDelivery: Effect.fn("BotStore.stewardDelivery")(function* (key) {
@@ -598,9 +648,16 @@ const make = Effect.gen(function* () {
       mutate(() => {
         const parent = thread.lineage.parentThreadId;
         const bot = parent === null ? undefined : owner(parent);
-        return !bot || state.owners[thread.id] === bot.threadId
+        const adopted = bot !== undefined && state.owners[thread.id] !== bot.threadId;
+        // Every run resolves its policy through here first, so sign-in closes before a bot starts.
+        const closes = !state.localSignInClosed && (bot ?? owner(thread.id)) !== undefined;
+        return !adopted && !closes
           ? Effect.void
-          : save({ ...state, owners: { ...state.owners, [thread.id]: bot.threadId } });
+          : save({
+              ...state,
+              localSignInClosed: state.localSignInClosed || closes,
+              ...(adopted ? { owners: { ...state.owners, [thread.id]: bot.threadId } } : {}),
+            });
       }),
     markRead: (id, notifiedAt) =>
       mutate(() =>

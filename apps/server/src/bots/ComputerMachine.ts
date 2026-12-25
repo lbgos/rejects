@@ -391,6 +391,10 @@ const remoteSettings = (
       );
 };
 
+const MACHINE_SCRIPT = "cat /proc/sys/kernel/random/boot_id && readlink /proc/self/ns/pid";
+export const THIS_MACHINE =
+  "bot-computer.json points at this server's own machine, where a bot's shell could read the server's files. Set host to another machine, or turn the bot sandbox on, which gives each bot a computer here.";
+
 export const makeRemote = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -416,6 +420,34 @@ export const makeRemote = Effect.gen(function* () {
       Effect.mapError(failure("Could not save the bot tab list.")),
     );
 
+  // One kernel boot and one PID namespace are one machine: a name, a forwarded port or a second
+  // address cannot hide it, and another container on the same host is told apart. Without /proc on
+  // either side there is no answer, so nothing is refused.
+  const here = yield* Effect.all([
+    fs.readFileString("/proc/sys/kernel/random/boot_id"),
+    fs.readLink("/proc/self/ns/pid"),
+  ]).pipe(
+    Effect.map((lines) => lines.map((line) => line.trim()).join("\n")),
+    Effect.option,
+  );
+  const elsewhere = new Set<string>();
+  const targetOf = Effect.fn("ComputerMachine.targetOf")(function* (settings: ComputerSettings) {
+    const target = yield* remoteSettings(settings);
+    const key = `${target.user}@${target.host}:${target.port ?? 22}`;
+    if (here._tag === "None" || elsewhere.has(key)) return target;
+    const there = yield* runSshCommand(sshTarget(target), {
+      batchMode: "yes",
+      preHostArgs: identityArgs(target.identityFile),
+      remoteCommandArgs: ["sh", "-c", quoteRemoteArg(MACHINE_SCRIPT)],
+    }).pipe(Effect.option);
+    // An unreachable computer fails in the call itself, and is asked again next time.
+    if (there._tag === "None") return target;
+    if (there.value.stdout.trim() === here.value)
+      return yield* new BotComputerError({ detail: THIS_MACHINE });
+    elsewhere.add(key);
+    return target;
+  });
+
   let connection: Connection | undefined;
   const connectLock = yield* Semaphore.make(1);
   const disconnect = Effect.suspend(() => {
@@ -433,7 +465,11 @@ export const makeRemote = Effect.gen(function* () {
   const browserFor = (settings: ComputerSettings) =>
     connectLock.withPermit(
       Effect.gen(function* () {
-        const remote = yield* remoteSettings(settings);
+        const remote = yield* targetOf(settings).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        );
         const login = tunnelLogin(remote);
         const key = `${login.user}@${remote.host}:${remote.port ?? 22}/${remote.browserPort ?? CDP_PORT} ${login.identityFile}`;
         if (connection?.key === key && connection.browser.isConnected()) return connection.browser;
@@ -513,7 +549,7 @@ export const makeRemote = Effect.gen(function* () {
     remote: ReadonlyArray<string>,
     options?: { readonly stdin: string; readonly timeoutMs: number },
   ) =>
-    Effect.flatMap(remoteSettings(settings), (target) =>
+    Effect.flatMap(targetOf(settings), (target) =>
       runSshCommand(sshTarget(target), {
         batchMode: "yes",
         preHostArgs: identityArgs(target.identityFile),

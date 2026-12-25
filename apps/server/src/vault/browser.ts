@@ -10,6 +10,7 @@ import {
   type PageSignals,
   waitOutChallenge,
 } from "../bots/challenge.ts";
+import { isTelegram } from "../bots/signInRefusal.ts";
 import { type EgressProxy, startEgressProxy } from "./egress.ts";
 import { jpegSizeOfBase64 } from "./jpeg.ts";
 import type { ProfileLease } from "./lease.ts";
@@ -17,6 +18,7 @@ import { issueReasons, traceResponse, traceSummary, tracedText, tracedUrl } from
 import {
   CLICK_GUARD_SCRIPT,
   focusScript,
+  FORM_DATA_OFF_SCRIPT,
   PHONE_BROWSER_SCRIPT,
   SHEET_FOCUS_SCRIPT,
   SNAPSHOT_SCRIPT,
@@ -52,6 +54,10 @@ const FRAME_WAIT_MS = 10_000;
 const SETTLE_MS = 10_000;
 /** A focus read on a page that is busy is dropped; the next tap or settle reads again. */
 const FOCUS_READ_MS = 1_000;
+/** Closing the sheet takes milliseconds; a page that holds it up longer is closed with its browser. */
+const SHEET_CLOSE_MS = 5_000;
+const SETTINGS_MS = 10_000;
+const EMPTY_PAGE = "about:blank";
 const SHEET_OPEN = "The user has the sign-in sheet open. Try again later.";
 
 export class BrowserError extends Schema.TaggedError<BrowserError>()("BrowserError", {
@@ -160,6 +166,23 @@ export const requestAllowedBy = (
   );
 };
 
+const withoutWww = (host: string) => host.replace(/^www\./, "");
+
+/**
+ * Whether an address loads nowhere on the sheet: Telegram, or a host in `refuse`, this app's own. Unlike for
+ * an account, a parent domain of one loads: other sites' sign-ins need `google.com` beside an own page there.
+ */
+export const refusedAddress = (url: string, refuse: ReadonlyArray<string>) => {
+  let host: string;
+  try {
+    // The dot that ends a full DNS name leads to the same host.
+    host = withoutWww(new URL(url).hostname.replace(/\.$/, ""));
+  } catch {
+    return false;
+  }
+  return isTelegram(host) || refuse.some((own) => withoutWww(own) === host);
+};
+
 /** Clicks never execute a non-HTTP anchor scheme; a `#fragment` link on a page stays on it. */
 export const clickAllowedBy = (href: string | null, documentUrl?: string) =>
   href === null ||
@@ -200,6 +223,11 @@ interface Session {
   adopt: string | null;
   navigated: boolean;
   sheet: boolean;
+  /** The sheet's one ending while it runs: message boxes are cancelled and no window is shown. */
+  leaving: Promise<void> | null;
+  /** While tabs are replaced, the pages that attach, by target; they stay paused. */
+  arrivals: Map<string, string> | null;
+  refuse: ReadonlyArray<string>;
   viewport: Viewport;
   /** `seq` also moves when only the focus changes; `imageSeq` is the seq of the newest picture. */
   frame: {
@@ -378,6 +406,8 @@ export const makeBrowsers = (
     /** Private IP literals the proxy may reach; none in production, loopback fixtures in tests. */
     readonly permitPrivate?: (host: string, port: number) => boolean;
     readonly trace?: (line: string) => void;
+    /** Takes a line for the operator. It never names a site. */
+    readonly warn?: (line: string) => void;
     /** Profiles live on the sessions host only while their browser runs; the vault stores them. */
     readonly lease?: ProfileLease;
   } = {},
@@ -536,6 +566,9 @@ export const makeBrowsers = (
     if (pin !== null) session.lastPin = pin;
   };
 
+  const mayReach = (session: Session, url: string, options?: { readonly topLevel?: boolean }) =>
+    !refusedAddress(url, session.refuse) && requestAllowedBy(session.pin, url, options);
+
   const settlePopup = (session: Session, popupSession: string, url: string) => {
     const targetId = session.popups.get(popupSession);
     session.popups.delete(popupSession);
@@ -685,6 +718,12 @@ export const makeBrowsers = (
     session.viewport = viewport;
   };
 
+  /** Closing must confirm nothing for the person. */
+  const cancelDialog = (session: Session, sessionId: string | undefined) =>
+    send(session, "Page.handleJavaScriptDialog", { accept: false }, sessionId).catch(
+      () => undefined,
+    );
+
   const onEvent = (session: Session, message: Record<string, unknown>) => {
     const params = (message.params ?? {}) as Record<string, unknown>;
     const from = typeof message.sessionId === "string" ? message.sessionId : null;
@@ -703,6 +742,10 @@ export const makeBrowsers = (
       }
       if (info.type === "iframe" || info.type === "worker" || info.type === "shared_worker") {
         void releaseTarget(session, attached, info.type).catch(() => undefined);
+        return;
+      }
+      if (info.type === "page" && session.arrivals !== null) {
+        session.arrivals.set(info.targetId ?? "", attached);
         return;
       }
       if (info.targetId === session.mainTarget || info.type !== "page") {
@@ -733,6 +776,10 @@ export const makeBrowsers = (
       )
         .then(() => send(session, "Runtime.runIfWaitingForDebugger", {}, attached))
         .catch(() => settlePopup(session, attached, ""));
+      return;
+    }
+    if (message.method === "Page.javascriptDialogOpening" && session.leaving) {
+      void cancelDialog(session, from ?? undefined);
       return;
     }
     if (message.method === "Fetch.requestPaused" && from !== null && session.popups.has(from)) {
@@ -774,7 +821,7 @@ export const makeBrowsers = (
         params.resourceType === "Document" &&
         from === session.pageSession &&
         params.frameId === session.mainFrame;
-      const offSite = !requestAllowedBy(session.pin, url, { topLevel });
+      const offSite = !mayReach(session, url, { topLevel });
       if (offSite && topLevel) session.blocked = url;
       void send(
         session,
@@ -788,7 +835,7 @@ export const makeBrowsers = (
     }
     if (message.method === "Network.webSocketCreated" && from === session.pageSession) {
       const url = String(params.url ?? "");
-      if (!requestAllowedBy(session.pin, url)) session.blocked ??= url;
+      if (!mayReach(session, url)) session.blocked ??= url;
     }
     if (message.method === "Page.screencastFrame") {
       // Acked first, in the session it came from: Chromium sends the next frame only after this one.
@@ -844,8 +891,8 @@ export const makeBrowsers = (
     const egress = await startEgressProxy(
       {
         allows: ({ scheme, host, port }) =>
-          requestAllowedBy(
-            session.pin,
+          mayReach(
+            session,
             `${scheme}://${host.includes(":") ? `[${host}]` : host}${port === (scheme === "http" ? 80 : 443) ? "" : `:${port}`}/`,
           ),
         permitPrivate: options.permitPrivate,
@@ -880,6 +927,9 @@ export const makeBrowsers = (
       adopt: null,
       navigated: false,
       sheet: false,
+      leaving: null,
+      arrivals: null,
+      refuse: [],
       viewport: VIEWPORT,
       sharpTimer: null,
       recentMotion: [null, null],
@@ -960,6 +1010,8 @@ export const makeBrowsers = (
 
   const switchTo = async (session: Session, sessionId: string, targetId: string) => {
     await page(session, "Page.stopScreencast").catch(() => undefined);
+    // The sheet may have closed meanwhile, and with it this window.
+    if (!session.sheet || session.leaving) throw new Error("The sheet is closed.");
     session.pageSession = sessionId;
     session.activeTarget = targetId;
     const info = session.pageInfo.get(targetId);
@@ -971,7 +1023,9 @@ export const makeBrowsers = (
 
   /** Not queued: the opener's script waits for the new window, so a tap that opened it is still in flight, and the queue would wait for that tap. */
   const showPopup = async (session: Session, attached: string, targetId: string) => {
-    if (!session.sheet || session.agent === null) {
+    if (!session.sheet || session.leaving || session.agent === null) {
+      // Released first: while a new window is held, the tap that opened it is never answered.
+      void send(session, "Runtime.runIfWaitingForDebugger", {}, attached).catch(() => undefined);
       void send(session, "Target.closeTarget", { targetId }).catch(() => undefined);
       return;
     }
@@ -1061,6 +1115,91 @@ export const makeBrowsers = (
     }
   };
 
+  const openPages = async (session: Session) => {
+    const { targetInfos } = (await send(session, "Target.getTargets")) as {
+      targetInfos: Array<{ targetId: string; type: string }>;
+    };
+    return targetInfos.filter((info) => info.type === "page").map((info) => info.targetId);
+  };
+
+  /**
+   * Puts a new empty tab in the place of every open one. No page a person used is kept: it can load itself
+   * again at any moment, and its tab still has a history, a name and a session storage. Chromium closes a
+   * tab without asking its page, also a frozen one.
+   */
+  const replaceTabs = async (session: Session, agent: ReturnType<typeof browserAgent>) => {
+    const arrivals = new Map<string, string>();
+    session.arrivals = arrivals;
+    try {
+      const { targetId } = (await send(session, "Target.createTarget", { url: EMPTY_PAGE })) as {
+        targetId: string;
+      };
+      const sessionId = arrivals.get(targetId);
+      if (sessionId === undefined) throw new Error("The new tab did not attach.");
+      // A page can open another window until it is gone, so this ends only when none is left.
+      const deadline = Date.now() + CALL_TIMEOUT_MS;
+      for (;;) {
+        const others = (await openPages(session)).filter((id) => id !== targetId);
+        if (others.length === 0) break;
+        if (Date.now() > deadline) throw new Error("A tab did not close.");
+        await Promise.all(
+          others.map((id) =>
+            send(session, "Target.closeTarget", { targetId: id }).catch(() => undefined),
+          ),
+        );
+        await sleep(20);
+      }
+      session.sheetPopups.length = 0;
+      session.popups.clear();
+      session.pageSession = sessionId;
+      session.mainSession = sessionId;
+      session.mainTarget = targetId;
+      session.activeTarget = targetId;
+      session.url = EMPTY_PAGE;
+      session.title = "";
+      await preparePage(session, sessionId, agent);
+      const { frameTree } = (await page(session, "Page.getFrameTree")) as {
+        frameTree: { frame: { id: string } };
+      };
+      session.mainFrame = frameTree.frame.id;
+      await applyViewport(session, VIEWPORT);
+      await page(session, "Runtime.runIfWaitingForDebugger");
+    } finally {
+      session.arrivals = null;
+    }
+  };
+
+  /**
+   * Chromium stores what is typed into forms, sign-in names included, and offers to save passwords. Only its
+   * settings page switches that off for a profile. The headless shell has neither the page nor the storing.
+   */
+  const keepNoFormData = async (session: Session, sessionId: string) => {
+    const switchOff = async () => {
+      const { errorText } = (await send(
+        session,
+        "Page.navigate",
+        { url: "chrome://settings/help" },
+        sessionId,
+      )) as { errorText?: string };
+      if (errorText === "net::ERR_INVALID_URL") return true;
+      const { result } = (await send(
+        session,
+        "Runtime.evaluate",
+        { expression: FORM_DATA_OFF_SCRIPT, returnByValue: true, awaitPromise: true },
+        sessionId,
+      )) as { result?: { value?: unknown } };
+      return result?.value === true;
+    };
+    const off = await Promise.race([
+      switchOff().catch(() => false),
+      sleep(SETTINGS_MS).then(() => false),
+    ]);
+    if (!off)
+      options.warn?.(
+        "An account browser did not switch off form filling and password saving; it opened anyway.",
+      );
+  };
+
   const attach = async (session: Session, profile: string) => {
     await send(session, "Target.setDiscoverTargets", { discover: true });
     const { targetInfos } = (await send(session, "Target.getTargets")) as {
@@ -1075,23 +1214,17 @@ export const makeBrowsers = (
       targetId,
       flatten: true,
     })) as { sessionId: string };
-    session.pageSession = sessionId;
-    session.mainSession = sessionId;
-    session.mainTarget = targetId;
-    session.activeTarget = targetId;
+    await keepNoFormData(session, sessionId);
     const { product } = (await send(session, "Browser.getVersion")) as { product: string };
-    session.agent = browserAgent(product, profile);
+    const agent = browserAgent(product, profile);
+    session.agent = agent;
+    session.mainTarget = targetId;
     // New pages (popups, new tabs) attach held, before any of their script runs.
     await send(session, "Target.setAutoAttach", {
       ...AUTO_ATTACH,
       filter: [{ type: "page", exclude: false }, ...CHILD_TARGETS],
     });
-    await preparePage(session, sessionId, session.agent);
-    const { frameTree } = (await page(session, "Page.getFrameTree")) as {
-      frameTree: { frame: { id: string } };
-    };
-    session.mainFrame = frameTree.frame.id;
-    await applyViewport(session, VIEWPORT);
+    await replaceTabs(session, agent);
   };
 
   /** Browsers still starting, so a second caller waits for the first instead of starting another. */
@@ -1102,7 +1235,8 @@ export const makeBrowsers = (
     if (pending) return pending;
     const live = sessions.get(profile);
     if (live && !live.closed) {
-      live.lastUsed = Date.now();
+      // A bot that keeps asking must not keep a sheet open that its client has left.
+      if (!live.sheet) live.lastUsed = Date.now();
       return live;
     }
     const start = (async () => {
@@ -1317,21 +1451,79 @@ export const makeBrowsers = (
     }
   };
 
+  /** Counts the openings, so that a close cancels those asked for before it and none after. */
+  let openings = 0;
+  const closedUpTo = new Map<string, number>();
+
+  /**
+   * The end of every open sheet: Done, Cancel and one that did not open. A lost client's ends with its browser.
+   * `inTurn` runs the replacement when the queue allows it.
+   */
+  const endSheet = (
+    profile: string,
+    session: Session,
+    inTurn: (replace: () => Promise<void>) => Promise<void>,
+  ) => {
+    const end = async () => {
+      // Not queued: a tap that opened a message box is answered only once the box is gone.
+      for (const popup of session.sheetPopups) void cancelDialog(session, popup.session);
+      void cancelDialog(session, session.mainSession ?? undefined);
+      const replaced = inTurn(async () => {
+        session.sheet = false;
+        session.focus = null;
+        session.frame = { ...session.frame, image: null };
+        session.recentMotion = [null, null];
+        if (session.sharpTimer !== null) clearTimeout(session.sharpTimer);
+        session.sharpTimer = null;
+        // The sheet let the page reach any public host; cut what it left open and pin the browser
+        // again, to the last bot action's pin or to nothing.
+        repin(session, session.lastPin ?? NO_SITES);
+        try {
+          if (session.agent !== null) await replaceTabs(session, session.agent);
+        } finally {
+          session.leaving = null;
+        }
+      });
+      // The browser stays, so the profile keeps its session cookies. One that still holds the page is
+      // closed: the next bot action starts a new one, on an empty page.
+      const left = await Promise.race([
+        replaced.then(
+          () => true,
+          () => false,
+        ),
+        sleep(SHEET_CLOSE_MS).then(() => false),
+      ]);
+      if (!left && sessions.get(profile) === session) close(profile);
+    };
+    return (session.leaving ??= end());
+  };
+
   return {
-    openSheet: (profile: string, url: string) =>
+    /** `refuse` names hosts that load on no page, window or frame, now and after the sheet closes. */
+    openSheet: (profile: string, url: string, refuse: ReadonlyArray<string> = []) =>
       run("Open", async () => {
+        const opening = ++openings;
         const session = await ensure(profile);
-        return serial(session, async () => {
+        await serial(session, async () => {
+          if (opening <= (closedUpTo.get(profile) ?? 0)) throw new Error("The sheet is closed.");
+          session.refuse = refuse;
           repin(session, null);
           session.sheet = true;
+          session.lastUsed = Date.now();
           session.focus = null;
           session.tap = null;
-          // A client that went away without closing may have left windows behind.
-          await endPopups(session);
-          // A client that went away without closing leaves its screencast running.
-          await startScreencast(session);
-          await page(session, "Page.navigate", { url });
-          session.url = url;
+          try {
+            // A client that went away without closing may have left windows behind.
+            await endPopups(session);
+            // A client that went away without closing leaves its screencast running.
+            await startScreencast(session);
+            await page(session, "Page.navigate", { url });
+            session.url = url;
+          } catch (error) {
+            // Within its own turn, so it cannot end a sheet opened after it. A close waits for this turn.
+            if (session.leaving === null) await endSheet(profile, session, (replace) => replace());
+            throw error;
+          }
         });
       }),
     frame: (profile: string, after: number) =>
@@ -1454,25 +1646,10 @@ export const makeBrowsers = (
       }),
     closeSheet: (profile: string) =>
       run("Close", async () => {
+        closedUpTo.set(profile, openings);
         const session = sessions.get(profile);
-        if (!session) return;
-        return serial(session, async () => {
-          session.sheet = false;
-          session.focus = null;
-          if (session.sharpTimer !== null) clearTimeout(session.sharpTimer);
-          session.sharpTimer = null;
-          await page(session, "Page.stopScreencast").catch(() => undefined);
-          await endPopups(session);
-          await applyViewport(session, VIEWPORT).catch(() => undefined);
-          // The sheet let the page reach any public host; cut what it left open and pin the browser
-          // again, to the last bot action's pin or to nothing. A page the pin does not cover goes
-          // blank. The browser stays, so the profile keeps its session cookies.
-          const pin = session.lastPin ?? NO_SITES;
-          repin(session, pin);
-          const landed = await currentUrl(session);
-          if (landed !== "about:blank" && !allowedBy(pin, landed))
-            await page(session, "Page.navigate", { url: "about:blank" }).catch(() => undefined);
-        });
+        // One that has ended already: a bot may be using the browser again.
+        if (session?.sheet) await endSheet(profile, session, (replace) => serial(session, replace));
       }),
     sheetOpen: (profile: string) => sessions.get(profile)?.sheet === true,
     linkOf: (profile: string, pin: Pin, ref: string) =>

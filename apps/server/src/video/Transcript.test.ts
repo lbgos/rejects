@@ -90,6 +90,7 @@ const speech = (
 ) => {
   let calls = 0;
   return Speech.SpeechToText.of({
+    cloudHost: Effect.succeed("speech.example"),
     configured: () => Effect.succeed(configured),
     ready: (backend) => Effect.as(onReady, typeof ready === "boolean" ? ready : ready(backend)),
     transcribe: (input) => heard(calls++, input),

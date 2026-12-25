@@ -103,7 +103,12 @@ const VaultRequests = {
     }),
   }),
   "/oauth/disconnect": Schema.Struct({ accountId: Schema.String }),
-  "/sheet/open": Schema.Struct({ site: AccountSite, url: Schema.String }),
+  "/sheet/open": Schema.Struct({
+    site: AccountSite,
+    url: Schema.String,
+    /** Hosts that load on no page of this browser. Optional, as this service and the engine update apart. */
+    refuse: Optional(Schema.Array(Schema.String)),
+  }),
   "/sheet/frame": Schema.Struct({ site: AccountSite, after: Schema.Int }),
   "/sheet/viewport": Schema.Struct({
     site: AccountSite,
@@ -218,7 +223,7 @@ const handlers = (
   "/link/open": ({ handle }) => vault.linkOpen(handle),
   "/oauth/op": (input) => vault.accountOp(input),
   "/oauth/disconnect": ({ accountId }) => vault.accountDisconnect(accountId),
-  "/sheet/open": ({ site, url }) => vault.sheetOpen(site, url),
+  "/sheet/open": ({ site, url, refuse }) => vault.sheetOpen(site, url, refuse),
   "/sheet/frame": ({ site, after }) => vault.sheetFrame(site, after),
   "/sheet/viewport": ({ site, width, height }) => vault.sheetViewport(site, { width, height }),
   "/sheet/input": ({ site, input }) => vault.sheetInput(site, input),
@@ -307,6 +312,7 @@ export function runVault(argv: ReadonlyArray<string>) {
   const sessionsHost = flag(argv, "sessions-host", "127.0.0.1");
   const sessionsUser = flag(argv, "sessions-user", "rejects-sessions");
   const sessionStore = flag(argv, "session-store", "");
+  const sheetTrace = argv.includes("--sheet-trace");
   const egressPorts = portRange(flag(argv, "egress-ports", EGRESS_PORTS.join("-")));
   const sshTarget = {
     host: sessionsHost,
@@ -319,6 +325,10 @@ export function runVault(argv: ReadonlyArray<string>) {
     yield* FileSystem.FileSystem.pipe(Effect.flatMap((fs) => fs.remove(socket, { force: true })));
     const store = yield* VaultStore.make(stateDir);
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
+    if (sheetTrace)
+      yield* Effect.logWarning(
+        "--sheet-trace is on: paths, messages and errors of the sites on the sign-in sheet go to this log. For tests only.",
+      );
     const vault = makeVault({
       store,
       flows: yield* makeFlows,
@@ -327,7 +337,8 @@ export function runVault(argv: ReadonlyArray<string>) {
       slack: yield* makeSlack,
       browsers: makeBrowsers(sshTarget, undefined, {
         proxyPorts: egressPorts,
-        trace: (line) => runFork(Effect.logInfo(line)),
+        warn: (line) => runFork(Effect.logWarning(line)),
+        ...(sheetTrace ? { trace: (line) => runFork(Effect.logInfo(line)) } : {}),
         ...(sessionStore ? { lease: makeSshLease(sshTarget, sessionStore) } : {}),
       }),
     });

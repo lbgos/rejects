@@ -297,6 +297,84 @@ it.effect("reopens a stalled MCP registration before delivering the resumed prom
 );
 
 it.effect.each([
+  {
+    name: "Claude Code 2.1.298",
+    version: "2.1.298",
+    message:
+      "Claude Code 2.1.298 is too old for a bot with its built-in tools turned off; it needs 2.1.299 or later. Run `claude update`, then send the message again.",
+  },
+  {
+    name: "a missing version",
+    version: undefined,
+    message:
+      "Claude Code did not report its version; a bot with its built-in tools turned off needs Claude Code 2.1.299 or later. Run `claude update`, then send the message again.",
+  },
+  {
+    name: "a start that fails before initialize",
+    initializeError: new Error("Claude Code executable not found at /missing/claude."),
+    message:
+      "The provider could not start this turn. Retry the turn; if it keeps failing, check the provider setup and server logs.",
+  },
+])("refuses a tools-off bot on $name", (testCase) =>
+  Effect.gen(function* () {
+    const disposed = vi.fn(async () => {});
+    const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+      () =>
+        ({
+          initializationResult: async () => {
+            if ("initializeError" in testCase) throw testCase.initializeError;
+            return { claude_code_version: testCase.version };
+          },
+          close: vi.fn(),
+          [Symbol.asyncDispose]: disposed,
+        }) as unknown as ClaudeSdk.Query,
+    );
+    yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+    const runner = yield* ClaudeAgentSdkQueryRunner;
+    const { mcpServers: _mcpServers, ...options } = resumedMcpQueryInput.options;
+    const result = yield* runner
+      .open({
+        ...resumedMcpQueryInput,
+        requireClaudeCodeVersion: "2.1.299",
+        options,
+      })
+      .pipe(Effect.result);
+    assert.equal(result._tag, "Failure");
+    if (result._tag !== "Failure") return;
+    assert.equal(
+      makeProviderFailure({
+        cause: { _tag: "ProviderAdapterTurnStartError", cause: result.failure },
+      }).message,
+      testCase.message,
+    );
+    assert.equal(querySpy.mock.calls.length, 1);
+    assert.equal(disposed.mock.calls.length, 1);
+  }).pipe(Effect.provide(realQueryRunner)),
+);
+
+it.effect("runs a tools-off bot on Claude Code 2.1.299 or later", () =>
+  Effect.gen(function* () {
+    const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(
+      () =>
+        ({
+          initializationResult: async () => ({ claude_code_version: "2.1.299" }),
+          close: vi.fn(),
+          [Symbol.asyncDispose]: async () => {},
+        }) as unknown as ClaudeSdk.Query,
+    );
+    yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
+    const runner = yield* ClaudeAgentSdkQueryRunner;
+    const { mcpServers: _mcpServers, ...options } = resumedMcpQueryInput.options;
+    const session = yield* runner.open({
+      ...resumedMcpQueryInput,
+      requireClaudeCodeVersion: "2.1.299",
+      options,
+    });
+    yield* session.close;
+  }).pipe(Effect.provide(realQueryRunner)),
+);
+
+it.effect.each([
   { case: "a readable rule list", errors: undefined, readable: true },
   { case: "a settings file Claude skipped", errors: [{ file: "settings.json" }], readable: false },
   { case: "a reply without a rule list", response: {}, readable: false },
@@ -552,7 +630,7 @@ function fakeClaudeCli(script: string): string {
   return cli;
 }
 
-const openFakeCli = (cli: string) =>
+const openFakeCli = (cli: string, requireClaudeCodeVersion?: string) =>
   Effect.gen(function* () {
     const runner = yield* ClaudeAgentSdkQueryRunner;
     return yield* runner.open({
@@ -565,6 +643,7 @@ const openFakeCli = (cli: string) =>
         permissionMode: "default",
         pathToClaudeCodeExecutable: cli,
       },
+      ...(requireClaudeCodeVersion === undefined ? {} : { requireClaudeCodeVersion }),
     });
   });
 
@@ -710,6 +789,24 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
 
       const unknown = yield* startupFailureMessage("token=sk-private-123");
       assert.notInclude(unknown, "sk-private-123");
+    }).pipe(Effect.provide(realQueryRunner)),
+  );
+
+  it.effect("keeps a root refusal when a tools-off bot waits for initialize", () =>
+    Effect.gen(function* () {
+      const cli = fakeClaudeCli(`printf '%s\\n' '${rootRefusal}' >&2\nexit 1`);
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(NodePath.dirname(cli), { recursive: true, force: true })),
+      );
+      const result = yield* openFakeCli(cli, "2.1.299").pipe(Effect.result);
+      assert.equal(result._tag, "Failure");
+      if (result._tag !== "Failure") return;
+      assert.equal(
+        makeProviderFailure({
+          cause: { _tag: "ProviderAdapterTurnStartError", cause: result.failure },
+        }).message,
+        `Claude Code exited before it started: ${rootRefusal}`,
+      );
     }).pipe(Effect.provide(realQueryRunner)),
   );
 

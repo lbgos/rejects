@@ -37,6 +37,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import { readAttachment, safeFileName, storeAttachment } from "../bots/attachments.ts";
 import { chatLanguageOf, type ChatLanguage } from "../bots/language.ts";
@@ -56,6 +57,7 @@ import {
   type TelegramApi,
   TelegramApiError,
   type TelegramCallbackQuery,
+  type TelegramUpdate,
   type TelegramMessage,
 } from "./TelegramApi.ts";
 
@@ -83,6 +85,8 @@ const VoiceNote = Schema.Struct({
   chatId: Schema.Number,
   messageId: Schema.Number,
   file: Schema.String,
+  /** Telegram keeps the audio while the note waits. Notes queued before this field have `file` on disk. */
+  fileId: Schema.optional(Schema.String),
   mimeType: Schema.String,
   at: Schema.Number,
 });
@@ -109,6 +113,8 @@ const Stored = Schema.Struct({
     }),
   ),
   voice: Schema.Array(VoiceNote),
+  /** The bots switch-on whose missed messages are already dropped. */
+  clearedFor: Schema.optional(Schema.Number),
 });
 type Stored = typeof Stored.Type;
 const initial: Stored = {
@@ -194,6 +200,11 @@ const lines = {
       ? `Підключено. Повідомлення звідси йдуть боту ${bot}.`
       : "Підключено. Виберіть головного бота на сайті: You → Telegram.",
   }),
+  missed: (count: number) => ({
+    en: `Bots were off. Messages not passed on: ${count}. Send again what still matters.`,
+    ru: `Боты были выключены. Не передано сообщений: ${count}. Отправьте ещё раз то, что ещё важно.`,
+    uk: `Боти були вимкнені. Не передано повідомлень: ${count}. Надішліть ще раз те, що досі важливо.`,
+  }),
   noMainBot: {
     en: "No main bot is chosen. Pick one on the web under You → Telegram.",
     ru: "Главный бот не выбран. Выберите его на сайте: You → Telegram.",
@@ -218,6 +229,11 @@ const lines = {
     en: "🎤 No speech was recognized in this voice note.",
     ru: "🎤 В этом голосовом не удалось распознать речь.",
     uk: "🎤 У цьому голосовому не вдалося розпізнати мовлення.",
+  },
+  voiceRejected: {
+    en: "🎤 This voice note could not be transcribed: speech recognition did not accept the recording.",
+    ru: "🎤 Это голосовое не удалось расшифровать: сервис распознавания не принял запись.",
+    uk: "🎤 Це голосове не вдалося розшифрувати: сервіс розпізнавання не прийняв запис.",
   },
   voiceOff: {
     en: "🎤 Voice notes are not set up on this server. Send text instead.",
@@ -326,6 +342,7 @@ const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const http = yield* HttpClient.HttpClient;
   const bots = yield* BotStore.BotStore;
+  const botSwitch = yield* BotSwitch;
   const threads = yield* Threads.ThreadManagementService;
   const speech = yield* Speech.SpeechToText;
   const file = path.join(config.stateDir, "telegram.json");
@@ -464,6 +481,7 @@ const make = Effect.gen(function* () {
       voiceQueued: stored.voice.length,
       cloudVoice: stored.cloudVoice,
       cloudVoiceKey: hasKey,
+      cloudVoiceHost: yield* speech.cloudHost,
     };
   });
 
@@ -538,11 +556,14 @@ const make = Effect.gen(function* () {
     note: VoiceNote,
     audio: Uint8Array,
   ) {
+    const projectId = (yield* mainBot)?.projectId;
     const result = yield* speech
       .transcribe({
+        projectId,
         audio,
         mimeType: note.mimeType,
-        fileName: note.file,
+        // The queue's own file name holds the chat id, which stays on this server.
+        fileName: "voice.ogg",
         cloud: stored.cloudVoice,
       })
       .pipe(Effect.result);
@@ -599,24 +620,21 @@ const make = Effect.gen(function* () {
         chatId,
         messageId: message.message_id,
         file: `${chatId}-${message.message_id}.oga`,
+        fileId: message.voice.file_id,
         mimeType: message.voice.mime_type ?? "audio/ogg",
         at: yield* Clock.currentTimeMillis,
       };
       const failure = yield* transcribeVoice(note, audio);
-      if (failure?.reason === "unavailable") {
-        yield* provide(
-          fs
-            .makeDirectory(voiceDir, { recursive: true })
-            .pipe(Effect.andThen(fs.writeFile(path.join(voiceDir, note.file), audio))),
-        ).pipe(
-          Effect.mapError(
-            (cause) => new TelegramError({ detail: "Could not queue the voice note.", cause }),
-          ),
-        );
+      if (failure && Speech.isDown(failure)) {
         yield* update((current) => ({ ...current, voice: [...current.voice, note] }));
         yield* say(chatId, lines.voiceQueued, message.message_id);
       } else if (failure?.reason === "off") yield* say(chatId, lines.voiceOff, message.message_id);
-      else if (failure) yield* say(chatId, lines.voiceFailed, message.message_id);
+      else if (failure)
+        yield* say(
+          chatId,
+          failure.reason === "empty" ? lines.voiceFailed : lines.voiceRejected,
+          message.message_id,
+        );
       return;
     }
     const files: Array<{
@@ -694,9 +712,8 @@ const make = Effect.gen(function* () {
   });
 
   const inboundTries = new Map<number, number>();
-  const poll = Effect.fn("Telegram.poll")(function* (timeoutSeconds: number) {
-    if (!api) return;
-    const updates = yield* api.getUpdates(stored.offset, timeoutSeconds).pipe(
+  const readUpdates = (client: TelegramApi, timeoutSeconds: number) =>
+    client.getUpdates(stored.offset, timeoutSeconds).pipe(
       Effect.mapError(
         (error) =>
           new TelegramError({
@@ -711,6 +728,42 @@ const make = Effect.gen(function* () {
       ),
       Effect.tapError((error) => recordError(error.detail)),
     );
+  /**
+   * Drops what arrived while bots were off instead of answering it in a burst, and says how much.
+   * Taps carry no time, so one among older messages goes with them.
+   */
+  const dropMissed = Effect.fn("Telegram.dropMissed")(function* (client: TelegramApi) {
+    const onSince = yield* botSwitch.onSince;
+    if (onSince === null || stored.clearedFor === onSince) return;
+    const isMissed = ({ message }: TelegramUpdate) =>
+      message === undefined || message.date < Math.floor(onSince / 1000);
+    const chatId = stored.owner?.chatId;
+    let missed = 0;
+    while (true) {
+      const updates = yield* readUpdates(client, 0);
+      const live = updates.findIndex((item) => !isMissed(item));
+      const old = live === -1 ? updates : updates.slice(0, live);
+      const last = old.at(-1);
+      if (last !== undefined) {
+        missed += old.filter(({ message }) => message?.chat.id === chatId).length;
+        yield* update((current) => ({ ...current, offset: last.update_id + 1 }));
+      }
+      if (last === undefined || live !== -1) break;
+    }
+    const waited = stored.voice.filter((note) => note.at < onSince);
+    for (const note of waited) yield* fs.remove(path.join(voiceDir, note.file)).pipe(Effect.ignore);
+    missed += waited.length;
+    yield* update((current) => ({
+      ...current,
+      voice: current.voice.filter((note) => note.at >= onSince),
+      clearedFor: onSince,
+    }));
+    if (missed > 0 && chatId !== undefined) yield* say(chatId, lines.missed(missed));
+  });
+  const poll = Effect.fn("Telegram.poll")(function* (timeoutSeconds: number) {
+    if (!api) return;
+    yield* dropMissed(api);
+    const updates = yield* readUpdates(api, timeoutSeconds);
     // A poll that answered clears an error an earlier one left, even when it brought no updates.
     if (stored.error !== null) yield* update((current) => ({ ...current, error: null }));
     for (const item of updates) {
@@ -722,7 +775,8 @@ const make = Effect.gen(function* () {
       if (handled?._tag === "Failure") {
         yield* Effect.logWarning("telegram.inbound-failed", {
           updateId: item.update_id,
-          cause: handled.cause,
+          // A voice note's cause can hold its transcript.
+          ...(item.message?.voice ? { voice: true } : { cause: handled.cause }),
         });
         // The offset stays, so Telegram sends the message again; sends to the thread are idempotent.
         const tries = (inboundTries.get(item.update_id) ?? 0) + 1;
@@ -802,6 +856,9 @@ const make = Effect.gen(function* () {
   }).pipe(Effect.catchCause((cause) => Effect.logWarning("telegram.deliver-failed", { cause })));
 
   const retryVoice = Effect.gen(function* () {
+    const onSince = yield* botSwitch.onSince;
+    // The next poll drops the notes that waited while bots were off.
+    if (onSince !== null && stored.clearedFor !== onSince) return;
     for (const note of stored.voice) {
       const audioPath = path.join(voiceDir, note.file);
       const drop = Effect.gen(function* () {
@@ -811,21 +868,36 @@ const make = Effect.gen(function* () {
         }));
         yield* fs.remove(audioPath).pipe(Effect.ignore);
       });
-      const audio = yield* fs.readFile(audioPath).pipe(Effect.option);
-      if (Option.isNone(audio)) {
+      if (note.fileId && !api) return;
+      const audio = yield* Effect.gen(function* () {
+        return note.fileId && api
+          ? yield* api.download(note.fileId)
+          : yield* fs.readFile(audioPath);
+      }).pipe(Effect.result);
+      if (audio._tag === "Failure" && !(isApiError(audio.failure) && isTransient(audio.failure))) {
+        if (note.fileId) yield* say(note.chatId, lines.notDownloaded("voice"), note.messageId);
         yield* drop;
         continue;
       }
-      const failure = yield* transcribeVoice(note, audio.value);
-      if (failure?.reason === "unavailable") {
+      const failure =
+        audio._tag === "Success"
+          ? yield* transcribeVoice(note, audio.success)
+          : new Speech.SpeechError({ reason: "unavailable", detail: "Telegram did not answer." });
+      if (failure && Speech.isDown(failure)) {
         if ((yield* Clock.currentTimeMillis) - note.at < VOICE_GIVE_UP_MS) return;
         yield* say(note.chatId, lines.voiceGaveUp, note.messageId);
       } else if (failure?.reason === "off") yield* say(note.chatId, lines.voiceOff, note.messageId);
-      else if (failure) yield* say(note.chatId, lines.voiceFailed, note.messageId);
+      else if (failure)
+        yield* say(
+          note.chatId,
+          failure.reason === "empty" ? lines.voiceFailed : lines.voiceRejected,
+          note.messageId,
+        );
       yield* drop;
     }
   }).pipe(
-    Effect.catchCause((cause) => Effect.logWarning("telegram.voice-retry-failed", { cause })),
+    // A cause from the way to the bot can hold the transcript.
+    Effect.catchCause(() => Effect.logWarning("telegram.voice-retry-failed")),
   );
 
   const active = new Map<RunId, ActiveRun>();
@@ -988,7 +1060,7 @@ const make = Effect.gen(function* () {
   });
   let started = false;
   const restartPolling = Effect.suspend(() =>
-    started ? FiberHandle.run(polling, loop).pipe(Effect.asVoid) : Effect.void,
+    started ? FiberHandle.run(polling, botSwitch.whileOn(loop)).pipe(Effect.asVoid) : Effect.void,
   );
 
   const connect = Effect.fn("Telegram.connect")(function* (raw: string) {
@@ -1206,8 +1278,16 @@ const make = Effect.gen(function* () {
     start: Effect.fn("Telegram.start")(function* () {
       started = true;
       yield* restartPolling;
-      yield* deliver.pipe(Effect.repeat(Schedule.spaced("30 seconds")), Effect.forkScoped);
-      yield* retryVoice.pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.forkScoped);
+      yield* deliver.pipe(
+        Effect.repeat(Schedule.spaced("30 seconds")),
+        botSwitch.whileOn,
+        Effect.forkScoped,
+      );
+      yield* retryVoice.pipe(
+        Effect.repeat(Schedule.spaced("1 minute")),
+        botSwitch.whileOn,
+        Effect.forkScoped,
+      );
       yield* threads.streamDomainEvents.pipe(
         Stream.runForEach(handleEvent),
         Effect.tapCause((cause) => Effect.logWarning("telegram.events-failed", { cause })),

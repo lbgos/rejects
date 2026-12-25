@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
+import { BotSwitch } from "./BotSwitch.ts";
 import * as Store from "./BotStore.ts";
 import * as Service from "./BotService.ts";
 import * as Notifications from "./BotNotifications.ts";
@@ -201,7 +202,8 @@ export const layer = Layer.effectDiscard(
             const run = event.payload;
             yield* Effect.gen(function* () {
               if (run.status === "completed") yield* notifications.reply(run);
-              if (run.status === "failed") yield* notifications.failed(run);
+              if (run.status === "failed" && (yield* botSwitch.enabled))
+                yield* notifications.failed(run);
             }).pipe(
               Effect.ensuring(
                 TERMINAL_RUN.includes(run.status)
@@ -227,7 +229,10 @@ export const layer = Layer.effectDiscard(
     // a crash between dispatch and cursor persistence safe to retry.
     if ((yield* bots.stewardCursor) === undefined)
       yield* bots.stewardHandled(yield* events.latestSequence());
+    const botSwitch = yield* BotSwitch;
     const handle = Effect.fn("BotReactor.handle")(function* (event: OrchestrationV2DomainEvent) {
+      // The cursor moves on, so what happened while bots were off is not delivered later.
+      if (!(yield* botSwitch.enabled)) return undefined;
       const owner = yield* bots.owner(event.threadId);
       const enabled = (yield* tasks.list()).tasks.some(
         (task) => task.id === STEWARD_SCHEDULE_ID && task.enabled,

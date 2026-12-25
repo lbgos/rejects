@@ -38,6 +38,7 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -82,6 +83,8 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
+import { resumeWaitingBotChats } from "../bots/resumeWaiting.ts";
 import { shellStreamItemFromThreadShell } from "./ShellStream.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -354,6 +357,34 @@ const layerTest = Layer.mergeAll(
   Layer.provide(layerCheckpointStoreTest),
   Layer.provide(layerServerConfig),
   Layer.provide(ServerSettings.layerTest()),
+  Layer.provide(layerTestProviderInstanceRegistry),
+  Layer.provide(layerGitWorkflowTest),
+  Layer.provide(layerProjectServiceTest),
+  Layer.provide(layerPlatformTest),
+);
+
+const botChats = ["bot-chat-sent-before-restart", "bot-chat-cut-answer"].map((id) =>
+  ThreadId.make(id),
+);
+const layerBotChatsTest = Layer.mergeAll(
+  RuntimeLayer.layer,
+  EffectOutbox.layer,
+  RuntimeLayer.layerEventSink,
+).pipe(
+  Layer.provideMerge(
+    Layer.succeed(BotSwitch, {
+      ...Context.get(Context.empty(), BotSwitch),
+      chats: Effect.succeed(botChats),
+      isBotThread: (id) => Effect.succeed(botChats.includes(id)),
+      resumesAfterRestart: (id) => Effect.succeed(botChats.includes(id)),
+    }),
+  ),
+  Layer.provide(McpSessionRegistryTestkit.layer),
+  Layer.provide(McpProviderSessions.layer),
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(layerCheckpointStoreTest),
+  Layer.provide(layerServerConfig),
+  Layer.provideMerge(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
@@ -9633,6 +9664,183 @@ it.layer(layerSharedApplicationDataPlaneTest)("pending provider interruption", (
       );
       assert.deepEqual(interrupted.providerTurns, []);
       assert.isFalse(yield* effectWorker.runOnce());
+    }),
+  );
+});
+
+it.layer(layerBotChatsTest)("bot chats after a restart", (it) => {
+  const user = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        title: "Bot chat",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      const messageId = (key: string) => MessageId.make(`${threadId}:${key}`);
+      const send = (key: string, mode: "start_immediately" | "queue_after_active") =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:message:${key}`),
+          threadId,
+          messageId: messageId(key),
+          text: key,
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: mode },
+        });
+      const projection = orchestrator.getThreadProjection(threadId);
+      const runFor = (key: string) =>
+        Effect.map(projection, ({ runs }) => {
+          const run = runs.find((candidate) => candidate.userMessageId === messageId(key));
+          assert.isDefined(run);
+          return run;
+        });
+      /** Each run's state by its message, and the messages the chat shows, in order. */
+      const chat = Effect.map(projection, ({ runs, visibleTurnItems }) => ({
+        runs: Object.fromEntries(
+          runs.map((run) => [
+            run.userMessageId.slice(threadId.length + 1),
+            run.queueHeld === true ? "held" : run.status,
+          ]),
+        ),
+        shown: visibleTurnItems.flatMap(({ item }) =>
+          item.type === "user_message" && item.createdBy === "user" ? [item.text] : [],
+        ),
+      }));
+      const update = (key: string, patch: Partial<OrchestrationV2Run>) =>
+        Effect.gen(function* () {
+          const run = yield* runFor(key);
+          const now = yield* DateTime.now;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:${key}:${patch.status}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: { ...run, startedAt: now, ...patch },
+              },
+            ],
+          });
+        });
+      // Completing a run starts the next one in the background; wait for that start.
+      const complete = (key: string, next: string) =>
+        Effect.gen(function* () {
+          const nextRunId = (yield* runFor(next)).id;
+          const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+          yield* update(key, { status: "completed", completedAt: yield* DateTime.now });
+          yield* eventSink.stream({ threadId, afterSequence }).pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.id === nextRunId &&
+                event.payload.status === "starting",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+        });
+      // Recovery names its commit by the time, which only a test can repeat.
+      const restart = TestClock.adjust("1 second").pipe(
+        Effect.andThen(ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService),
+        Effect.flatMap((recovery) => recovery.reconcile("startup")),
+      );
+      return { send, runFor, chat, update, complete, restart };
+    });
+
+  it.effect("starts what waited, in order, ahead of a message sent meanwhile", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("bot-chat-sent-before-restart");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { send, runFor, chat, complete, restart } = yield* user(threadId);
+      yield* send("sent", "start_immediately");
+      yield* send("waiting", "queue_after_active");
+      yield* send("dropped", "queue_after_active");
+
+      yield* restart;
+      assert.deepEqual(yield* chat, {
+        runs: { sent: "queued", waiting: "queued", dropped: "queued" },
+        shown: ["sent", "waiting", "dropped"],
+      });
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make(`${threadId}:cancel`),
+        threadId,
+        runId: (yield* runFor("dropped")).id,
+      });
+
+      yield* resumeWaitingBotChats;
+      yield* send("after", "start_immediately");
+      const resumed = {
+        runs: {
+          sent: "starting",
+          waiting: "queued",
+          dropped: "cancelled",
+          after: "queued",
+        },
+        shown: ["sent", "waiting"],
+      };
+      assert.deepEqual(yield* chat, resumed);
+
+      // Again before the first one got anywhere.
+      yield* restart;
+      yield* resumeWaitingBotChats;
+      assert.deepEqual(yield* chat, { ...resumed, shown: ["sent", "waiting", "after"] });
+
+      yield* complete("sent", "waiting");
+      yield* complete("waiting", "after");
+      assert.deepEqual((yield* chat).shown, ["sent", "waiting", "after"]);
+    }),
+  );
+
+  it.effect("continues the cut answer before what waited behind it", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("bot-chat-cut-answer");
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { send, runFor, chat, update, restart } = yield* user(threadId);
+      yield* send("cut", "start_immediately");
+      yield* update("cut", { status: "running" });
+      yield* send("waiting", "queue_after_active");
+
+      yield* restart;
+      // Without a provider session the recovery asks for no continuation, so the test does.
+      const cut = yield* runFor("cut");
+      yield* outbox.enqueue([
+        {
+          id: `effect:restart-continuation:${cut.id}`,
+          commandId: CommandId.make(`${threadId}:prepare`),
+          threadId,
+          request: { type: "provider-runtime.continue", sourceRunId: cut.id },
+        },
+      ]);
+      yield* resumeWaitingBotChats;
+      const { runs } = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(
+        runs.map((run) => [run.status, run.restartContinuationOfRunId ?? null]),
+        [
+          ["cancelled", null],
+          ["queued", null],
+          ["starting", cut.id],
+        ],
+      );
+      assert.deepEqual((yield* chat).shown, ["cut", "waiting"]);
     }),
   );
 });

@@ -192,6 +192,8 @@ const make = Effect.gen(function* () {
     const site = input.site === undefined ? null : siteOf(input.site);
     if (site === undefined)
       return yield* invalid("site must be the site's host, such as olx.ua, or left out.");
+    const refusal = site === null ? undefined : yield* bots.signInRefusal(site);
+    if (refusal !== undefined) return yield* refuse(refusal);
     if (input.kind !== undefined && site === null)
       return yield* invalid("kind is for a site's sign-in; leave it out for a shell secret.");
     if (site === null && bot.tools !== undefined && !bot.tools.includes("computer_shell"))

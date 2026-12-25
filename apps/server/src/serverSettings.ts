@@ -54,6 +54,9 @@ import {
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { tieEnteredKeys } from "./ai/enteredKeys.ts";
+import { KeyServers } from "./ai/KeyServers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -673,6 +676,9 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
+  const keyServers = yield* KeyServers;
+  const hostEnvironment = yield* HostProcess.Environment;
+  const homeDirectory = yield* HostProcess.HomeDirectory;
   const sql = yield* SqlClient.SqlClient;
   const {
     settings: managed,
@@ -1229,6 +1235,13 @@ const make = Effect.gen(function* () {
             managedBy: managedPolicy?.organization,
           });
         }
+        yield* tieEnteredKeys(current, vettedProviders.settings).pipe(
+          Effect.provideService(KeyServers, keyServers),
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, pathService),
+          Effect.provideService(HostProcess.Environment, hostEnvironment),
+          Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
+        );
         // After vetting, which can keep stored variables a policy hides from clients.
         const persisted = yield* persistSettingsSecrets(
           current,

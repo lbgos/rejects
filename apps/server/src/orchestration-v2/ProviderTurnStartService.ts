@@ -25,6 +25,7 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import * as ServerConfig from "../config.ts";
 import {
   CLAUDE_PROVIDER,
@@ -154,6 +155,7 @@ export const layer: Layer.Layer<
     const eventSink = yield* EventSink.EventSinkV2;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
+    const botSwitch = yield* BotSwitch;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -496,6 +498,24 @@ export const layer: Layer.Layer<
           });
         },
       );
+      const { id: threadId, lineage } = projection.thread;
+      const isBotWork = Effect.map(
+        Effect.all([
+          botSwitch.isBotThread(threadId),
+          botSwitch.isBotThread(lineage.parentThreadId ?? threadId),
+        ]),
+        ([own, parent]) => own || parent,
+      );
+      const allowed = yield* Effect.result(botSwitch.holdIf(isBotWork, Effect.void));
+      if (allowed._tag === "Failure") {
+        yield* settleStartFailure({
+          signal: "bots-off",
+          title: "Turn not started",
+          error: allowed.failure,
+          message: allowed.failure.message,
+        });
+        return;
+      }
       if (
         providerMessage.attachments.length === 0 &&
         providerMessage.text.trimStart().startsWith("/")

@@ -20,6 +20,7 @@ import { ChildProcessSpawner } from "effect/process";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import { contact } from "../contact.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import { wakeMessage } from "../bots/instructions.ts";
 import { chatLanguageOf } from "../bots/language.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
@@ -228,6 +229,7 @@ const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const threads = yield* Threads.ThreadManagementService;
+  const botSwitch = yield* BotSwitch;
   const crypto = yield* SecureRandom.SecureRandom;
   const lock = yield* Semaphore.make(1);
   // MusicBrainz allows one request per second per IP and answers 503 above it.
@@ -765,6 +767,7 @@ const make = Effect.gen(function* () {
           Effect.catchCause((cause) => Effect.logWarning("music watcher tick failed", { cause })),
           Effect.andThen(Effect.sleep(POLL)),
           Effect.forever,
+          botSwitch.whileOn,
         ),
       );
     }),

@@ -5,11 +5,16 @@ import type {
   OrchestrationV2UserMessageInputIntent,
 } from "@t3tools/contracts";
 
-type TimelineRun = Pick<OrchestrationV2Run, "id" | "status">;
+type TimelineRun = Pick<OrchestrationV2Run, "id" | "status" | "startedAt">;
 type TimelineRunAttempt = Pick<OrchestrationV2RunAttempt, "runId" | "rootNodeId" | "status">;
 type TimelineTurnItem = Pick<OrchestrationV2TurnItem, "type" | "runId" | "nodeId"> & {
   readonly inputIntent?: OrchestrationV2UserMessageInputIntent;
 };
+
+// A run cancelled after it started (by a restart) had already sent its queued message.
+function holdsQueuedInput(run: TimelineRun): boolean {
+  return run.status === "queued" || (run.status === "cancelled" && run.startedAt === null);
+}
 
 function isOrchestrationV2SupersededInterrupt(input: {
   readonly item: TimelineTurnItem;
@@ -53,14 +58,12 @@ export function isOrchestrationV2TurnItemVisible(input: {
   }
 
   // A steer can return to the queue before delivery. Keep its retained item out
-  // of conversation history until its run starts; cancelled queued inputs stay hidden.
+  // of conversation history until its run starts; inputs cancelled unsent stay hidden.
   if (
     item.type === "user_message" &&
     item.inputIntent === "queued_turn" &&
     item.runId !== null &&
-    input.runs.some(
-      (run) => run.id === item.runId && (run.status === "queued" || run.status === "cancelled"),
-    )
+    input.runs.some((run) => run.id === item.runId && holdsQueuedInput(run))
   ) {
     return false;
   }
@@ -77,10 +80,10 @@ export function createOrchestrationV2TurnItemVisibility(input: {
   readonly attempts: ReadonlyArray<TimelineRunAttempt>;
   readonly items: ReadonlyArray<TimelineTurnItem>;
 }): (item: TimelineTurnItem) => boolean {
-  const statuses = new Map<TimelineRun["id"], TimelineRun["status"]>();
+  const statuses = new Map<TimelineRun["id"], "rolled_back" | "held">();
   for (const run of input.runs) {
-    if (run.status === "rolled_back" || run.status === "cancelled" || run.status === "queued")
-      statuses.set(run.id, run.status);
+    if (run.status === "rolled_back") statuses.set(run.id, "rolled_back");
+    else if (holdsQueuedInput(run)) statuses.set(run.id, "held");
     else statuses.delete(run.id);
   }
   const supersededRoots = new Map<
@@ -103,11 +106,7 @@ export function createOrchestrationV2TurnItemVisibility(input: {
   return (item) => {
     const status = item.runId === null ? undefined : statuses.get(item.runId);
     if (status === "rolled_back") return false;
-    if (
-      (status === "queued" || status === "cancelled") &&
-      item.type === "user_message" &&
-      item.inputIntent === "queued_turn"
-    )
+    if (status === "held" && item.type === "user_message" && item.inputIntent === "queued_turn")
       return false;
     return !(
       item.type === "run_interrupt_result" &&

@@ -343,6 +343,8 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
               threadId: input.threadId,
               sourceRunId: input.sourceRunId,
             }),
+          // A turn cut by a restart is not picked up later, like everything else missed while off.
+          BotsOffError: () => Effect.void,
         }),
       );
   },

@@ -104,6 +104,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { BotsOffError, BotSwitch } from "../bots/BotSwitch.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -312,6 +313,13 @@ export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<O
   }
 }
 
+const TURN_EFFECTS: ReadonlySet<PendingOrchestrationEffectV2["request"]["type"]> = new Set([
+  "provider-turn.start",
+  "provider-turn.steer",
+  "provider-turn.restart",
+  "provider-runtime.continue",
+]);
+
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 
 /** The ceiling refusal under however many dispatch errors wrapped it on the way out. */
@@ -378,6 +386,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorThreadAboveModeLimitError,
   OrchestratorProviderSelectionBusyError,
   OrchestratorRuntimeModeAboveCeilingError,
+  BotsOffError,
 ]);
 export type OrchestratorV2Error = typeof OrchestratorV2Error.Type;
 
@@ -390,6 +399,10 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
+  /** Whether the restart recovery asked for this run to be continued. */
+  readonly hasRestartContinuation: (runId: RunId) => Effect.Effect<boolean, OrchestratorV2Error>;
+  /** Starts the next waiting run of an idle thread; a run that cannot start fails or stays. */
+  readonly startQueuedRun: (threadId: ThreadId) => Effect.Effect<void, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
     threadId: ThreadId,
@@ -550,6 +563,14 @@ export interface OrchestratorV2Shape {
 export class OrchestratorV2 extends Context.Service<OrchestratorV2, OrchestratorV2Shape>()(
   "t3/orchestration-v2/Orchestrator/OrchestratorV2",
 ) {}
+
+/** Messages no person queued: from agents, the server or a schedule. */
+const unattendedMessageIds = (messages: ReadonlyArray<OrchestrationV2ConversationMessage>) =>
+  new Set(
+    messages
+      .filter((message) => message.createdBy !== "user" || message.scheduledTaskId !== undefined)
+      .map((message) => message.id),
+  );
 
 /** Run ordinals can skip values: a queued run moves past newer runs when it starts. */
 function nextRunOrdinal(projection: Pick<OrchestrationV2ThreadProjection, "runs">): number {
@@ -1571,6 +1592,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const messageIntake = yield* KeyedLock.make<ThreadId>();
   // Read once: the policy is fixed for the server's life, and dispatch takes it as an input.
   const { managedPolicy } = serverSettings;
+  const botSwitch = yield* BotSwitch;
   const runtimeModeCeiling: RuntimeModeCeiling | undefined =
     managedPolicy?.limits?.maxRuntimeMode === undefined
       ? undefined
@@ -2364,6 +2386,108 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (cancellations.length === 0) return false;
     yield* writeSystemEvents(cancellations);
     return true;
+  });
+
+  /** The thread is a bot's own, or descends from one, `created` threads included. */
+  const isBotFamily = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    created: ReadonlyMap<ThreadId, ThreadId | null> = new Map(),
+  ) {
+    const seen = new Set<ThreadId>();
+    let current: ThreadId | null = threadId;
+    while (current !== null && !seen.has(current)) {
+      seen.add(current);
+      if (yield* botSwitch.isBotThread(current)) return true;
+      const id: ThreadId = current;
+      const shell: OrchestrationV2ThreadShell | null = yield* projectionStore
+        .getThreadShell(id)
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: id, cause })));
+      current = created.get(id) ?? shell?.lineage.parentThreadId ?? null;
+    }
+    return false;
+  });
+
+  /** Refuses the commit of a plan that starts a bot's turn while bots are off. */
+  const holdBotWork = Effect.fnUntraced(function* <A, E, R>(
+    command: OrchestrationV2ServerCommand,
+    plan: {
+      readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+      readonly effects: ReadonlyArray<PendingOrchestrationEffectV2>;
+    },
+    commit: Effect.Effect<A, E, R>,
+  ) {
+    const starting = new Set<ThreadId>();
+    const created = new Map<ThreadId, ThreadId | null>();
+    for (const event of plan.events) {
+      if (event.type === "thread.created") {
+        created.set(event.threadId, event.payload.lineage.parentThreadId);
+      } else if (event.type === "run.created" || event.type === "run-attempt.created") {
+        starting.add(event.threadId);
+      }
+    }
+    if (
+      command.type === "queue.resume" ||
+      command.type === "queued-run.start" ||
+      plan.effects.some(({ request }) => TURN_EFFECTS.has(request.type))
+    ) {
+      starting.add(commandThreadId(command));
+    }
+    if (starting.size === 0) return yield* commit;
+    return yield* botSwitch.holdIf(
+      Effect.gen(function* () {
+        for (const threadId of starting) if (yield* isBotFamily(threadId, created)) return true;
+        return false;
+      }),
+      commit,
+    );
+  });
+
+  const botsOffCancellations = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+    for (const run of runs)
+      yield* dispatchQueuedRunCancel(
+        {
+          type: "queued-run.cancel",
+          commandId: CommandId.make(`command:system:bots-off:${run.id}`),
+          threadId,
+          runId: run.id,
+        },
+        events,
+      );
+    return yield* Ref.get(events);
+  });
+
+  /**
+   * What the user queued for a bot waits for them, like after Stop. The rest is cancelled, since
+   * nothing missed while bots were off is caught up.
+   */
+  const holdBotQueue = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+    const queued = runs.filter((run) => run.status === "queued");
+    if (queued.length === 0) return;
+    const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+      messageIds: queued.map((run) => run.userMessageId),
+    });
+    const unattended = unattendedMessageIds(messages);
+    const now = yield* DateTime.now;
+    const events: ReadonlyArray<OrchestrationV2DomainEvent> = yield* botsOffCancellations(
+      threadId,
+      queued.filter((run) => unattended.has(run.userMessageId)),
+    );
+    const held = queued
+      .filter((run) => !unattended.has(run.userMessageId) && run.queueHeld !== true)
+      .map((run) => ({
+        type: "run.updated" as const,
+        threadId,
+        runId: run.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: { ...run, queueHeld: true },
+      }));
+    if (events.length + held.length > 0) yield* writeSystemEvents([...events, ...held]);
   });
 
   const startNextQueuedRun = Effect.fn("Orchestrator.startNextQueuedRun")(
@@ -3233,7 +3357,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     },
     (effect, threadId, options?) =>
-      effect.pipe(
+      botSwitch.holdIf(isBotFamily(threadId), effect).pipe(
+        Effect.catchTags({ BotsOffError: () => holdBotQueue(threadId) }),
         Effect.catch((cause) => failQueuedRunStart(threadId, cause, options?.queuedRunId)),
       ),
   );
@@ -3292,26 +3417,57 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       worktreeSetupPending(projection)
     )
       return;
-    const { messages } = projection;
-    const unattended = new Set(
-      messages
-        .filter((message) => message.createdBy !== "user" || message.scheduledTaskId !== undefined)
-        .map((message) => message.id),
-    );
+    const unattended = unattendedMessageIds(projection.messages);
     const now = yield* DateTime.now;
-    const released = held.filter((run) => unattended.has(run.userMessageId));
-    if (released.length === 0) return;
-    yield* writeSystemEvents(
-      released.map((run) => ({
-        type: "run.updated" as const,
-        threadId,
-        runId: run.id,
-        providerInstanceId: run.providerInstanceId,
-        occurredAt: now,
-        payload: { ...run, queueHeld: false },
-      })),
-    );
+    const due = held.filter((run) => unattended.has(run.userMessageId));
+    if (due.length === 0) return;
+    // A queue that was already held gets no stop from Off, so what it missed is cancelled here.
+    const onSince = yield* botSwitch.onSince;
+    const missed =
+      onSince !== null && (yield* isBotFamily(threadId))
+        ? due.filter((run) => DateTime.toEpochMillis(run.requestedAt) < onSince)
+        : [];
+    yield* writeSystemEvents([
+      ...(yield* botsOffCancellations(threadId, missed)),
+      ...due
+        .filter((run) => !missed.includes(run))
+        .map((run) => ({
+          type: "run.updated" as const,
+          threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: { ...run, queueHeld: false },
+        })),
+    ]);
   });
+
+  const hasRestartContinuation = Effect.fn("Orchestrator.hasRestartContinuation")(
+    function* (runId: RunId) {
+      return Option.isSome(yield* effectOutbox.get(`effect:restart-continuation:${runId}`));
+    },
+    Effect.mapError(
+      (cause) =>
+        new OrchestratorDispatchError({
+          commandId: CommandId.make("command:system:restart-continuation"),
+          commandType: "message.dispatch",
+          cause,
+        }),
+    ),
+  );
+  const startQueuedRun = Effect.fn("Orchestrator.startQueuedRun")(
+    function* (threadId: ThreadId) {
+      yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
+    },
+    Effect.mapError(
+      (cause) =>
+        new OrchestratorDispatchError({
+          commandId: CommandId.make("command:system:start-queued-run"),
+          commandType: "message.dispatch",
+          cause,
+        }),
+    ),
+  );
 
   const resumeQueuedRuns = Effect.gen(function* () {
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
@@ -11653,7 +11809,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ["runs", "messages", "nodes", "attempts", "subagents", "turnItems"],
       // Cancelling reads the queued run's own message and root node, never a settled leaf.
       {
-        turnItemTypes: [],
+        turnItemTypes: ["user_message"],
+        turnItemRunIds: [command.runId],
         messageRoles: ["user"],
         messageRunIds: [command.runId],
         omitSettledLeafNodes: true,
@@ -11687,6 +11844,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     yield* emitQueuedRunCancellation({ command, events, projection, run: queuedRun, now });
     const emitEvent = emit(events, command);
+    // A waiting message that a restart showed in the chat leaves it again, never sent.
+    for (const item of projection.turnItems) {
+      if (
+        item.type !== "user_message" ||
+        item.runId !== queuedRun.id ||
+        item.inputIntent !== "turn_start" ||
+        queuedRun.startedAt !== null
+      )
+        continue;
+      yield* emitEvent({
+        type: "turn-item.updated",
+        threadId: command.threadId,
+        runId: queuedRun.id,
+        providerInstanceId: queuedRun.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...item,
+          inputIntent: "queued_turn",
+          status: "cancelled",
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
+    }
     const guest = queuedMessage?.context?.guest;
     if (guest !== undefined) {
       const thread = guestShareAfterCancelledSend(projection.thread, guest, now);
@@ -12717,9 +12898,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (cause) => new OrchestratorProjectionError({ threadId: thread.id, cause }),
               ),
             )).messages;
-    const bufferedMessageIds = new Set(
+    const cancelledMessageIds = new Set(
       queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
     );
+    if (queuedRuns.length > 0 && !(yield* botSwitch.enabled) && (yield* isBotFamily(thread.id)))
+      for (const id of unattendedMessageIds(queuedMessages)) cancelledMessageIds.add(id);
     for (const run of runs) {
       // A resumed queue can have a lower ordinal than a pending continuation source.
       // Stop must reach those sources even when interrupting the resumed run succeeds.
@@ -12731,7 +12914,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* markStoppedRun({ ...input, thread, run });
       }
       if (run.status !== "queued") continue;
-      if (bufferedMessageIds.has(run.userMessageId)) {
+      if (cancelledMessageIds.has(run.userMessageId)) {
         yield* dispatchQueuedRunCancel(
           {
             type: "queued-run.cancel",
@@ -15577,43 +15760,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
-    const committed = yield* eventSink
-      .commitCommand({
-        commandId: command.commandId,
-        threadId: commandThreadId(command),
-        commandType: command.type,
-        acceptedAt,
-        events:
-          cancelledTask === undefined
-            ? plan.events
-            : [
-                ...plan.events,
-                yield* makeSystemEvent({
-                  type: "subagent.updated",
-                  threadId: cancelledTask.threadId,
-                  nodeId: cancelledTask.id,
-                  occurredAt: cancelledTask.updatedAt,
-                  payload: cancelledTask,
-                }).pipe(mapDispatchError(command)),
-              ],
-        effects: plan.effects,
-        ...(plan.cancelUnsettledEffects === undefined
-          ? {}
-          : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
-        ...(plan.updateDelegatedCompletionOnlyRunId === undefined
-          ? {}
-          : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
+    const committed = yield* holdBotWork(
+      command,
+      plan,
+      eventSink
+        .commitCommand({
+          commandId: command.commandId,
+          threadId: commandThreadId(command),
+          commandType: command.type,
+          acceptedAt,
+          events:
+            cancelledTask === undefined
+              ? plan.events
+              : [
+                  ...plan.events,
+                  yield* makeSystemEvent({
+                    type: "subagent.updated",
+                    threadId: cancelledTask.threadId,
+                    nodeId: cancelledTask.id,
+                    occurredAt: cancelledTask.updatedAt,
+                    payload: cancelledTask,
+                  }).pipe(mapDispatchError(command)),
+                ],
+          effects: plan.effects,
+          ...(plan.cancelUnsettledEffects === undefined
+            ? {}
+            : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
+          ...(plan.updateDelegatedCompletionOnlyRunId === undefined
+            ? {}
+            : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause,
+              }),
+          ),
         ),
-      );
+    );
 
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({
@@ -16175,6 +16362,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   return OrchestratorV2.of({
     resumeQueuedRuns,
+    hasRestartContinuation,
+    startQueuedRun,
     recoverDelegatedTasks,
     recoverDelegatedTask,
     cancelDelegatedTask,

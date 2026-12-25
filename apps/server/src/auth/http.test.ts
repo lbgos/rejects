@@ -21,6 +21,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpRouter from "effect/http/HttpRouter";
 
+import * as BotStore from "../bots/BotStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -63,6 +64,7 @@ const layerEnvironmentAuth = EnvironmentAuth.layer.pipe(
 const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
   Layer.provide(AuthHttp.layer),
   Layer.provide(AuthHttp.layerAuthenticatedAuth),
+  Layer.provide(Layer.mock(BotStore.BotStore)({ noteAppHost: () => Effect.void })),
   Layer.provideMerge(layerEnvironmentAuth),
   Layer.provide(layerConfig),
   Layer.provideMerge(
@@ -352,3 +354,63 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect("signs in a local browser by itself only until a bot could be the one asking", () => {
+  const layerLoopback = ServerConfig.layerTest(process.cwd(), { prefix: "t3-auth-loopback-" });
+  const routes = HttpApiBuilder.layer(AuthTestApi).pipe(
+    Layer.provide(AuthHttp.layer),
+    Layer.provide(AuthHttp.layerAuthenticatedAuth),
+    Layer.provide(
+      EnvironmentAuth.layer.pipe(
+        Layer.provide(ManagedPolicy.layerTest()),
+        Layer.provide(SqlitePersistence.layerMemory),
+        Layer.provide(ServerSecretStore.layer),
+        Layer.provide(ServerEnvironment.layerIdentity),
+      ),
+    ),
+    Layer.provideMerge(BotStore.layer),
+    Layer.provide(layerLoopback),
+    Layer.provideMerge(
+      HttpPlatform.layer.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provideMerge(Etag.layerWeak),
+      ),
+    ),
+  );
+  let store: BotStore.BotStore["Service"] | undefined;
+  const captured = Layer.effectDiscard(
+    Effect.map(BotStore.BotStore, (bots) => {
+      store = bots;
+    }),
+  );
+  return Effect.acquireUseRelease(
+    Effect.sync(() =>
+      HttpRouter.toWebHandler(captured.pipe(Layer.provideMerge(routes)), { disableLogger: true }),
+    ),
+    ({ handler }) =>
+      Effect.gen(function* () {
+        const session = (headers: Record<string, string> = {}) =>
+          Effect.promise(async () => {
+            const request = Object.assign(
+              new Request("http://localhost:3773/api/auth/session", {
+                headers: { host: "localhost:3773", ...headers },
+              }),
+              { socket: { remoteAddress: "127.0.0.1" } },
+            );
+            const response = await handler(request, Context.empty() as never);
+            const body = (await response.json()) as { readonly authenticated: boolean };
+            const cookie = response.headers.getSetCookie()[0]?.split(";", 1)[0];
+            return { authenticated: body.authenticated, cookie };
+          });
+        const first = yield* session();
+        expect(first.authenticated).toBe(true);
+        expect(first.cookie).toBeDefined();
+
+        // The built-in bot runs before the user adds one of their own.
+        yield* store!.closeLocalSignIn;
+        expect(yield* session()).toEqual({ authenticated: false, cookie: undefined });
+        expect((yield* session({ cookie: first.cookie! })).authenticated).toBe(true);
+      }),
+    ({ dispose }) => Effect.promise(() => dispose()),
+  );
+});

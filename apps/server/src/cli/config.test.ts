@@ -910,6 +910,45 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       }),
   );
 
+  it.effect("takes only a full http(s) address as the proxy's sign-in page", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { join } = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-proxy-sign-in-" });
+      const secretFile = join(baseDir, "proxy-secret");
+      yield* fs.writeFileString(secretFile, "a-made-up-secret-that-is-long-enough");
+      const signInHost = (url: string) =>
+        resolveServerConfig(minimalWebFlags(baseDir), Option.none()).pipe(
+          Effect.map(({ trustedProxyAuth }) => trustedProxyAuth?.signInHost),
+          Effect.catch((error) => Effect.succeed(error.message)),
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({
+                  env: {
+                    T3CODE_TRUSTED_PROXY_SECRET_FILE: secretFile,
+                    T3CODE_TRUSTED_PROXY_SIGN_IN_URL: url,
+                  },
+                }),
+              ),
+              NetService.layer,
+            ),
+          ),
+        );
+      const refused = expect.stringContaining(
+        "T3CODE_TRUSTED_PROXY_SIGN_IN_URL must be a full address, such as https://auth.example.com.",
+      );
+      for (const [url, expected] of [
+        ["https://auth.example.com/", "auth.example.com"],
+        ["http://auth.example.com:9091/login", "auth.example.com"],
+        ["auth.example.com", refused],
+        ["auth.example.com:9091", refused],
+        ["https://", refused],
+      ] as const)
+        expect(yield* signInHost(url), url).toEqual(expected);
+    }),
+  );
+
   it.effect("listens on private networks per T3CODE_LAN, else under the service launcher", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;

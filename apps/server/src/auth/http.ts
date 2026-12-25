@@ -42,6 +42,7 @@ import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/trac
 import { deriveAuthClientMetadata, isLocalBrowserRequest } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
 import { requestUrl } from "../requestUrl.ts";
+import * as BotStore from "../bots/BotStore.ts";
 
 const CREDENTIAL_RESPONSE_HEADERS = {
   "cache-control": "no-store",
@@ -161,17 +162,10 @@ export function failEnvironmentNotFound(reason: EnvironmentResourceNotFoundReaso
   );
 }
 
-/**
- * `<img>` and WebSocket cannot set headers, so media routes (device hub, preview stream)
- * authenticate the way the `/ws` upgrade does: a cookie for browser sessions, or a short-lived
- * `wsTicket` minted over authenticated HTTP for bearer and DPoP clients.
- */
-export const authenticateHttpScope = Effect.fn("authenticateHttpScope")(function* (
-  requiredScope: AuthEnvironmentScope,
-) {
+export const authenticateHttpSession = Effect.fn("authenticateHttpSession")(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
-  const session = yield* serverAuth.authenticateHttpRequest(request).pipe(
+  return yield* serverAuth.authenticateHttpRequest(request).pipe(
     Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
       failEnvironmentAuthInvalid(
         EnvironmentAuth.serverAuthCredentialReason(error),
@@ -182,12 +176,29 @@ export const authenticateHttpScope = Effect.fn("authenticateHttpScope")(function
       failEnvironmentInternal("internal_error", error),
     ),
   );
-  if (!session.scopes.includes(requiredScope)) {
-    return yield* failEnvironmentScopeRequired(requiredScope);
-  }
+});
+
+export const requireHttpScopes = Effect.fn("requireHttpScopes")(function* (
+  session: Effect.Success<ReturnType<typeof authenticateHttpSession>>,
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+) {
+  for (const scope of scopes)
+    if (!session.scopes.includes(scope)) return yield* failEnvironmentScopeRequired(scope);
+});
+
+export const authenticateHttpScope = Effect.fn("authenticateHttpScope")(function* (
+  ...requiredScopes: readonly [AuthEnvironmentScope, ...ReadonlyArray<AuthEnvironmentScope>]
+) {
+  const session = yield* authenticateHttpSession();
+  yield* requireHttpScopes(session, requiredScopes);
   return session;
 });
 
+/**
+ * `<img>` and WebSocket cannot set headers, so media routes (device hub, preview stream)
+ * authenticate the way the `/ws` upgrade does: a cookie for browser sessions, or a short-lived
+ * `wsTicket` minted over authenticated HTTP for bearer and DPoP clients.
+ */
 export const authenticateMediaRequest =
   /* Request instrumentation already owns the span; keep this helper in that context. */
   Effect.fnUntraced(function* (requiredScope: AuthEnvironmentScope) {
@@ -355,12 +366,24 @@ export const layerAuthenticatedAuth = Layer.effect(
   }),
 );
 
+/** The hosts a browser has this app open on: the page's own and, behind a proxy or T3 Connect, the server's. */
+const requestHosts = (request: HttpServerRequest.HttpServerRequest) =>
+  [request.headers.host, request.headers["x-forwarded-host"], request.headers.origin].flatMap(
+    (value) => value?.split(",")[0]?.trim() || [],
+  );
+
 export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "auth",
   Effect.fnUntraced(function* (handlers) {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
+    const bots = yield* BotStore.BotStore;
+    // The app asks for its session on every load, so this learns each address the owner uses.
+    const noteAppHosts = (request: HttpServerRequest.HttpServerRequest) =>
+      Effect.forEach(requestHosts(request), bots.noteAppHost, { discard: true }).pipe(
+        Effect.ignore({ log: true }),
+      );
 
     return handlers
       .handle(
@@ -370,6 +393,7 @@ export const layer = HttpApiBuilder.group(
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const request = yield* HttpServerRequest.HttpServerRequest;
             const result = yield* serverAuth.getSessionState(request);
+            if (result.authenticated) yield* noteAppHosts(request);
             const credential = EnvironmentAuth.selectRequestCredential(
               request,
               sessions.cookieName,
@@ -395,6 +419,7 @@ export const layer = HttpApiBuilder.group(
                 Effect.catch((error) => failEnvironmentInternal("internal_error", error)),
               );
               if (Option.isSome(trusted)) {
+                yield* noteAppHosts(request);
                 return {
                   ...result,
                   authenticated: true as const,
@@ -406,11 +431,13 @@ export const layer = HttpApiBuilder.group(
                 };
               }
             }
-            // rejects: a loopback-only server signs in its own local browser without pairing.
+            // rejects: a loopback-only server signs in its own local browser without pairing, until
+            // a bot could be the one asking: sandboxed bots reach this port too.
             if (
               !result.authenticated &&
               result.auth.policy === "loopback-browser" &&
-              isLocalBrowserRequest(request)
+              isLocalBrowserRequest(request) &&
+              (yield* bots.localSignInOpen)
             ) {
               const created = yield* serverAuth.issueStartupPairingCredential().pipe(
                 Effect.flatMap((issued) =>

@@ -10,6 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import * as PrivateChat from "../privateChat/PrivateChat.ts";
 
 class HeapSnapshotWriteError extends Schema.TaggedError<HeapSnapshotWriteError>()(
   "HeapSnapshotWriteError",
@@ -39,8 +40,15 @@ export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     if ((yield* HostProcess.Platform) === "win32") return;
     const { logsDir } = yield* ServerConfig.ServerConfig;
+    const privateChat = yield* PrivateChat.PrivateChat;
     const runFork = Effect.runForkWith(yield* Effect.context<FileSystem.FileSystem>());
-    const onSignal = () => void runFork(writeHeapSnapshot(logsDir));
+    // The log line gives no reason: it would tell of a private chat.
+    const snapshot = privateChat.inUse.pipe(
+      Effect.flatMap((inUse) =>
+        inUse ? Effect.logWarning("No heap snapshot right now.") : writeHeapSnapshot(logsDir),
+      ),
+    );
+    const onSignal = () => void runFork(snapshot);
     yield* Effect.acquireRelease(
       Effect.sync(() => process.on("SIGUSR2", onSignal)),
       () => Effect.sync(() => process.off("SIGUSR2", onSignal)),

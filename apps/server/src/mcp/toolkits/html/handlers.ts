@@ -10,6 +10,7 @@ import { HtmlPreviewToolkit, HtmlRenderToolkit, type HtmlToolkit } from "./tools
 const INVALID_PAGE_ERRORS = new Set([
   "HtmlRenderFileError",
   "HtmlRenderFileTooLargeError",
+  "HtmlRenderNotOwnFileError",
   "HtmlRenderImagesNotFoundError",
   "HtmlRenderImageTooLargeError",
   "HtmlRenderPageTooLargeError",
@@ -47,11 +48,15 @@ const pageSource = Effect.fn("HtmlToolkit.pageSource")(function* (input: {
   return { path: input.path } satisfies HtmlRender.HtmlRenderSource;
 });
 
+/** The bot thread behind the call: its pages load nothing from outside and read only its own files. */
+const callingBot = (scope: McpInvocationContext.McpInvocationScope) =>
+  scope.botThreadId === undefined ? undefined : (scope.thread?.threadId ?? scope.botThreadId);
+
 const handlers = {
   // Local-file access limits this host browser to T3-launched agents.
   html_preview: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
-      const { botThreadId } = yield* McpInvocationContext.McpInvocationContext;
+      const scope = yield* McpInvocationContext.McpInvocationContext;
       const htmlRender = yield* HtmlRender.HtmlRender;
       const source = yield* pageSource(input);
       const { png, ...preview } = yield* htmlRender
@@ -59,7 +64,7 @@ const handlers = {
           ...source,
           width: input.width,
           appearance: input.appearance,
-          offline: botThreadId !== undefined,
+          bot: callingBot(scope),
         })
         .pipe(Effect.mapError(toFailure));
       return {
@@ -85,8 +90,7 @@ const handlers = {
           threadId: thread.threadId,
           title: input.title,
           height: input.height,
-          // A bot reads mail, pages and files it must not leak through a URL in a chart.
-          offline: scope.botThreadId !== undefined,
+          bot: callingBot(scope),
         })
         .pipe(Effect.mapError(toFailure));
       return {

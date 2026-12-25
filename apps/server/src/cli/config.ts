@@ -163,6 +163,10 @@ const EnvServerConfig = Config.all({
     Config.withDefault(""),
     Config.map(splitCommaList),
   ),
+  trustedProxySignInUrl: Config.String("T3CODE_TRUSTED_PROXY_SIGN_IN_URL").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
   noBrowser: Config.Boolean("T3CODE_NO_BROWSER").pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
@@ -294,6 +298,19 @@ const readTrustedProxySecret = Effect.fn("config.readTrustedProxySecret")(functi
   return Redacted.make(secret);
 });
 
+/** `auth.example.com:9091` parses too, as a URL without a host; an http(s) one always has a host. */
+const trustedProxySignInHost = (value: string) => {
+  const url = URL.parse(value);
+  return url !== null && /^https?:$/.test(url.protocol)
+    ? Effect.succeed(url.hostname)
+    : Effect.fail(
+        new CliError.UserError({
+          cause:
+            "T3CODE_TRUSTED_PROXY_SIGN_IN_URL must be a full address, such as https://auth.example.com.",
+        }),
+      );
+};
+
 export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(function* (
   flags: CliServerFlags,
   cliLogLevel: Option.Option<LogLevel.LogLevel>,
@@ -368,6 +385,10 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     env.trustedProxySecretFile === undefined
       ? undefined
       : yield* readTrustedProxySecret(env.trustedProxySecretFile);
+  const signInHost =
+    env.trustedProxySignInUrl === undefined
+      ? undefined
+      : yield* trustedProxySignInHost(env.trustedProxySignInUrl);
   const explicitBaseDir = resolveOptionPrecedence(
     normalizedFlags.baseDir,
     Option.fromUndefinedOr(env.t3Home),
@@ -556,6 +577,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
             cidrs: env.trustedProxyCidrs,
             userHeader: env.trustedProxyUserHeader,
             allowedUsers: env.trustedProxyUsers,
+            signInHost,
           },
         }),
     noBrowser,

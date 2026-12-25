@@ -29,9 +29,10 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { openMediaFile } from "../assets/MediaFile.ts";
+import { type OpenMediaFile, openMediaFile } from "../assets/MediaFile.ts";
 import { resolveAttachmentRelativePath } from "../attachmentPaths.ts";
 import { createAttachmentId } from "../attachmentStore.ts";
+import { BotSandbox } from "../bots/BotSandbox.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
@@ -53,6 +54,15 @@ export class HtmlRenderFileError extends Schema.TaggedError<HtmlRenderFileError>
 ) {
   override get message(): string {
     return `${this.path} is not a readable HTML document. Pass an absolute path to a regular .html file that starts with <!doctype html> or <html>, or pass html instead.`;
+  }
+}
+
+export class HtmlRenderNotOwnFileError extends Schema.TaggedError<HtmlRenderNotOwnFileError>()(
+  "HtmlRenderNotOwnFileError",
+  { path: Schema.String },
+) {
+  override get message(): string {
+    return `${this.path} is not a file in your own folder. Pass a path in your work dir or home, or pass html instead.`;
   }
 }
 
@@ -148,19 +158,23 @@ export class HtmlRender extends Context.Service<
   {
     readonly prepare: (
       html: string,
-      offline?: boolean,
+      bot?: ThreadId,
     ) => Effect.Effect<string, HtmlRenderPrepareError>;
     readonly publish: (
       input: HtmlRenderSource & {
         readonly threadId: ThreadId;
         readonly title: string;
         readonly height: number;
-        /** The page may load nothing from outside itself (a bot's pages). */
-        readonly offline?: boolean | undefined;
+        /**
+         * The bot thread the page comes from: it loads nothing from outside itself, and its file
+         * and images come only from that bot's own folders.
+         */
+        readonly bot?: ThreadId | undefined;
       },
     ) => Effect.Effect<
       HtmlRenderReference,
       | HtmlRenderFileError
+      | HtmlRenderNotOwnFileError
       | HtmlRenderFileTooLargeError
       | HtmlRenderPrepareError
       | HtmlRenderStoreError
@@ -169,12 +183,14 @@ export class HtmlRender extends Context.Service<
       input: HtmlRenderSource & {
         readonly width?: number | undefined;
         readonly appearance?: ThemeAppearance | undefined;
-        readonly offline?: boolean | undefined;
+        /** As in `publish`. */
+        readonly bot?: ThreadId | undefined;
         readonly scale?: number | undefined;
       },
     ) => Effect.Effect<
       HtmlPreview,
       | HtmlRenderFileError
+      | HtmlRenderNotOwnFileError
       | HtmlRenderFileTooLargeError
       | Exclude<HtmlRenderPrepareError, HtmlRenderImagesNotFoundError>
       | PreviewBrowser.PreviewBrowserInstallError
@@ -274,19 +290,43 @@ const afterDoctype = (text: string, from: number) => {
   return -1;
 };
 
-const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (html: string) {
+const readChecked = (file: OpenMediaFile, path: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      // One read may return fewer bytes, so fill up to the checked size; growth past it is ignored.
+      const buffer = Buffer.alloc(Number(file.info.size));
+      let filled = 0;
+      while (filled < buffer.length) {
+        const { bytesRead } = await file.handle.read(buffer, filled, buffer.length - filled);
+        if (bytesRead === 0) break;
+        filled += bytesRead;
+      }
+      return buffer.subarray(0, filled);
+    },
+    catch: (cause) => new HtmlRenderFileError({ path, cause }),
+  });
+
+const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (
+  html: string,
+  ownFile: ((path: string) => Effect.Effect<string | undefined>) | undefined,
+) {
   const fileSystem = yield* FileSystem.FileSystem;
   const references = findLocalImages(html);
   const files = yield* Effect.forEach(
     [...new Set(references.map((reference) => reference.path))],
-    (path) =>
-      fileSystem.stat(filePathFor(path)).pipe(
+    Effect.fnUntraced(function* (path) {
+      const named = filePathFor(path);
+      const source = ownFile === undefined ? named : yield* ownFile(named);
+      if (source === undefined) return { path, source: named, size: undefined };
+      return yield* fileSystem.stat(source).pipe(
         Effect.map((info) => ({
           path,
+          source,
           size: info.type === "File" ? Number(info.size) : undefined,
         })),
-        Effect.orElseSucceed(() => ({ path, size: undefined })),
-      ),
+        Effect.orElseSucceed(() => ({ path, source, size: undefined })),
+      );
+    }),
     { concurrency: 8 },
   );
   const oversized = files.find((file) => file.size !== undefined && file.size > MAX_IMAGE_BYTES);
@@ -315,9 +355,21 @@ const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (h
     files.filter((file) => file.size !== undefined),
     (file) =>
       Effect.gen(function* () {
-        const read = yield* fileSystem
-          .stream(filePathFor(file.path), { bytesToRead: MAX_IMAGE_BYTES + 1 })
-          .pipe(Stream.mkUint8Array, Effect.option);
+        const read =
+          ownFile === undefined
+            ? yield* fileSystem
+                .stream(file.source, { bytesToRead: MAX_IMAGE_BYTES + 1 })
+                .pipe(Stream.mkUint8Array, Effect.option)
+            : // The bot can swap its own file for a link after the check.
+              yield* openMediaFile(file.source).pipe(
+                Effect.flatMap((opened) =>
+                  opened === null || opened.info.size > BigInt(MAX_IMAGE_BYTES)
+                    ? Effect.succeedNone
+                    : Effect.asSome(readChecked(opened, file.path)),
+                ),
+                Effect.scoped,
+                Effect.orElseSucceed(() => Option.none<Uint8Array>()),
+              );
         if (Option.isNone(read) || !isImageBytes(read.value)) return [];
         const bytes = read.value;
         if (bytes.byteLength > MAX_IMAGE_BYTES) {
@@ -378,6 +430,7 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const previewBrowser = yield* PreviewBrowser.PreviewBrowser;
+  const sandbox = yield* BotSandbox;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const services = yield* Effect.context<
     FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner
@@ -445,12 +498,20 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const readPageFile = Effect.fn("HtmlRender.readPageFile")(function* (filePath: string) {
+  const ownFileOf = (bot: ThreadId | undefined) =>
+    bot === undefined ? undefined : (file: string) => sandbox.ownFile(bot, file);
+
+  const readPageFile = Effect.fn("HtmlRender.readPageFile")(function* (
+    filePath: string,
+    bot: ThreadId | undefined,
+  ) {
     const unreadable = new HtmlRenderFileError({ path: filePath });
     if (!path.isAbsolute(filePath) || isNetworkPath(filePath)) return yield* unreadable;
+    const source = bot === undefined ? filePath : yield* sandbox.ownFile(bot, filePath);
+    if (source === undefined) return yield* new HtmlRenderNotOwnFileError({ path: filePath });
     // Check the resolved file, so a symlink named .html cannot reach another file.
     const realPath = yield* fileSystem
-      .realPath(filePath)
+      .realPath(source)
       .pipe(Effect.mapError((cause) => new HtmlRenderFileError({ path: filePath, cause })));
     if (!HTML_FILE_EXTENSION.test(realPath) || (yield* isServerInternalPath(realPath))) {
       return yield* unreadable;
@@ -470,37 +531,24 @@ const make = Effect.gen(function* () {
             sizeBytes: Number(file.info.size),
           });
         }
-        // One read may return fewer bytes, so fill up to the checked size; growth past it is ignored.
-        return yield* Effect.tryPromise({
-          try: async () => {
-            const buffer = Buffer.alloc(Number(file.info.size));
-            let filled = 0;
-            while (filled < buffer.length) {
-              const { bytesRead } = await file.handle.read(buffer, filled, buffer.length - filled);
-              if (bytesRead === 0) break;
-              filled += bytesRead;
-            }
-            return buffer.toString("utf8", 0, filled);
-          },
-          catch: (cause) => new HtmlRenderFileError({ path: filePath, cause }),
-        });
+        return (yield* readChecked(file, filePath)).toString("utf8");
       }),
     );
     return HTML_DOCUMENT_START.test(html) ? html : yield* unreadable;
   });
 
-  const readSource = (input: HtmlRenderSource) =>
-    "path" in input ? readPageFile(input.path) : Effect.succeed(input.html);
+  const readSource = (input: HtmlRenderSource & { readonly bot?: ThreadId | undefined }) =>
+    "path" in input ? readPageFile(input.path, input.bot) : Effect.succeed(input.html);
 
   // The bootstrap goes in first so its head scan never runs over inlined image data.
-  const inline = (html: string, offline: boolean) =>
-    inlineLocalImages(injectHtmlRenderBootstrap(html, offline)).pipe(
+  const inline = (html: string, bot: ThreadId | undefined) =>
+    inlineLocalImages(injectHtmlRenderBootstrap(html, bot !== undefined), ownFileOf(bot)).pipe(
       Effect.provideContext(services),
     );
 
-  const prepare = Effect.fn("HtmlRender.prepare")(function* (html: string, offline = false) {
+  const prepare = Effect.fn("HtmlRender.prepare")(function* (html: string, bot?: ThreadId) {
     yield* rejectViewportHeight(html);
-    const inlined = yield* inline(html, offline);
+    const inlined = yield* inline(html, bot);
     if (inlined.missing.length > 0) {
       return yield* new HtmlRenderImagesNotFoundError({ paths: inlined.missing });
     }
@@ -512,11 +560,11 @@ const make = Effect.gen(function* () {
       readonly threadId: ThreadId;
       readonly title: string;
       readonly height: number;
-      readonly offline?: boolean | undefined;
+      readonly bot?: ThreadId | undefined;
     },
   ) {
     const source = yield* readSource(input);
-    const html = yield* prepare(source, input.offline);
+    const html = yield* prepare(source, input.bot);
     // The `-html` id suffix makes the asset route serve it as a sandboxed text/html document.
     const attachmentId = createAttachmentId(input.threadId, "html");
     const filePath =
@@ -573,7 +621,7 @@ const make = Effect.gen(function* () {
     input: HtmlRenderSource & {
       readonly width?: number | undefined;
       readonly appearance?: ThemeAppearance | undefined;
-      readonly offline?: boolean | undefined;
+      readonly bot?: ThreadId | undefined;
       readonly scale?: number | undefined;
     },
   ) {
@@ -584,7 +632,7 @@ const make = Effect.gen(function* () {
     const appearance = input.appearance ?? "dark";
     const source = yield* readSource(input);
     yield* rejectViewportHeight(source);
-    const inlined = yield* inline(source, input.offline === true);
+    const inlined = yield* inline(source, input.bot);
     const executable = yield* previewBrowser.executable;
     const theme = htmlRenderTheme(
       appearance === "light" ? T3_CODE_LIGHT_THEME_COLORS : T3_CODE_DARK_THEME_COLORS,

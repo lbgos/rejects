@@ -33,6 +33,7 @@ import {
   layer as modelProxyLayer,
   sandboxClaudeSettings,
 } from "./BotModelProxy.ts";
+import { SERVICE_ENV_FILE } from "../cloud/serviceProtocol.ts";
 import { BotStore } from "./BotStore.ts";
 import { slugFor } from "./computer.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -41,7 +42,10 @@ import {
   brokenBwrapReason,
   bwrapArgs,
   enterCgroup,
+  FILTER_PROBE,
+  filterMissingReason,
   fingerprint,
+  type HiddenPaths,
   hostPathOf,
   installRoot,
   isSharedEntry,
@@ -61,8 +65,13 @@ import {
   sandboxCgroupProcs,
   SandboxSettings,
   sandboxedDriverReason,
+  SECRET_SETTINGS,
+  secretPathsIn,
+  secretPathsInEnv,
   shQuote,
+  withFilter,
 } from "./sandbox.ts";
+import { type FilterKind, sandboxFilter } from "./sandboxFilter.ts";
 
 export interface SandboxCommand {
   readonly command: string;
@@ -116,6 +125,11 @@ export class BotSandbox extends Context.Service<
      * in its reply. Only its home, work dir and attachments view map; undefined otherwise.
      */
     readonly filePath: (threadId: string, path: string) => Effect.Effect<string | undefined>;
+    /**
+     * `filePath` for reads the server does for a bot: the real file, only when it lies in the bot's
+     * own home, work dir or attachments view, also where this machine has no sandbox.
+     */
+    readonly ownFile: (threadId: string, path: string) => Effect.Effect<string | undefined>;
     /** Files of other chats stay out. */
     readonly stageAttachments: (
       threadId: string,
@@ -145,6 +159,44 @@ type Probed<A> = A | { readonly reason: string };
 const INTERPRETERS = new Set(["node", "bun", "deno"]);
 const SANDBOX_INTERNAL_ENVIRONMENT = { T3_BOT_SANDBOX: "1" } as const;
 
+type Filters = Readonly<Record<FilterKind, string>>;
+
+/** Writes the filters into `dir`, which no sandbox shows, and tries one: the file alone proves nothing. */
+export const loadFilters = Effect.fn("BotSandbox.loadFilters")(
+  function* (bwrap: string, dir: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const runner = yield* ProcessRunner.ProcessRunner;
+    const arch = yield* HostProcess.Architecture;
+    const files: Filters = {
+      bot: path.join(dir, "bot-sandbox-filter.bot"),
+      browser: path.join(dir, "bot-sandbox-filter.browser"),
+    };
+    for (const kind of ["bot", "browser"] as const) {
+      const bytes = sandboxFilter(arch, kind);
+      if (bytes === undefined) return { reason: filterMissingReason(`no filter for ${arch}`) };
+      yield* fs.writeFile(`${files[kind]}.new`, bytes, { mode: 0o600 });
+      yield* fs.rename(`${files[kind]}.new`, files[kind]);
+    }
+    const probe = withFilter(files.bot, bwrap, [
+      "--unshare-all",
+      "--share-net",
+      "--die-with-parent",
+      "--ro-bind",
+      "/",
+      "/",
+      process.execPath,
+      "-e",
+      FILTER_PROBE,
+    ]);
+    const result = yield* runner.run({ ...probe, timeout: "10 seconds" });
+    if (result.code === 0) return { files };
+    const detail = result.stderr.trim().split("\n")[0] || "a sandbox ran without it";
+    return { reason: filterMissingReason(detail) };
+  },
+  Effect.catch((error) => Effect.succeed({ reason: filterMissingReason(error.message) })),
+);
+
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -154,6 +206,9 @@ const make = Effect.gen(function* () {
   const hostEnvironment = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
   const modelProxy = yield* BotModelProxy;
+  const services = yield* Effect.context<
+    FileSystem.FileSystem | Path.Path | ProcessRunner.ProcessRunner
+  >();
   const toolEnvironment = {
     ...buildBotToolEnvironment(hostEnvironment),
     ...SANDBOX_INTERNAL_ENVIRONMENT,
@@ -188,9 +243,9 @@ const make = Effect.gen(function* () {
   const enabled = Effect.map(settings, (value) => value.enabled);
 
   // A working bwrap stays working; a missing or broken one is checked again on the next run.
-  let bwrap: string | undefined;
-  const probeBwrap: Effect.Effect<Probed<{ readonly bwrap: string }>> = Effect.gen(function* () {
-    if (bwrap !== undefined) return { bwrap };
+  let working: { readonly bwrap: string; readonly filters: Filters } | undefined;
+  const probeBwrap: Effect.Effect<Probed<NonNullable<typeof working>>> = Effect.gen(function* () {
+    if (working !== undefined) return working;
     const resolved = yield* resolve("bwrap", hostEnvironment);
     if (resolved === null) return { reason: missingBwrapReason() };
     const result = yield* runner
@@ -210,8 +265,12 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.option);
     if (result._tag === "Some" && result.value.code === 0) {
-      bwrap = resolved;
-      return { bwrap };
+      const filters = yield* loadFilters(resolved, config.stateDir).pipe(
+        Effect.provideContext(services),
+      );
+      if (filters.reason !== undefined) return { reason: filters.reason };
+      working = { bwrap: resolved, filters: filters.files };
+      return working;
     }
     const detail =
       result._tag === "None"
@@ -268,7 +327,7 @@ const make = Effect.gen(function* () {
     const current = yield* settings;
     return sandboxAbsence({
       platform,
-      bwrap: bwrap !== undefined || (yield* resolve("bwrap", hostEnvironment)) !== null,
+      bwrap: working !== undefined || (yield* resolve("bwrap", hostEnvironment)) !== null,
       networkOpen: !current.enabled || current.network === "open",
       networkSetUp:
         paths !== undefined &&
@@ -279,6 +338,7 @@ const make = Effect.gen(function* () {
   const probe: Effect.Effect<
     Probed<{
       readonly bwrap: string;
+      readonly filters: Filters;
       readonly procs: string | undefined;
       readonly loaded?: string | undefined;
     }>
@@ -288,11 +348,20 @@ const make = Effect.gen(function* () {
     const sandbox = yield* probeBwrap;
     if ("reason" in sandbox) return sandbox;
     const current = yield* settings;
-    if (!current.enabled || current.network === "open")
-      return { bwrap: sandbox.bwrap, procs: undefined };
+    if (!current.enabled || current.network === "open") return { ...sandbox, procs: undefined };
     const network = yield* probeNetwork;
-    return "reason" in network ? network : { bwrap: sandbox.bwrap, ...network };
+    return "reason" in network ? network : { ...sandbox, ...network };
   });
+
+  const sandboxed = (
+    ready: { readonly bwrap: string; readonly filters: Filters },
+    kind: FilterKind,
+    procs: string | undefined,
+    args: ReadonlyArray<string>,
+  ) => {
+    const filtered = withFilter(ready.filters[kind], ready.bwrap, args);
+    return enterCgroup(procs, filtered.command, filtered.args);
+  };
 
   const networkFor = Effect.fn("BotSandbox.networkFor")(function* (
     slug: string,
@@ -324,6 +393,56 @@ const make = Effect.gen(function* () {
     if (paths === undefined) return slug;
     const { own } = yield* networkFor(slug, paths);
     return own.length === 0 ? slug : `${slug}+${fingerprint(own.join(" "))}`;
+  });
+
+  /**
+   * The system directories are mounted whole, so whatever secret this server knows a path for is
+   * taken out again: the files its environment and settings name, its own state, and its and its
+   * providers' homes. Read per launch, as those settings are.
+   */
+  const hiddenPaths: Effect.Effect<HiddenPaths> = Effect.gen(function* () {
+    const named = [
+      secretPathsInEnv(hostEnvironment),
+      ...(yield* Effect.forEach(SECRET_SETTINGS, (name) =>
+        fs.readFileString(path.join(config.stateDir, name)).pipe(
+          Effect.flatMap(decodeJson),
+          Effect.map(secretPathsIn),
+          Effect.orElseSucceed(() => secretPathsIn(undefined)),
+        ),
+      )),
+    ];
+    const resolved = Effect.fnUntraced(function* (
+      paths: ReadonlyArray<string>,
+      directory: boolean,
+    ) {
+      const found = new Set<string>();
+      for (const candidate of new Set(paths.map((entry) => path.resolve(entry)))) {
+        const real = yield* realPath(candidate);
+        if (real._tag === "None") continue;
+        const info = yield* fs.stat(real.value).pipe(Effect.option);
+        if (info._tag === "Some" && (info.value.type === "Directory") === directory)
+          found.add(real.value);
+      }
+      return [...found];
+    });
+    const files = yield* resolved(
+      [path.join(config.baseDir, SERVICE_ENV_FILE), ...named.flatMap((entry) => entry.files)],
+      false,
+    );
+    const directories = yield* resolved(
+      [config.stateDir, ...named.flatMap((entry) => entry.homes)],
+      true,
+    );
+    // `/lib/x` is a second mount of `/usr/lib/x` where `/lib` links into `/usr`.
+    const aliases = yield* Effect.filter(
+      files.flatMap((file) => (file.startsWith("/usr/") ? [file.slice("/usr".length)] : [])),
+      (alias) => Effect.map(realPath(alias), Option.contains(`/usr${alias}`)),
+    );
+    return {
+      // A service account's home can be `/usr/sbin`; only these two hold installs' own data.
+      directories: directories.filter((dir) => /^\/(etc|opt)\/./.test(dir)),
+      files: [...files, ...aliases],
+    };
   });
 
   const sshFor = (slug: string) => {
@@ -588,7 +707,7 @@ const make = Effect.gen(function* () {
             Effect.orElseSucceed((): unknown => ({})),
           )
         : {};
-    const upstream = claudeUpstream(host, environment);
+    const upstream = yield* claudeUpstream(host, environment);
     const grant = upstream === undefined ? undefined : yield* modelProxy.grant(slug, dir, upstream);
     yield* ensureDirectory(path.dirname(file.source));
     const contents = yield* encodeJson(sandboxClaudeSettings(host, grant)).pipe(Effect.orDie);
@@ -634,6 +753,7 @@ const make = Effect.gen(function* () {
     const network = yield* networkFor(slug, ready);
     const sandboxArgs = bwrapArgs({
       ...layout,
+      hidden: yield* hiddenPaths,
       readOnly,
       ssh: yield* sshFor(slug),
       environment: {
@@ -646,7 +766,7 @@ const make = Effect.gen(function* () {
       },
     });
     // An unresolved command still runs inside the sandbox, where it fails to start.
-    return enterCgroup(network.procs, ready.bwrap, [...sandboxArgs, "--", resolved ?? command]);
+    return sandboxed(ready, "bot", network.procs, [...sandboxArgs, "--", resolved ?? command]);
   });
 
   return BotSandbox.of({
@@ -685,6 +805,23 @@ const make = Effect.gen(function* () {
       // Main gets no attachments view, and older chats name real host files under these roots.
       return (yield* fs.exists(host).pipe(Effect.orElseSucceed(() => false))) ? host : undefined;
     }),
+    ownFile: Effect.fn("BotSandbox.ownFile")(function* (threadId, target) {
+      const slug = yield* botSlug(threadId);
+      if (slug === undefined) return undefined;
+      const layout = { ...baseLayout(slug, threadId, hostEnvironment), readOnly: [] };
+      const roots = [layout.homeSource, layout.workspace.source, layout.attachments.source];
+      const requested = path.resolve(target);
+      const real = yield* realPath(
+        roots.some((root) => isWithin(root, requested)) ? requested : hostPathOf(layout, requested),
+      );
+      if (real._tag === "None") return undefined;
+      // The bot may plant links in its own folders, so the resolved file decides.
+      for (const root of roots) {
+        const realRoot = yield* realPath(root);
+        if (realRoot._tag === "Some" && isWithin(realRoot.value, real.value)) return real.value;
+      }
+      return undefined;
+    }),
     stageAttachments,
     shell: Effect.fn("BotSandbox.shell")(function* (botThreadId) {
       const ready = yield* probe;
@@ -692,9 +829,10 @@ const make = Effect.gen(function* () {
       const slug = slugFor(botThreadId);
       const base = yield* homeLayout(slug, botThreadId, hostEnvironment);
       const network = yield* networkFor(slug, ready);
-      return enterCgroup(network.procs, ready.bwrap, [
+      return sandboxed(ready, "bot", network.procs, [
         ...bwrapArgs({
           ...base,
+          hidden: yield* hiddenPaths,
           readOnly: [],
           ssh: yield* sshFor(slug),
           environment: { ...toolEnvironment, ...network.environment },
@@ -706,9 +844,12 @@ const make = Effect.gen(function* () {
     media: Effect.fn("BotSandbox.media")(function* (workDir, binaries) {
       const ready = yield* probe;
       if ("reason" in ready) return ready.reason;
+      // The downloader parses files from the web and reaches this server's port too.
+      const closed = yield* store.closeLocalSignIn.pipe(Effect.option);
+      if (closed._tag === "None") return "The server could not save its state.";
       const network = yield* networkFor(MEDIA_SLUG, ready);
-      return enterCgroup(network.procs, ready.bwrap, [
-        ...bwrapArgs(mediaLayout(workDir, binaries)),
+      return sandboxed(ready, "bot", network.procs, [
+        ...bwrapArgs({ ...mediaLayout(workDir, binaries), hidden: yield* hiddenPaths }),
         "--",
       ]);
     }),
@@ -728,12 +869,13 @@ const make = Effect.gen(function* () {
         binds: [],
         readOnly: [],
         system: ["/sys"],
+        hidden: yield* hiddenPaths,
         environment: toolEnvironment,
       });
       // Playwright appends Chromium's flags and talks CDP over fds 3 and 4, which bwrap keeps.
       const executable = path.join(root, slug, "chromium");
       const network = yield* networkFor(slug, ready);
-      const launch = enterCgroup(network.procs, ready.bwrap, [...args, "--", resolved]);
+      const launch = sandboxed(ready, "browser", network.procs, [...args, "--", resolved]);
       yield* fs
         .writeFileString(
           executable,

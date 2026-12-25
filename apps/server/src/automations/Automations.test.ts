@@ -5,6 +5,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   SCHEDULED_TASK_MISSED_RUN,
+  SCHEDULED_TASK_MISSED_WHILE_OFF,
   type ScheduledTask,
   ScheduledTaskId,
   type TgAccount,
@@ -117,6 +118,12 @@ it.each([
   [
     "a missed slot",
     task({ lastRunStatus: "failed", lastRunError: SCHEDULED_TASK_MISSED_RUN }),
+    false,
+    ["active", null, "missed"],
+  ],
+  [
+    "a slot missed while bots were off",
+    task({ lastRunStatus: "failed", lastRunError: SCHEDULED_TASK_MISSED_WHILE_OFF }),
     false,
     ["active", null, "missed"],
   ],

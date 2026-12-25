@@ -23,6 +23,7 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
@@ -183,6 +184,7 @@ function latestStartedRun(
 }
 
 export const make = Effect.gen(function* () {
+  const botSwitch = yield* BotSwitch;
   const settings = yield* ServerSettings.ServerSettingsService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const eventSink = yield* EventSink.EventSinkV2;
@@ -380,13 +382,25 @@ export const make = Effect.gen(function* () {
         retryableMessageIds.has(run.userMessageId),
       );
       const retryableRunIds = new Set(retryableRuns.map((run) => run.id));
-      const retryableItems =
-        retryableRuns.length === 0
+      // A bot's own chat has nobody to send what waits: what only this restart stopped is not
+      // held, its messages show in the chat at once, and the startup starts them in order.
+      const resumes =
+        pendingRuns.length > 0 && (yield* botSwitch.resumesAfterRestart(projection.thread.id));
+      const shownRuns = resumes
+        ? [
+            ...retryableRuns,
+            ...queuedRuns.filter(
+              (run) => run.queueHeld !== true && retryableMessageIds.has(run.userMessageId),
+            ),
+          ]
+        : retryableRuns;
+      const shownItems =
+        shownRuns.length === 0
           ? []
           : (yield* projections
               .getThreadRecords(projection.thread.id, ["turnItems"], {
                 turnItemTypes: ["user_message"],
-                turnItemRunIds: retryableRuns.map((run) => run.id),
+                turnItemRunIds: shownRuns.map((run) => run.id),
               })
               .pipe(
                 Effect.mapError(
@@ -398,7 +412,7 @@ export const make = Effect.gen(function* () {
                     }),
                 ),
               )).turnItems;
-      for (const item of retryableItems) {
+      for (const item of shownItems) {
         if (item.type !== "user_message" || !retryableMessageIds.has(item.messageId)) continue;
         events.push({
           id: yield* allocateEventId(),
@@ -408,10 +422,66 @@ export const make = Effect.gen(function* () {
           occurredAt: now,
           payload: {
             ...item,
-            inputIntent: "queued_turn",
-            status: "pending",
-            startedAt: null,
-            completedAt: null,
+            ...(resumes
+              ? {
+                  inputIntent: "turn_start",
+                  status: "completed",
+                  startedAt: item.startedAt ?? now,
+                  completedAt: item.completedAt ?? now,
+                }
+              : {
+                  inputIntent: "queued_turn",
+                  status: "pending",
+                  startedAt: null,
+                  completedAt: null,
+                }),
+            updatedAt: now,
+          },
+        });
+      }
+      // A message still waiting in the queue has no row yet.
+      for (const run of shownRuns) {
+        const message = queuedMessages.find((candidate) => candidate.id === run.userMessageId);
+        if (
+          !resumes ||
+          message === undefined ||
+          shownItems.some((item) => item.type === "user_message" && item.messageId === message.id)
+        )
+          continue;
+        events.push({
+          id: yield* allocateEventId(),
+          type: "turn-item.updated",
+          threadId: projection.thread.id,
+          runId: run.id,
+          ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: ids.derive.userTurnItem({ messageId: message.id }),
+            threadId: projection.thread.id,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            providerThreadId: run.providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: run.ordinal * 100,
+            status: "completed",
+            title: null,
+            type: "user_message",
+            messageId: message.id,
+            inputIntent: "turn_start",
+            text: message.text,
+            attachments: message.attachments,
+            ...(message.context === undefined ? {} : { context: message.context }),
+            createdBy: message.createdBy,
+            creationSource: message.creationSource,
+            ...(message.senderThreadId === undefined
+              ? {}
+              : { senderThreadId: message.senderThreadId }),
+            ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
+            startedAt: message.createdAt,
+            completedAt: message.createdAt,
             updatedAt: now,
           },
         });
@@ -426,7 +496,8 @@ export const make = Effect.gen(function* () {
           runs.push(run);
           continue;
         }
-        if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        const held = resumes ? run.queueHeld === true : true;
+        if (retryableRuns.length === 0 && (run.queueHeld === true) === held) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -437,7 +508,7 @@ export const make = Effect.gen(function* () {
           payload: {
             ...run,
             status: "queued",
-            queueHeld: true,
+            queueHeld: held,
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });

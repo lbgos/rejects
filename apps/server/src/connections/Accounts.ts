@@ -98,7 +98,12 @@ export class Accounts extends Context.Service<
       viewport: { readonly width: number; readonly height: number; readonly scale: number },
     ) => Effect.Effect<void, ConnectionsError>;
     readonly sheetInput: (site: string, input: SheetInput) => Effect.Effect<void, ConnectionsError>;
-    readonly sheetClose: (site: string, done: boolean) => Effect.Effect<void, ConnectionsError>;
+    /** Done answers one card: `requestId`, none for null, or for an older page the one that opened the sheet. */
+    readonly sheetClose: (
+      site: string,
+      done: boolean,
+      requestId?: string | null,
+    ) => Effect.Effect<void, ConnectionsError>;
     readonly grant: (input: {
       readonly site: string;
       readonly botThreadId: ThreadId;
@@ -164,6 +169,8 @@ const make = Effect.gen(function* () {
   const threads = yield* Threads.ThreadManagementService;
   const crypto = yield* SecureRandom.SecureRandom;
   const { startedByUser, continueTask } = yield* makeContinuations;
+  /** The card each site's sheet was last opened from, for a client that does not name it on closing. */
+  const openedFrom = new Map<string, string | undefined>();
 
   const fail = (message: string) => new ConnectionsError({ message });
   const asFailure = <A, R>(
@@ -174,6 +181,17 @@ const make = Effect.gen(function* () {
   const invalid = (message: string) =>
     new OrchestratorMcpFailure({ code: "invalid_request", message });
   const now = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+  /** Fails when any of these hosts is one no bot may hold a sign-in for. */
+  const refuseOwnHosts = Effect.fn("Accounts.refuseOwnHosts")(function* (
+    hosts: ReadonlyArray<string>,
+  ) {
+    for (const host of hosts) {
+      const refusal = yield* bots.signInRefusal(host);
+      if (refusal !== undefined) return yield* refuse(refusal);
+    }
+  });
+  const refuseOwnHostsHere = (hosts: ReadonlyArray<string>) =>
+    refuseOwnHosts(hosts).pipe(Effect.mapError((e) => fail(e.message)));
 
   const callingBot = Effect.fn("Accounts.callingBot")(function* (
     scope: McpInvocationContext.McpInvocationScope,
@@ -287,6 +305,7 @@ const make = Effect.gen(function* () {
       const site = named && linked?.startsWith(`${named}:`) ? linked : (named ?? linked);
       if (site === undefined)
         return yield* invalid("site must be the site's host, such as olx.ua or forum.example.org.");
+      yield* refuseOwnHosts([site]);
       const reason = input.reason.replace(/\s+/g, " ").trim().slice(0, REASON_CHARS);
       if (!reason) return yield* invalid("Say in reason what you need the account for.");
       // A bot that can ask for a login card asks for one first. The sheet opens once a login is
@@ -366,21 +385,27 @@ const make = Effect.gen(function* () {
     }),
 
     origins: Effect.fn("Accounts.origins")((site, origins) =>
-      asFailure(
-        store.mutate((file) => ({
-          ...file,
-          origins: {
-            ...file.origins,
-            [site]: [...new Set(origins.filter((origin) => origin !== site))],
-          },
-        })),
-      ).pipe(Effect.asVoid),
+      refuseOwnHostsHere(origins).pipe(
+        Effect.andThen(
+          asFailure(
+            store.mutate((file) => ({
+              ...file,
+              origins: {
+                ...file.origins,
+                [site]: [...new Set(origins.filter((origin) => origin !== site))],
+              },
+            })),
+          ).pipe(Effect.asVoid),
+        ),
+      ),
     ),
 
     browse: Effect.fn("Accounts.browse")(function* (scope, site, action, login) {
       const bot = yield* callingBot(scope);
       let file = yield* store.read;
       const hosts = [site, ...Store.originsOf(file, site)];
+      // Also covers accounts from before the check and hosts the app got since.
+      yield* refuseOwnHosts(hosts);
       let grant = (file.accounts[site] ?? []).find((g) => g.botThreadId === bot.threadId);
       // A login the user saved for this bot on the site, or a code of theirs typed under its grant,
       // is their go-ahead for it to use the account before it is signed in.
@@ -472,6 +497,7 @@ const make = Effect.gen(function* () {
         return yield* fail("This request no longer exists.");
       const bot = yield* bots.get(card.botThreadId);
       if (bot === undefined) return yield* fail("That bot does not exist.");
+      yield* refuseOwnHostsHere([site]);
       yield* asFailure(
         store.mutate((file) => ({
           ...file,
@@ -514,11 +540,21 @@ const make = Effect.gen(function* () {
     ),
 
     sheetOpen: Effect.fn("Accounts.sheetOpen")(function* ({ site, requestId }) {
+      yield* refuseOwnHostsHere([site]);
       const request = (yield* store.read).loginRequests.find((r) => r.id === requestId);
+      openedFrom.set(site, requestId);
       yield* asFailure(
-        vault.call("/sheet/open", { site, url: request?.url ?? sheetUrl(site, undefined) }, Ok, {
-          timeoutMs: 90_000,
-        }),
+        vault.call(
+          "/sheet/open",
+          {
+            site,
+            url: request?.url ?? sheetUrl(site, undefined),
+            // Names the server cannot learn by itself, such as those of a hub in front of it, join here.
+            refuse: yield* bots.appHosts,
+          },
+          Ok,
+          { timeoutMs: 90_000 },
+        ),
       );
     }),
     sheetFrame: Effect.fn("Accounts.sheetFrame")((site, after) =>
@@ -530,11 +566,14 @@ const make = Effect.gen(function* () {
     sheetInput: Effect.fn("Accounts.sheetInput")((site, input) =>
       asFailure(vault.call("/sheet/input", { site, input }, Ok)).pipe(Effect.asVoid),
     ),
-    sheetClose: Effect.fn("Accounts.sheetClose")(function* (site, done) {
+    sheetClose: Effect.fn("Accounts.sheetClose")(function* (site, done, requestId) {
+      const card = requestId === undefined ? openedFrom.get(site) : requestId;
       yield* asFailure(vault.call("/sheet/close", { site, done }, Ok, { timeoutMs: 60_000 }));
+      openedFrom.delete(site);
       if (!done) return;
       // A check on the bot computer's screen is passed there, not in the account's sheet.
-      const onSheet = (r: LoginRequest) => r.site === site && r.check?.browser !== "computer";
+      const onSheet = (r: LoginRequest) =>
+        r.id === card && r.site === site && r.check?.browser !== "computer";
       const answered = (yield* store.read).loginRequests.filter(onSheet);
       yield* asFailure(
         store.mutate((file) => {
@@ -555,6 +594,7 @@ const make = Effect.gen(function* () {
 
     grant: Effect.fn("Accounts.grant")(function* ({ site, botThreadId, granted, scheduledWrites }) {
       if (!(yield* bots.get(botThreadId))) return yield* fail("That bot does not exist.");
+      if (granted) yield* refuseOwnHostsHere([site]);
       yield* asFailure(
         store.mutate((file) => {
           const current = file.accounts[site]?.find((g) => g.botThreadId === botThreadId);

@@ -11,6 +11,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 import * as Config from "../config.ts";
 import * as Store from "./BotStore.ts";
@@ -617,4 +618,102 @@ it.effect("raises caps below the default once and keeps a cap the owner lowers l
       ),
     ),
   ),
+);
+
+it.effect(
+  "local sign-in closes when a bot is added or the built-in one runs, and stays closed",
+  () => {
+    const steward: BotRecord = { ...bot("Steward"), threadId: STEWARD_THREAD_ID };
+    const run = (id: ThreadId) => ({
+      id,
+      lineage: { parentThreadId: null, rootThreadId: id, relationshipToParent: null },
+    });
+    return Effect.gen(function* () {
+      const store = yield* Store.BotStore;
+      yield* store.put(steward);
+      // Ordinary threads and the untouched built-in bot leave a first run as it is.
+      yield* store.inherit(run(ThreadId.make("plain")));
+      assert.isTrue(yield* store.localSignInOpen);
+      yield* store.inherit(run(STEWARD_THREAD_ID));
+      assert.isFalse(yield* store.localSignInOpen);
+    }).pipe(
+      Effect.provide(Layer.fresh(layer)),
+      Effect.andThen(
+        Effect.gen(function* () {
+          const store = yield* Store.BotStore;
+          yield* store.put(bot("news"));
+          assert.isFalse(yield* store.localSignInOpen);
+          yield* store.remove(ThreadId.make("news"));
+          const reloaded = yield* Store.BotStore.pipe(Effect.provide(Layer.fresh(Store.layer)));
+          assert.deepEqual(yield* reloaded.list, []);
+          assert.isFalse(yield* reloaded.localSignInOpen);
+        }).pipe(Effect.provide(Layer.fresh(layer))),
+      ),
+    );
+  },
+);
+
+it.effect("an existing server with a bot or with usage starts with local sign-in closed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { stateDir } = yield* Config.ServerConfig;
+    for (const [stored, open] of [
+      [{ bots: [{ ...bot("Steward"), threadId: STEWARD_THREAD_ID }] }, true],
+      [{ bots: [bot("news")] }, false],
+      [{ bots: [], usage: { [STEWARD_THREAD_ID]: { day: "2026-12-01", turns: {} } } }, false],
+    ] as const) {
+      yield* fs.writeFileString(
+        `${stateDir}/bots.json`,
+        JSON.stringify({ owners: {}, usage: {}, messages: {}, ...stored }),
+      );
+      const store = yield* Store.BotStore.pipe(Effect.provide(Layer.fresh(Store.layer)));
+      assert.equal(yield* store.localSignInOpen, open);
+    }
+  }).pipe(Effect.provide(Layer.fresh(layer))),
+);
+
+it.effect(
+  "refuses accounts on the app, the sign-in page before it, their parents and Telegram",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* Store.BotStore;
+      yield* store.noteAppHost("bots.example.com:8443");
+      yield* store.noteAppHost("localhost:3773");
+      for (const [site, refused] of [
+        ["bots.example.com", /this app/],
+        ["bots.example.com:9000", /this app/],
+        ["example.com", /this app/],
+        ["auth.example.net", /this app/],
+        ["web.telegram.org", /Telegram/],
+        ["telegram.org", /Telegram/],
+        ["shop.example.com", undefined],
+        ["olx.ua", undefined],
+      ] as const) {
+        const refusal = yield* store.signInRefusal(site);
+        if (refused === undefined) assert.isUndefined(refusal, site);
+        else assert.match(refusal ?? "", refused, site);
+      }
+    }).pipe(
+      Effect.provide(
+        Store.layer.pipe(
+          Layer.provide(
+            Layer.effect(
+              Config.ServerConfig,
+              Effect.map(Config.ServerConfig, (config) => ({
+                ...config,
+                trustedProxyAuth: {
+                  secret: Redacted.make("s".repeat(32)),
+                  cidrs: [],
+                  userHeader: "Remote-User",
+                  allowedUsers: [],
+                  signInHost: "auth.example.net",
+                },
+              })),
+            ),
+          ),
+          Layer.provide(Config.layerTest(process.cwd(), { prefix: "bots-test-" })),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    ),
 );

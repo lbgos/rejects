@@ -3195,17 +3195,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     )
                     AND NOT (
                       item.type = 'user_message'
-                      AND (
-                        COALESCE(run.status IN ('queued', 'cancelled'), 0)
+                      -- COALESCE keeps a message with no run, where every test here is NULL.
+                      AND COALESCE(
+                        run.status = 'queued'
                         OR (
-                          run.status = 'rolled_back'
-                          AND EXISTS (
-                            SELECT 1
-                            FROM orchestration_v2_projection_run_attempts AS attempt
-                            WHERE attempt.run_id = run.run_id
-                              AND attempt.status = 'cancelled'
+                          (
+                            run.status = 'cancelled'
+                            OR (
+                              run.status = 'rolled_back'
+                              AND EXISTS (
+                                SELECT 1
+                                FROM orchestration_v2_projection_run_attempts AS attempt
+                                WHERE attempt.run_id = run.run_id
+                                  AND attempt.status = 'cancelled'
+                              )
+                            )
                           )
-                        )
+                          AND json_extract(run.payload_json, '$.startedAt') IS NULL
+                        ),
+                        0
                       )
                       AND json_extract(item.payload_json, '$.inputIntent') = 'queued_turn'
                     )
@@ -7893,7 +7901,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
           `;
 
-    // Forks do not inherit undelivered queued input, including from cancelled runs
+    // Forks do not inherit undelivered queued input, including from runs cancelled unstarted and
     // rolled back later. Checking the run first limits sparse-index seeks to those few runs.
     const selectShellRunItemCounts = (threadIds: ReadonlyArray<ThreadId>) =>
       sql<ShellRunItemCountRow>`
@@ -7905,15 +7913,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 INDEXED BY orchestration_v2_projection_runs_run_status_idx
               WHERE run.run_id = per_run.run_key
                 AND (
-                  run.status IN ('queued', 'cancelled')
+                  run.status = 'queued'
                   OR (
-                    run.status = 'rolled_back'
-                    AND EXISTS (
-                      SELECT 1
-                      FROM orchestration_v2_projection_run_attempts AS attempt
-                      WHERE attempt.run_id = run.run_id
-                        AND attempt.status = 'cancelled'
+                    (
+                      run.status = 'cancelled'
+                      OR (
+                        run.status = 'rolled_back'
+                        AND EXISTS (
+                          SELECT 1
+                          FROM orchestration_v2_projection_run_attempts AS attempt
+                          WHERE attempt.run_id = run.run_id
+                            AND attempt.status = 'cancelled'
+                        )
+                      )
                     )
+                    AND (
+                      SELECT json_extract(unstarted.payload_json, '$.startedAt')
+                      FROM orchestration_v2_projection_runs AS unstarted
+                      WHERE unstarted.run_id = run.run_id
+                    ) IS NULL
                   )
                 )
             ) THEN (
@@ -7935,7 +7953,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         SELECT counts.thread_id,
           SUM(CASE WHEN counts.run_key = '' OR r.status <> 'rolled_back'
             THEN counts.item_count - CASE
-              WHEN r.status IN ('queued', 'cancelled') THEN (
+              WHEN r.status = 'queued' OR (
+                r.status = 'cancelled' AND (
+                  SELECT json_extract(cancelled.payload_json, '$.startedAt')
+                  FROM orchestration_v2_projection_runs cancelled
+                  WHERE cancelled.run_id = counts.run_key
+                ) IS NULL
+              ) THEN (
                 SELECT COUNT(*)
                 FROM orchestration_v2_projection_turn_items held
                 INDEXED BY orchestration_v2_projection_turn_items_queued_input_idx

@@ -2,6 +2,7 @@ import { ComputerAction } from "./botComputer.ts";
 import { BotReadiness } from "./botReadiness.ts";
 import { BOT_ICON_NAMES } from "./botIcons.ts";
 import * as Schema from "effect/Schema";
+import { AiModelChoice } from "./ai.ts";
 import { MessageId, ThreadId, ProjectId } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import type { ProviderInstanceId } from "./providerInstance.ts";
@@ -127,6 +128,13 @@ export const BotInput = Schema.Struct({
   ),
 });
 export type BotInput = typeof BotInput.Type;
+/** Without `modelSelection` the bot keeps its models as they are, on its preset or its own. */
+export const BotUpdateInput = Schema.Struct({
+  ...BotInput.fields,
+  threadId: ThreadId,
+  modelSelection: Schema.optional(ModelSelection),
+});
+export type BotUpdateInput = typeof BotUpdateInput.Type;
 export const MEMORY_NOTE_MAX_LENGTH = 500;
 export const MemoryNoteText = Schema.String.check(
   Schema.isMinLength(1),
@@ -464,6 +472,10 @@ export const BotSummary = Schema.Struct({
   stopped: Schema.Boolean,
   resumesAt: Schema.NullOr(Schema.String),
   main: Schema.optional(Schema.Boolean),
+  /** Its switched-on schedules that still have a run ahead, webhooks included. */
+  schedules: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 }))),
+  /** Set while the bots switch is off. */
+  off: Schema.optional(Schema.Boolean),
 });
 export type BotSummary = typeof BotSummary.Type;
 export const BotScreen = Schema.Struct({
@@ -530,6 +542,23 @@ export const BotPreferences = Schema.Struct({
   timeZone: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
 });
 export type BotPreferences = typeof BotPreferences.Type;
+/**
+ * The hub's form of `BOTS_ENDPOINTS.setup`, on the same path. Its `choice` writes the first preset,
+ * so it needs the settings scope.
+ */
+export const BOTS_SETUP_WITH_CHOICE = {
+  payload: Schema.Struct({
+    language: Schema.Literals(["en", "uk", "ru"]),
+    experience: Schema.Literals(["new", "experienced"]),
+    choice: AiModelChoice,
+  }),
+  success: Schema.Struct({
+    threadId: ThreadId,
+    /** False: there was a main bot already, and `choice` was not used. */
+    created: Schema.Boolean,
+  }),
+  scope: AuthSettingsWriteScope,
+} as const;
 export const BOTS_ENDPOINTS = {
   list: {
     path: "/api/bots/list",
@@ -612,7 +641,7 @@ export const BOTS_ENDPOINTS = {
   },
   update: {
     path: "/api/bots/update",
-    payload: Schema.Struct({ threadId: ThreadId, ...BotInput.fields }),
+    payload: BotUpdateInput,
     success: BotRecord,
     scope: AuthOrchestrationOperateScope,
   },

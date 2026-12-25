@@ -157,3 +157,19 @@ export const wyomingReady = (
       orElse: () => Effect.fail(new WyomingError({ detail: "did not answer in time" })),
     }),
   );
+
+/** Whether something listens there; `fetch` has no connect timeout of its own, and a host that is off answers nothing. */
+export const acceptsConnections = (
+  target: { readonly host: string; readonly port: number },
+  deadlineMs: number,
+) =>
+  Effect.callback<boolean>((resume) => {
+    const socket = NodeNet.connect({ host: target.host, port: target.port });
+    const finish = (open: boolean) => {
+      socket.destroy();
+      resume(Effect.succeed(open));
+    };
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+    return Effect.sync(() => socket.destroy());
+  }).pipe(Effect.timeoutOrElse({ duration: deadlineMs, orElse: () => Effect.succeed(false) }));

@@ -1,4 +1,5 @@
 import { NodeId, RunId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -10,6 +11,7 @@ const runId = RunId.make("run:timeline-visibility");
 const nodeId = NodeId.make("node:timeline-visibility");
 const otherRunId = RunId.make("run:timeline-visibility:other");
 const otherNodeId = NodeId.make("node:timeline-visibility:other");
+const startedAt = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
 type VisibilityInput = Parameters<typeof createOrchestrationV2TurnItemVisibility>[0];
 
 const ordinaryStatuses = [
@@ -34,7 +36,7 @@ describe.each([
     expect(
       isVisible({
         item: { type: "run_interrupt_result", runId, nodeId },
-        runs: [{ id: runId, status: "running" }],
+        runs: [{ id: runId, status: "running", startedAt: null }],
         attempts: [{ runId, rootNodeId: nodeId, status: "superseded" }],
         items: [{ type: "run_interrupt_result", runId, nodeId }],
       }),
@@ -51,7 +53,7 @@ describe.each([
       expect(
         isVisible({
           item: { type: "run_interrupt_result", runId, nodeId },
-          runs: [{ id: runId, status }],
+          runs: [{ id: runId, status, startedAt: null }],
           attempts: [{ runId, rootNodeId: nodeId, status: "superseded" }],
           items: [
             { type: "run_interrupt_request", runId, nodeId },
@@ -66,7 +68,7 @@ describe.each([
     expect(
       isVisible({
         item: { type: "run_interrupt_result", runId, nodeId },
-        runs: [{ id: runId, status: "interrupted" }],
+        runs: [{ id: runId, status: "interrupted", startedAt: null }],
         attempts: [{ runId, rootNodeId: nodeId, status: "interrupted" }],
         items: [{ type: "run_interrupt_result", runId, nodeId }],
       }),
@@ -77,7 +79,7 @@ describe.each([
     expect(
       isVisible({
         item: { type: "run_interrupt_result", runId, nodeId },
-        runs: [{ id: runId, status: "interrupted" }],
+        runs: [{ id: runId, status: "interrupted", startedAt: null }],
         attempts: [
           {
             runId,
@@ -92,17 +94,20 @@ describe.each([
   });
 
   it.each([
-    ...ordinaryStatuses.map((status) => ({ status, hidden: [] })),
+    ...ordinaryStatuses.map((status) => ({ status, ran: false, hidden: [] })),
     { status: "queued", hidden: ["queued"] },
     { status: "cancelled", hidden: ["queued"] },
+    // It ran before it was cancelled, so its message reached the agent.
+    { status: "cancelled", ran: true, hidden: [] },
     {
       status: "rolled_back",
       hidden: ["queued", "start", "steer", "promoted", "legacy", "assistant", "request", "result"],
     },
   ] satisfies ReadonlyArray<{
     status: VisibilityInput["runs"][number]["status"];
+    ran?: boolean;
     hidden: string[];
-  }>)("keeps the correct transcript rows for $status runs", ({ status, hidden }) => {
+  }>)("keeps the correct transcript rows for $status runs", ({ status, ran, hidden }) => {
     const rows = [
       { id: "queued", type: "user_message", inputIntent: "queued_turn", runId, nodeId },
       { id: "start", type: "user_message", inputIntent: "turn_start", runId, nodeId },
@@ -128,7 +133,7 @@ describe.each([
       },
     ] satisfies ReadonlyArray<VisibilityInput["items"][number] & { id: string }>;
     const input = {
-      runs: [{ id: runId, status }],
+      runs: [{ id: runId, status, startedAt: ran ? startedAt : null }],
       attempts: [],
       items: rows,
     } satisfies VisibilityInput;
@@ -152,7 +157,7 @@ describe.each([
     { name: "empty history", runs: [], attempts: [] },
     {
       name: "ordinary attempts",
-      runs: [{ id: runId, status: "completed" }],
+      runs: [{ id: runId, status: "completed", startedAt: null }],
       attempts: [{ runId, rootNodeId: nodeId, status: "completed" }],
     },
   ] satisfies ReadonlyArray<Pick<VisibilityInput, "runs" | "attempts"> & { name: string }>)(
@@ -247,7 +252,7 @@ describe("indexed timeline visibility", () => {
       const queued = { type: "user_message", inputIntent: "queued_turn", runId, nodeId } as const;
       const ordinary = { type: "assistant_message", runId, nodeId } as const;
       const isVisible = createOrchestrationV2TurnItemVisibility({
-        runs: statuses.map((status) => ({ id: runId, status })),
+        runs: statuses.map((status) => ({ id: runId, status, startedAt: null })),
         attempts: [],
         items: [queued, ordinary],
       });
@@ -268,7 +273,9 @@ describe("indexed timeline visibility", () => {
     const attempts = Object.freeze([
       Object.freeze({ runId, rootNodeId: nodeId, status: "superseded" } as const),
     ]);
-    const runs = Object.freeze([Object.freeze({ id: runId, status: "running" } as const)]);
+    const runs = Object.freeze([
+      Object.freeze({ id: runId, status: "running", startedAt: null } as const),
+    ]);
     const input = Object.freeze({ runs, attempts, items });
     const before = structuredClone(input);
     const visible = items.filter(createOrchestrationV2TurnItemVisibility(input));
@@ -282,7 +289,7 @@ describe("indexed timeline visibility", () => {
       items.filter(
         createOrchestrationV2TurnItemVisibility({
           ...input,
-          runs: [{ id: runId, status: "cancelled" }],
+          runs: [{ id: runId, status: "cancelled", startedAt: null }],
         }),
       ),
     ).toEqual([]);

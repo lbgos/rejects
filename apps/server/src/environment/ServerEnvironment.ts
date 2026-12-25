@@ -10,6 +10,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -19,6 +20,8 @@ import { resolveServerInstallation } from "../cli/invocation.ts";
 import { readAgentActivityPublishingActive } from "../cloud/config.ts";
 import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
+import { AiStore } from "../ai/AiStore.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import * as ServerConfig from "../config.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -187,6 +190,8 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const botSwitch = yield* BotSwitch;
+  const aiStore = yield* Effect.serviceOption(AiStore);
   const identity = yield* ServerEnvironmentIdentity;
   const hostPlatform = yield* HostProcess.Platform;
   const hostArchitecture = yield* HostProcess.Architecture;
@@ -303,10 +308,31 @@ export const make = Effect.gen(function* () {
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
     // Publishing opt-in and relay links change at runtime; read the capability per request.
-    getDescriptor: readAgentActivityPublishingActive(secrets).pipe(
-      Effect.map((agentActivityPublishing) => ({
+    getDescriptor: Effect.all([
+      readAgentActivityPublishingActive(secrets),
+      botSwitch.inForce,
+      Option.match(aiStore, { onNone: () => Effect.undefined, onSome: ({ file }) => file }),
+    ]).pipe(
+      Effect.map(([agentActivityPublishing, { revision, enabled, changedAt }, ai]) => ({
         ...descriptor,
-        capabilities: { ...descriptor.capabilities, agentActivityPublishing },
+        capabilities: {
+          ...descriptor.capabilities,
+          agentActivityPublishing,
+          superlab: {
+            contract: 1,
+            features: [
+              "switch",
+              ...(ai === undefined ? [] : ["ai", "complete"]),
+              // True once the presets have taken over the bots, so only where they really run.
+              // Private chat's model is one of them.
+              ...(ai?.presetsImported === true ? ["presets", "private"] : []),
+            ],
+            switchRevision: revision,
+            switchEnabled: enabled,
+            switchChangedAt: changedAt,
+            ...(ai === undefined ? {} : { aiRevision: ai.revision }),
+          },
+        },
       })),
     ),
   });

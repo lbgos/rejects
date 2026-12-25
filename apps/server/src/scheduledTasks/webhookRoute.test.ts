@@ -29,6 +29,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { CLOUD_MINT_PUBLIC_KEY, RELAY_ISSUER_SECRET } from "../cloud/config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as RelayDeliveryProof from "./RelayDeliveryProof.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import { WEBHOOK_MAX_BODY_BYTES } from "./webhookRoute.ts";
 import * as WebhookRoute from "./webhookRoute.ts";
 
@@ -75,10 +76,17 @@ const handlerFor = (
     request: WebhookTriggerRequest,
   ) => Effect.Effect<WebhookTriggerResult, ScheduledTaskError>,
   secrets: ReadonlyMap<string, string> = linkedSecrets,
+  botsOn = true,
 ) =>
   HttpRouter.toWebHandler(
     HttpApiBuilder.layer(WebhookTestApi).pipe(
       Layer.provide(WebhookRoute.layer),
+      Layer.provide(
+        Layer.succeed(BotSwitch, {
+          ...BotSwitch.defaultValue(),
+          enabled: Effect.succeed(botsOn),
+        }),
+      ),
       Layer.provide(RelayDeliveryProof.layer),
       Layer.provide(Layer.mock(ScheduledTaskService)({ triggerWebhook: trigger })),
       Layer.provide(
@@ -114,6 +122,27 @@ const post = (
 ) => new Request(`http://env.local${path}`, { method: "POST", body, headers });
 
 describe("webhook route", () => {
+  it.live("answers every request with exactly bots_off while bots are off", () =>
+    Effect.gen(function* () {
+      const { handler, dispose } = handlerFor(
+        () => Effect.die("No hook may run."),
+        linkedSecrets,
+        false,
+      );
+      const body = new Uint8Array(WEBHOOK_MAX_BODY_BYTES + 1);
+      for (const request of [
+        post("/api/hooks/id/token", "{}"),
+        post("/api/hooks/id/token", body),
+        new Request("http://env.local/api/hooks/unknown/token"),
+      ]) {
+        const response = yield* Effect.promise(() => handler(request));
+        expect(response.status).toBe(403);
+        expect(yield* Effect.promise(() => response.text())).toBe('{"error":"bots_off"}');
+      }
+      yield* Effect.promise(() => dispose());
+    }),
+  );
+
   it.live("trusts the relay's delivery id and receive time only with its signed proof", () =>
     Effect.gen(function* () {
       const received: Array<WebhookTriggerRequest> = [];

@@ -25,6 +25,8 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { withOwnPassword } from "../ai/enteredKeys.ts";
+import { KeyServers } from "../ai/KeyServers.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
@@ -55,6 +57,8 @@ interface LiveEntry {
   readonly scope: Scope.Closeable;
   readonly entry: ProviderInstanceConfig;
   readonly secrets: InstanceSecrets;
+  /** Set once a key was held back from it, so entering that key again has to build it anew. */
+  readonly heldBack: { key: boolean };
 }
 
 interface RegistryState {
@@ -317,6 +321,22 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   }
 
   const childScope = yield* Scope.fork(parentScope);
+  const heldBack = { key: false };
+  const keys = yield* KeyServers;
+  const watchedKeys: typeof keys = {
+    ...keys,
+    allows: (key, server) =>
+      keys.allows(key, server).pipe(
+        Effect.tap((isAllowed) =>
+          Effect.sync(() => {
+            heldBack.key ||= !isAllowed;
+          }),
+        ),
+      ),
+  };
+  const config = yield* withOwnPassword(
+    secrets.config.length === 0 ? typedConfig : withSettingsSecrets(typedConfig, secrets.config),
+  ).pipe(Effect.provideService(KeyServers, watchedKeys));
 
   const createResult = yield* driver
     .create({
@@ -325,12 +345,13 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       accentColor: entry.accentColor,
       environment: secrets.environment,
       enabled,
-      config:
-        secrets.config.length === 0
-          ? typedConfig
-          : withSettingsSecrets(typedConfig, secrets.config),
+      config,
     })
-    .pipe(Effect.provideService(Scope.Scope, childScope), Effect.result);
+    .pipe(
+      Effect.provideService(Scope.Scope, childScope),
+      Effect.provideService(KeyServers, watchedKeys),
+      Effect.result,
+    );
   if (createResult._tag === "Failure") {
     yield* Effect.logError("Failed to create provider instance", {
       instanceId: rawInstanceId,
@@ -357,6 +378,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       scope: childScope,
       entry,
       secrets,
+      heldBack,
     },
   };
 });
@@ -674,6 +696,26 @@ export const makeProviderInstanceRegistry = Effect.fn(
       );
     }).pipe(Effect.provideContext(driverContext), Effect.forkScoped);
   }
+
+  const ties = yield* (yield* KeyServers).ties;
+  yield* Stream.fromSubscription(ties).pipe(
+    Stream.runForEach(() =>
+      semaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const waiting = [...(yield* Ref.get(entries))].filter(([, { heldBack }]) => heldBack.key);
+          if (waiting.length === 0) return;
+          yield* reconcileWithR(
+            yield* Ref.get(configMapRef),
+            new Set(waiting.map(([id]) => id)),
+            false,
+            new Map(waiting.map(([id, { secrets }]) => [id, secrets])),
+          );
+        }),
+      ),
+    ),
+    Effect.provideContext(driverContext),
+    Effect.forkScoped,
+  );
 
   const registry: ProviderInstanceRegistry["Service"] = {
     getInstance: (id) => Ref.get(entries).pipe(Effect.map((map) => map.get(id)?.instance)),

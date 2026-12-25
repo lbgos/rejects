@@ -67,6 +67,7 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import packageJson from "../../package.json" with { type: "json" };
+import { CLAUDE_KEY_VARIABLES, claudeRoute, withKeysOf } from "../ai/claudeKeys.ts";
 import * as ServerConfig from "../config.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
@@ -1630,6 +1631,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
 )(function* (input: {
   readonly deriveProviderInstanceConfigMap: typeof deriveProviderInstanceConfigMap;
   readonly serverSettings: ServerSettings.ServerSettingsService["Service"];
+  readonly fileSystem: FileSystem.FileSystem;
   readonly path: Path.Path;
   readonly rawProviderInstanceId: string;
   readonly env: Record<string, string> | undefined;
@@ -1659,6 +1661,18 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
       resolved = yield* makeClaudeEnvironment(config.value, resolved).pipe(
         Effect.provideService(Path.Path, input.path),
       );
+      const inherited: Record<string, string | undefined> = {
+        ...(yield* HostProcess.Environment),
+        ...resolved,
+      };
+      const { baseUrl } = yield* claudeRoute(config.value, inherited).pipe(
+        Effect.provideService(FileSystem.FileSystem, input.fileSystem),
+        Effect.provideService(Path.Path, input.path),
+      );
+      const kept = yield* withKeysOf(baseUrl, inherited);
+      // Empty instead of missing: the shell inherits the server's own variables too.
+      for (const name of CLAUDE_KEY_VARIABLES)
+        if (kept[name] !== inherited[name]) resolved = { ...resolved, [name]: "" };
     }
   }
 
@@ -1676,6 +1690,7 @@ export const make = Effect.fn("TerminalManager.make")(function* (
   const portDiscovery = yield* PortScanner.PortDiscovery;
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const resolveProviderInstanceEnvironment = Effect.fn(
     "terminal.resolveProviderInstanceEnvironment",
@@ -1683,6 +1698,7 @@ export const make = Effect.fn("TerminalManager.make")(function* (
     resolveProviderInstanceTerminalEnvironment({
       deriveProviderInstanceConfigMap: deriveConfigMap,
       serverSettings,
+      fileSystem,
       path,
       rawProviderInstanceId,
       env,

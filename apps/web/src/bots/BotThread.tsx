@@ -69,16 +69,19 @@ export function BotThread({ target, children }: { target: ScopedThreadRef; child
   // The elements only close over the thread; the components read live bot data themselves.
   const header = <BotHeader target={scopeThreadRef(environmentId, threadId)} />;
   const emptyState = <BotEmptyState target={scopeThreadRef(environmentId, threadId)} />;
-  const stopped = bot?.stopped ?? false;
+  const off = bot?.off ?? false;
+  const stopped = off || (bot?.stopped ?? false);
   const tokensToday = bot?.tokensToday ?? 0;
   const dailyTokenCap = bot?.dailyTokenCap ?? 0;
   const botName = bot?.name ?? "";
-  const capped = stopped && tokensToday >= dailyTokenCap;
+  const capped = !off && stopped && tokensToday >= dailyTokenCap;
   const resume = formatResume(bot?.resumesAt, capped ? t("tomorrow") : t("within the hour"));
   // The server refuses a stopped bot's turns, so send and resume are off until then.
-  const stopNotice = capped
-    ? t("Daily cap reached. Resumes {resume}.", { resume })
-    : t("Hourly message limit reached. Resumes {resume}.", { resume });
+  const stopNotice = off
+    ? t("Bots are off. Turn them on in Superlab.")
+    : capped
+      ? t("Daily cap reached. Resumes {resume}.", { resume })
+      : t("Hourly message limit reached. Resumes {resume}.", { resume });
   const sendDisabledReason = stopped ? stopNotice : null;
   // Fetched again when the bot notifies, which it does with every proposal, and after a decision.
   const [deciding, setDeciding] = useState<{ id: string; approve: boolean } | null>(null);
@@ -172,9 +175,11 @@ export function BotThread({ target, children }: { target: ScopedThreadRef; child
   const chrome = modelSelection
     ? {
         title: botName,
-        placeholder: stopped
-          ? t("Paused, resumes {resume}", { resume })
-          : t("Message {name}", { name: botName }),
+        placeholder: off
+          ? t("Bots are off")
+          : stopped
+            ? t("Paused, resumes {resume}", { resume })
+            : t("Message {name}", { name: botName }),
         header,
         banner,
         emptyState,

@@ -24,6 +24,7 @@ import { FetchHttpClient } from "effect/http";
 import * as NodeHttp from "node:http";
 import type * as NodeNet from "node:net";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import { storeAttachment } from "../bots/attachments.ts";
 import * as ServerConfig from "../config.ts";
@@ -255,7 +256,13 @@ const tap = (
 });
 
 const withTelegram = <A, E>(
-  options: { readonly paired?: boolean; readonly filesNow?: boolean },
+  options: {
+    readonly paired?: boolean;
+    readonly filesNow?: boolean;
+    /** When bots were switched back on. */
+    readonly onSince?: number;
+    readonly voice?: ReadonlyArray<object>;
+  },
   body: (input: {
     readonly telegram: Telegram.Telegram["Service"];
     readonly fake: Effect.Success<typeof fakeBotApi>;
@@ -283,13 +290,17 @@ const withTelegram = <A, E>(
         apiBase: fake.url,
         pending: {},
         outbox: [],
-        voice: [],
+        voice: options.voice ?? [],
       }),
     );
     if (paired) world.secrets.set(Telegram.TOKEN_SECRET, new TextEncoder().encode(TOKEN));
     return yield* Telegram.Telegram.pipe(
       Effect.flatMap((telegram) => body({ telegram, fake, world })),
       Effect.provide(Telegram.layer.pipe(Layer.provide(mocks(world)))),
+      Effect.provideService(BotSwitch, {
+        ...BotSwitch.defaultValue(),
+        onSince: Effect.succeed(options.onSince ?? null),
+      }),
     );
   }).pipe(
     Effect.provide(
@@ -307,6 +318,7 @@ const makeWorld = () => ({
   answer: "" as string | ReadonlyArray<string>,
   failSends: 0,
   speech: [] as Array<ReturnType<Speech.SpeechToText["Service"]["transcribe"]>>,
+  speechInputs: [] as Array<Speech.SpeechInput>,
   telegramTurns: [] as ThreadId[],
   onboarding: {} as BotStore.Onboarding,
 });
@@ -362,9 +374,17 @@ const mocks = (world: ReturnType<typeof makeWorld>) =>
       getThreadShell: () => Effect.succeed(null),
     }),
     Layer.mock(Speech.SpeechToText)({
-      transcribe: () =>
-        world.speech.shift() ??
-        Effect.fail(new Speech.SpeechError({ reason: "unavailable", detail: "Nemotron is down." })),
+      cloudHost: Effect.succeed("api.openai.com"),
+      transcribe: (input) =>
+        Effect.suspend(() => {
+          world.speechInputs.push(input);
+          return (
+            world.speech.shift() ??
+            Effect.fail(
+              new Speech.SpeechError({ reason: "unavailable", detail: "Nemotron is down." }),
+            )
+          );
+        }),
     }),
   );
 
@@ -411,6 +431,50 @@ it.live("pairs the owner by a one-time code and ignores everyone else", () =>
   ),
 );
 
+it.live("drops what arrived while bots were off and says how much", () => {
+  const waiting = {
+    chatId: OWNER,
+    messageId: 90,
+    file: `${OWNER}-90.oga`,
+    fileId: "voice",
+    mimeType: "audio/ogg",
+    at: 900_000,
+  };
+  return withTelegram({ onSince: 1_000_000, voice: [waiting] }, ({ telegram, fake, world }) =>
+    Effect.gen(function* () {
+      const sentAt = (id: number, date: number, chat = OWNER): TelegramUpdate => {
+        const update = message(id, chat, { text: `message ${id}` });
+        return { ...update, message: { ...update.message!, date } };
+      };
+      fake.updates.push(
+        sentAt(1, 900),
+        sentAt(2, 950, STRANGER),
+        tap(3, OWNER, "approve:old", 1),
+        sentAt(4, 999),
+        sentAt(5, 1_000),
+      );
+      yield* telegram.retryVoice;
+      yield* telegram.poll(0);
+      yield* telegram.retryVoice;
+      assert.deepEqual(world.speechInputs, []);
+      assert.strictEqual((yield* telegram.state).voiceQueued, 0);
+      fake.updates.push(sentAt(6, 1_010));
+      yield* telegram.poll(0);
+      assert.deepEqual(
+        world.sent.map(({ text }) => text),
+        ["message 5", "message 6"],
+      );
+      assert.deepEqual(fake.sent(), [
+        {
+          method: "sendMessage",
+          chat_id: OWNER,
+          text: "Bots were off. Messages not passed on: 3. Send again what still matters.",
+        },
+      ]);
+    }),
+  );
+});
+
 it.live("brings the owner's files into the main bot and queues voice while speech is down", () =>
   withTelegram({}, ({ telegram, fake, world }) =>
     Effect.gen(function* () {
@@ -428,10 +492,18 @@ it.live("brings the owner's files into the main bot and queues voice while speec
       );
       yield* telegram.poll(0);
       assert.strictEqual((yield* telegram.state).voiceQueued, 1);
+      // The queued audio stays with Telegram, never on this server's disk.
+      const fs = yield* FileSystem.FileSystem;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      assert.isFalse(yield* fs.exists(`${stateDir}/telegram-voice`));
 
       world.speech.push(Effect.succeed({ text: "Привет", backend: "nemotron" }));
       yield* telegram.retryVoice;
 
+      assert.deepEqual(
+        world.speechInputs.map(({ projectId }) => projectId),
+        [ProjectId.make("bots"), ProjectId.make("bots")],
+      );
       assert.strictEqual((yield* telegram.state).voiceQueued, 0);
       assert.deepEqual(
         world.sent.map(({ messageId, text, attachments }) => ({

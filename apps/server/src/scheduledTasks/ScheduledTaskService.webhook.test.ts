@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import {
+  SCHEDULED_TASK_MISSED_WHILE_OFF,
   type ManagedPolicyDocument,
   ScheduledTaskUpsertInput,
   ScheduledTaskWebhookDeliveryId,
@@ -23,6 +24,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
+import { BotsOffError, BotSwitch, type BotSwitchShape } from "../bots/BotSwitch.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -176,6 +178,7 @@ const withService = <A, E>(
     readonly sql?: SqlClient.SqlClient;
     readonly workers?: Map<string, Effect.Effect<void>>;
     readonly policy?: ManagedPolicyDocument;
+    readonly botSwitch?: BotSwitchShape;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -264,6 +267,7 @@ const withService = <A, E>(
       Effect.provide(
         Layer.fresh(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))),
       ),
+      Effect.provideService(BotSwitch, options.botSwitch ?? BotSwitch.defaultValue()),
     );
   }).pipe(
     Effect.provide(
@@ -1798,6 +1802,101 @@ it.effect(
     );
   },
 );
+
+it.effect("counts each thread's switched-on tasks that still have a run ahead", () =>
+  withService(({ service, sql }) =>
+    Effect.gen(function* () {
+      const save = (id: string, threadId: string, overrides: object) =>
+        webhookTaskInput({ id, ...overrides }).pipe(
+          Effect.flatMap(service.upsert),
+          Effect.andThen(
+            sql`UPDATE scheduled_tasks SET thread_id = ${threadId} WHERE task_id = ${id}`,
+          ),
+        );
+      const interval = { type: "interval", everyMs: 60_000 };
+      yield* save("hook", "bot-1", {});
+      yield* save("interval", "bot-1", { schedule: interval });
+      yield* save("paused", "bot-1", { schedule: interval, enabled: false });
+      yield* save("spent", "bot-1", { schedule: interval });
+      yield* sql`UPDATE scheduled_tasks SET next_run_at = NULL WHERE task_id = 'spent'`;
+      yield* save("other", "bot-2", { schedule: interval });
+      assert.deepEqual([...(yield* service.countByThread)].toSorted(), [
+        ["bot-1", 2],
+        ["bot-2", 1],
+      ]);
+    }).pipe(Effect.orDie),
+  ),
+);
+
+it.effect("starts nothing while bots are off, and catches nothing up once they are back on", () => {
+  const workers = new Map<string, Effect.Effect<void>>();
+  let enabled = true;
+  let onSince: number | null = null;
+  const hold: BotSwitchShape["hold"] = <A, E, R>(start: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      if (!enabled) return yield* new BotsOffError();
+      return yield* start;
+    });
+  return withService(
+    ({ service, launches, sql }) =>
+      Effect.gen(function* () {
+        const start = yield* DateTime.now;
+        const { task: hook } = yield* service.upsert(
+          yield* webhookTaskInput({
+            schedule: {
+              type: "webhook",
+              dedupe: { coalesceKey: "{{body}}", coalesceWindowSeconds: 10 },
+            },
+          }),
+        );
+        const schedule = (id: string, schedule: object) =>
+          webhookTaskInput({ id, prompt: id, schedule }).pipe(Effect.flatMap(service.upsert));
+        yield* schedule("task:interval", { type: "interval", everyMs: 60_000 });
+        const { task: once } = yield* schedule("task:once", {
+          type: "once",
+          runAt: DateTime.formatIso(DateTime.add(start, { minutes: 1 })),
+        });
+        yield* service.triggerWebhook(requestFor(hook));
+
+        enabled = false;
+        yield* TestClock.adjust("90 seconds");
+        yield* workers.get("scheduled-tasks")!;
+        yield* workers.get("webhook-coalescing")!;
+        const refused = yield* Effect.flip(service.runNow({ id: once.id }));
+        assert.equal(refused.message, "Bots are off.");
+        assert.equal(yield* Queue.size(launches), 0);
+
+        enabled = true;
+        onSince = DateTime.toEpochMillis(yield* DateTime.now);
+        yield* workers.get("scheduled-tasks")!;
+        yield* drainPendingDispatch(workers);
+        assert.equal(yield* Queue.size(launches), 0);
+        assert.equal((yield* sql`SELECT 1 FROM scheduled_task_webhook_pending`).length, 0);
+        const { tasks } = yield* service.list();
+        const missed = tasks.find((task) => task.id === once.id)!;
+        assert.deepEqual(
+          [missed.nextRunAt, missed.lastRunStatus, missed.lastRunError],
+          [null, "failed", SCHEDULED_TASK_MISSED_WHILE_OFF],
+        );
+        const interval = tasks.find((task) => task.id === "task:interval")!;
+        assert.equal(interval.lastRunStatus, "never");
+
+        yield* TestClock.adjust("60 seconds");
+        yield* workers.get("scheduled-tasks")!;
+        assert.equal((yield* Queue.take(launches)).initialMessage?.text, "task:interval");
+        assert.equal(yield* Queue.size(launches), 0);
+      }),
+    {
+      workers,
+      botSwitch: {
+        ...BotSwitch.defaultValue(),
+        enabled: Effect.sync(() => enabled),
+        onSince: Effect.sync(() => onSince),
+        hold,
+      },
+    },
+  );
+});
 
 it.effect("dispatches an overdue window exactly once after its deadline passed while stopped", () =>
   Effect.gen(function* () {

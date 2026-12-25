@@ -21,7 +21,7 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
-import type * as NodeNet from "node:net";
+import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as Config from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -30,6 +30,7 @@ import * as ModelProxy from "./BotModelProxy.ts";
 import * as Sandbox from "./BotSandbox.ts";
 import { BotStore } from "./BotStore.ts";
 import { makeLocal } from "./LocalComputer.ts";
+import { FILTER_PROBE } from "./sandbox.ts";
 
 /** Hosts without working user namespaces (some CI kernels) skip the tests that need bwrap. */
 const bwrapWorks =
@@ -76,6 +77,7 @@ const withServer = <A, E>(
     readonly networkSetUp?: boolean;
     /** PATH holds only a `bwrap` that exits 0, so the sandbox counts as present. */
     readonly fakeBwrap?: boolean;
+    readonly architecture?: NodeJS.Architecture;
   },
   body: (server: {
     readonly home: string;
@@ -137,7 +139,9 @@ const withServer = <A, E>(
               stdout: "",
               stderr: "",
               code: ChildProcessSpawner.ExitCode(
-                input.args.at(-1) === "true" ? 0 : (probes.shift() ?? 1),
+                ["true", FILTER_PROBE].includes(input.args.at(-1) ?? "")
+                  ? 0
+                  : (probes.shift() ?? 1),
               ),
               timedOut: false,
               stdoutTruncated: false,
@@ -155,9 +159,15 @@ const withServer = <A, E>(
           owner: (id) => Effect.succeed(owners.get(id)),
           mainBot: Effect.succeed(ThreadId.make("vocab")),
           list: Effect.succeed([]),
+          closeLocalSignIn: Effect.void,
         }),
       ),
       Layer.provide(Layer.succeed(HostProcess.Environment, env)),
+      Layer.provide(
+        options.architecture === undefined
+          ? Layer.empty
+          : Layer.succeed(HostProcess.Architecture, options.architecture),
+      ),
       Layer.provide(Config.layerTest(process.cwd(), home)),
       Layer.provide(
         Layer.effect(
@@ -203,6 +213,76 @@ const run = (command: Sandbox.SandboxCommand, env: NodeJS.ProcessEnv, script: st
   });
 
 describe("bot sandbox", () => {
+  it.effect.skipIf(!bwrapWorks || process.getuid?.() !== 0)(
+    "hides the server's own secret files under /etc from every sandbox",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync("/etc/t3-sandbox-test-")),
+          (path) => Effect.sync(() => NodeFS.rmSync(path, { recursive: true })),
+        );
+        const secret = NodePath.join(dir, "proxy-secret");
+        const link = NodePath.join(dir, "link");
+        const key = NodePath.join(dir, "stt-key");
+        const plain = NodePath.join(dir, "plain");
+        for (const file of [secret, key, plain]) NodeFS.writeFileSync(file, `text of ${file}`);
+        NodeFS.symlinkSync(secret, link);
+        yield* withServer(
+          { env: { T3CODE_TRUSTED_PROXY_SECRET_FILE: link } },
+          Effect.fnUntraced(function* ({ home, env }) {
+            NodeFS.writeFileSync(
+              NodePath.join(home, "userdata", "voice.json"),
+              JSON.stringify({ nemotron: { identityFile: key } }),
+            );
+            const sandbox = yield* Sandbox.BotSandbox;
+            const work = NodePath.join(home, "media");
+            NodeFS.mkdirSync(work);
+            const script = `cat ${secret} ${link} ${key} 2>/dev/null; cat ${plain}`;
+            for (const command of [
+              yield* launch("news", env),
+              yield* sandbox.shell("news"),
+              yield* sandbox.media(work, []),
+            ]) {
+              if (typeof command === "string") return assert.fail(command);
+              const sh = command.args.at(-1) === "--" ? ["/bin/sh"] : [];
+              const result = run({ ...command, args: [...command.args, ...sh] }, env, script);
+              assert.equal(result.stdout, `text of ${plain}`, result.stderr);
+            }
+            const browser = yield* sandbox.browser("news", "/bin/sh");
+            if (typeof browser === "string") return assert.fail(browser);
+            const shown = run({ command: browser.executable, args: [] }, env, script);
+            assert.equal(shown.stdout, `text of ${plain}`, shown.stderr);
+          }),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("finds a bot's own files for the server, and nothing a planted link points at", () =>
+    withServer(
+      { fakeBwrap: true },
+      Effect.fnUntraced(function* ({ home }) {
+        const sandbox = yield* Sandbox.BotSandbox;
+        const bots = NodePath.join(home, "userdata", "bots");
+        const own = NodePath.join(bots, "news");
+        NodeFS.mkdirSync(own, { recursive: true });
+        NodeFS.mkdirSync(NodePath.join(bots, "vocab"));
+        NodeFS.writeFileSync(NodePath.join(own, "page.html"), "<html>");
+        NodeFS.writeFileSync(NodePath.join(bots, "vocab", "page.html"), "<html>");
+        NodeFS.symlinkSync(NodePath.join(bots, "vocab"), NodePath.join(own, "link"));
+        const page = NodePath.join(own, "page.html");
+        assert.equal(yield* sandbox.ownFile("news", NodePath.join(bots, "page.html")), page);
+        assert.equal(yield* sandbox.ownFile("news", page), page);
+        for (const path of [
+          NodePath.join(bots, "link", "page.html"),
+          NodePath.join(bots, "vocab", "page.html"),
+          "/etc/hostname",
+        ])
+          assert.isUndefined(yield* sandbox.ownFile("news", path), path);
+        assert.isUndefined(yield* sandbox.ownFile("stranger", page));
+      }),
+    ),
+  );
+
   it.live.skipIf(!bwrapWorks)(
     "a bot reaches its own workspace and shared config, never other bots, the vault or server state",
     () =>
@@ -670,6 +750,132 @@ describe("bot sandbox", () => {
       ),
   );
 
+  it.live.skipIf(!bwrapWorks)("no sandbox reaches past the network rule", () =>
+    withServer({}, ({ home, env }) =>
+      Effect.gen(function* () {
+        const sandbox = yield* Sandbox.BotSandbox;
+        const architecture = yield* HostProcess.Architecture;
+        const name = `t3-sandbox-test-${process.pid}`;
+        yield* Effect.acquireRelease(
+          Effect.callback<NodeNet.Server>((resume) => {
+            const server = NodeNet.createServer((socket) => socket.end());
+            server.listen(`\0${name}`, () => resume(Effect.succeed(server)));
+          }),
+          (server) =>
+            Effect.callback<void>((resume) => void server.close(() => resume(Effect.void))),
+        );
+        const script = NodePath.join(home, "attempts.pl");
+        // Call numbers of x86-64 and arm64; what goes through prints "open".
+        NodeFS.writeFileSync(
+          script,
+          `use Socket; use Errno; my ($u, $l) = ();
+           sub try_it { my ($what, $done) = @_; print "$what: ", ($done ? "open" : $!{EPERM} ? "refused" : $!{ENOSYS} ? "unknown" : "$!"), "\\n"; }
+           try_it("abstract socket", socket($u, AF_UNIX, SOCK_STREAM, 0) && connect($u, pack("Sa*", AF_UNIX, "\\0$ARGV[0]")));
+           try_it("datagram pair", socketpair(my $f, my $g, AF_UNIX, SOCK_DGRAM, 0));
+           socket($l, AF_INET, SOCK_STREAM, 0); bind($l, sockaddr_in(0, INADDR_LOOPBACK));
+           try_it("listen", listen($l, 1));
+           socket(my $c, AF_INET, SOCK_STREAM, 0);
+           print "caller: ", (connect($c, getsockname($l)) ? "open" : "no answer"), "\\n";
+           try_it("netlink $_", socket(my $n, 16, 3, $_)) for 0, 2, 4, 16;
+           try_it("vsock", socket(my $v, 40, 1, 0));
+           my $arm = $ARGV[1] eq "arm64"; my $params = "\\0" x 120;
+           try_it("keyring", 0 <= syscall($arm ? 219 : 250, 0, -3, 0));
+           try_it("io_uring", 0 <= syscall(425, 8, $params));
+           try_it("clone3", 0 <= syscall(435, $params, 0));
+           try_it("user namespace", 0 <= syscall($arm ? 97 : 272, 0x10000000));
+           try_it("pair", socketpair(my $d, my $e, AF_UNIX, SOCK_STREAM, 0));`,
+        );
+        const attempt = (command: Sandbox.SandboxCommand, before: ReadonlyArray<string>) => {
+          const result = NodeChildProcess.spawnSync(
+            command.command,
+            [...command.args, ...before, "-", name, architecture],
+            { env, encoding: "utf8", input: NodeFS.readFileSync(script) },
+          );
+          return result.stdout + result.stderr;
+        };
+        const work = NodePath.join(home, "media");
+        NodeFS.mkdirSync(work);
+        const refused = [
+          "abstract socket: refused",
+          "datagram pair: refused",
+          "listen: refused",
+          "caller: no answer",
+          "netlink 0: open",
+          "netlink 2: refused",
+          "netlink 4: refused",
+          "netlink 16: refused",
+          "vsock: refused",
+          "keyring: refused",
+          "io_uring: refused",
+          "clone3: unknown",
+          "user namespace: refused",
+          "pair: open",
+          "",
+        ];
+        const shell = yield* sandbox.shell("news");
+        const media = yield* sandbox.media(work, []);
+        const provider = yield* sandbox.provider("news", "perl", env, []);
+        if (typeof shell === "string" || typeof media === "string" || provider === undefined)
+          return assert.fail(`${JSON.stringify(shell)} ${JSON.stringify(media)}`);
+        assert.deepEqual(attempt(shell, ["perl"]).split("\n"), refused);
+        assert.deepEqual(attempt(media, ["perl"]).split("\n"), refused);
+        assert.deepEqual(attempt(provider, []).split("\n"), refused);
+        const browser = yield* sandbox.browser("news", "perl");
+        if (typeof browser === "string") return assert.fail(browser);
+        // Chromium's profile lock is a Unix socket it listens on.
+        assert.deepEqual(
+          attempt({ command: browser.executable, args: [] }, []).split("\n"),
+          refused.map((line) =>
+            /^(abstract socket|listen|caller)/.test(line)
+              ? line.replace(/refused|no answer/, "open")
+              : line,
+          ),
+        );
+      }),
+    ),
+  );
+
+  it.live.skipIf(!bwrapWorks)("runs nothing once the filter is gone or is not a filter", () =>
+    withServer({}, ({ home }) =>
+      Effect.gen(function* () {
+        const sandbox = yield* Sandbox.BotSandbox;
+        const shell = yield* sandbox.shell("news");
+        if (typeof shell === "string") return assert.fail(shell);
+        const file = NodePath.join(home, "userdata", "bot-sandbox-filter.bot");
+        const attempt = () => {
+          const command = { ...shell, args: [...shell.args, "/bin/sh"] };
+          const result = run(command, {}, "echo ran");
+          assert.notInclude(result.stdout, "ran");
+          assert.notStrictEqual(result.status, 0);
+          return result.stderr;
+        };
+        const whole = NodeFS.readFileSync(file);
+        for (const bytes of [Buffer.alloc(0), whole.subarray(0, 8 * 15), whole.subarray(0, 100)]) {
+          NodeFS.writeFileSync(file, bytes);
+          assert.match(attempt(), /bwrap: /);
+        }
+        NodeFS.rmSync(file);
+        assert.match(attempt(), /bot sandbox: could not read/);
+      }),
+    ),
+  );
+
+  it.live("says why bots do not run on a machine the filter does not load on", () =>
+    withServer({ fakeBwrap: true, architecture: "riscv64" }, ({ env }) =>
+      Effect.gen(function* () {
+        const sandbox = yield* Sandbox.BotSandbox;
+        assert.match(
+          (yield* sandbox.unavailable) ?? "",
+          /cannot be loaded \(no filter for riscv64\)/,
+        );
+        assert.strictEqual((yield* sandbox.state).kind, "broken");
+        const refused = run(yield* launch("news", env), env, "echo ran");
+        assert.strictEqual(refused.status, 126);
+        assert.notInclude(refused.stdout, "ran");
+      }),
+    ),
+  );
+
   it.live.skipIf(!bwrapWorks || !unshareWorks || ownCgroup === undefined)(
     "a bot cannot move itself into another bot's cgroup to take its network grants",
     () =>
@@ -683,15 +889,15 @@ describe("bot sandbox", () => {
             const shell = yield* sandbox.shell("news");
             assert.isObject(shell, String(shell));
             const command = shell as Sandbox.SandboxCommand;
-            // A nested user and cgroup namespace may mount cgroup2; it shows only what is below
-            // the cgroup the bot started in.
+            // Root in the sandbox may mount cgroup2; it shows only what is below the cgroup the
+            // bot started in. Other users would need a user namespace, which the filter refuses.
             const escape = NodeChildProcess.spawnSync(
               command.command,
               [
                 ...command.args,
                 "/bin/sh",
                 "-c",
-                `unshare -Urm -C sh -c 'mkdir -p /tmp/cg && mount -t cgroup2 none /tmp/cg && echo mounted || exit 3
+                `unshare -m -C sh -c 'mkdir -p /tmp/cg && mount -t cgroup2 none /tmp/cg && echo mounted || exit 3
                  for procs in /tmp/cg/*/cgroup.procs; do echo $$ > "$procs" 2>/dev/null && echo "moved $procs"; done
                  cat /proc/self/cgroup'`,
               ],
@@ -819,6 +1025,7 @@ describe("bot sandbox", () => {
           wrap: ({ command, args }) =>
             Effect.sync(() => {
               seen.push(command);
+              if (command === "/bin/sh") assert.include(args, NodePath.join(env.PATH!, "bwrap"));
               return { command, args };
             }),
           oomKilled: () => Effect.succeed(false),
@@ -856,8 +1063,8 @@ describe("bot sandbox", () => {
             ),
           ),
         );
-        const bwrap = NodePath.join(env.PATH!, "bwrap");
-        assert.deepEqual(seen, [bwrap, bwrap, "claude", "bash"]);
+        // The filter's file is opened by a shell, which then becomes bwrap.
+        assert.deepEqual(seen, ["/bin/sh", "/bin/sh", "claude", "bash"]);
       }),
     ),
   );

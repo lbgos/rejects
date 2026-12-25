@@ -15,6 +15,8 @@ import {
   providerDirs,
   sandboxAbsence,
   sandboxedDriverReason,
+  secretPathsIn,
+  secretPathsInEnv,
 } from "./sandbox.ts";
 import { buildBotProviderEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 
@@ -116,6 +118,66 @@ describe("bwrapArgs", () => {
     });
     expect(mounts(args)).toContain("--ro-bind-try /sys /sys");
     expect(args.slice(-2)).toEqual(["--chdir", "/state/sandbox/news/browser"]);
+  });
+});
+
+describe("hidden paths", () => {
+  const layout = {
+    home: "/opt/app/home",
+    homeSource: "/opt/app/state/sandbox/news/home",
+    workspace: { target: "/opt/app/state/bots", source: "/opt/app/state/bots/news" },
+    binds: [],
+    readOnly: ["/srv/cli/node_modules"],
+  };
+  it("covers a known secret wherever a mount shows it, after every other mount", () => {
+    const args = mounts(
+      bwrapArgs({
+        ...layout,
+        hidden: {
+          directories: ["/opt/app/state"],
+          files: ["/etc/proxy/secret", "/srv/cli/node_modules/key", "/opt/app/state/x", "/run/key"],
+        },
+      }),
+    );
+    expect(args.slice(-2)).toEqual([
+      "--ro-bind /dev/null /etc/proxy/secret",
+      "--ro-bind /dev/null /srv/cli/node_modules/key",
+    ]);
+    // The bot's own folders are mounted back over the hidden state directory.
+    expect(args.indexOf("--tmpfs /opt/app/state")).toBeGreaterThan(
+      args.indexOf("--ro-bind-try /opt /opt"),
+    );
+    expect(args.indexOf("--tmpfs /opt/app/state")).toBeLessThan(
+      args.indexOf("--bind /opt/app/state/bots/news /opt/app/state/bots"),
+    );
+    // No other mount hides the bot's own files under the same path.
+    expect(args.join("\n")).not.toContain("/run/key");
+  });
+
+  it("finds key files and provider homes in the environment and in any settings shape", () => {
+    expect(
+      secretPathsInEnv({
+        T3CODE_TRUSTED_PROXY_SECRET_FILE: "/etc/proxy/secret",
+        GOOGLE_APPLICATION_CREDENTIALS: "/opt/gcp.json",
+        CODEX_HOME: "/opt/codex",
+        LANG: "C.UTF-8",
+      }),
+    ).toEqual({ files: ["/etc/proxy/secret", "/opt/gcp.json"], homes: ["/opt/codex"] });
+    expect(
+      secretPathsIn({
+        nemotron: { host: "stt", identityFile: "/etc/keys/stt" },
+        readKey: "/etc/keys/lab-ro",
+        providerInstances: {
+          work: {
+            config: { homePath: "/opt/claude-work" },
+            environment: [{ name: "AWS_SHARED_CREDENTIALS_FILE", value: "/etc/aws" }],
+          },
+        },
+      }),
+    ).toEqual({
+      files: ["/etc/keys/lab-ro", "/etc/keys/stt", "/etc/aws"],
+      homes: ["/opt/claude-work"],
+    });
   });
 });
 

@@ -516,6 +516,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
 
+    it.effect("keeps agents and linked servers out of every route but /mcp", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        for (const peerLink of [false, true]) {
+          const { token } = yield* serverAuth.issueMcpClientSession({
+            label: "agent",
+            access: "full-access",
+            peerLink,
+            client: requestMetadata,
+          });
+          const refused = yield* Effect.flip(
+            serverAuth.authenticateHttpRequest(makeBearerRequest(token)),
+          );
+          expect(refused._tag).toBe("ServerAuthInvalidCredentialError");
+        }
+      }).pipe(Effect.provide(layerEnvironmentAuth())),
+    );
+
     it.effect("narrows seeded desktop grants to the requested scopes", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -784,6 +802,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         user: "owner",
         cidrs: ["192.0.2.5/32"],
         rejected: true,
+      },
+      {
+        name: "loopback with the secret and no CIDR list",
+        peer: "::ffff:127.0.0.1",
+        secret: PROXY_SECRET,
+        user: "owner",
+        rejected: true,
+      },
+      {
+        name: "a proxy on this machine that the CIDR list names",
+        peer: "127.0.0.1",
+        secret: PROXY_SECRET,
+        user: "owner",
+        cidrs: ["127.0.0.1/32"],
       },
       {
         name: "the proxy with its secret on an Expect: 100-continue request",

@@ -52,6 +52,7 @@ import {
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
 } from "./Drivers/ClaudeHome.ts";
+import { makeClaudeKeyCheck } from "../ai/claudeKeys.ts";
 import {
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
@@ -482,6 +483,7 @@ const probeClaudeCapabilities = (
   });
   return Effect.gen(function* () {
     const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
+    yield* yield* makeClaudeKeyCheck(claudeSettings, claudeEnvironment);
     const executablePath = yield* resolveClaudeSdkExecutablePath(
       claudeSettings.binaryPath,
       claudeEnvironment,
@@ -793,12 +795,14 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       probe: {
         installed: true,
         version: parsedVersion,
-        status: "warning",
+        status: probeFailure?._tag === "ClaudeKeyHeldBackError" ? "error" : "warning",
         auth: { status: "unknown" },
         message: probeFailure
-          ? Cause.isTimeoutError(probeFailure)
-            ? `Timed out after ${resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, resolvedEnvironment) / 1_000}s while checking Claude account status.`
-            : "Claude Agent CLI failed while checking account status."
+          ? probeFailure._tag === "ClaudeKeyHeldBackError"
+            ? probeFailure.message
+            : Cause.isTimeoutError(probeFailure)
+              ? `Timed out after ${resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, resolvedEnvironment) / 1_000}s while checking Claude account status.`
+              : "Claude Agent CLI failed while checking account status."
           : "Could not verify Claude authentication status from initialization result.",
       },
     });

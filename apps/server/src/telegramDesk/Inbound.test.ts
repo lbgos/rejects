@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import { AiPresets } from "../ai/AiPresets.ts";
 import * as Memory from "../bots/BotMemoryStore.ts";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
@@ -143,6 +144,7 @@ it.effect(
         ,
         "Добрий день! До 18:00.",
       ];
+      const models = new Set<string>();
       const inbound = yield* Inbound.Inbound.pipe(
         Effect.provide(
           Inbound.layer.pipe(
@@ -159,6 +161,11 @@ it.effect(
                 }),
                 Layer.mock(Notifications.BotNotifications)({}),
                 Layer.mock(Threads.ThreadManagementService)({}),
+                Layer.succeed(AiPresets, {
+                  ...AiPresets.defaultValue(),
+                  chosenFor: (job) =>
+                    Effect.succeed({ selection: { instanceId: "workshop", model: job } } as never),
+                }),
                 Layer.mock(SystemOne.SystemOne)({
                   mode: Effect.succeed("off"),
                   // The gate finds the plain message chatter between parents.
@@ -178,16 +185,18 @@ it.effect(
                     }) as never,
                 }),
                 Layer.mock(TextGeneration.TextGeneration)({
-                  generateStructured: (input) =>
+                  generateStructured: (input) => {
+                    models.add(input.modelSelection.model);
                     // oxlint-disable-next-line t3code/no-inline-schema-compile -- the mock decodes with the schema each call passes
-                    Schema.decodeEffect(input.outputSchema)({
+                    return Schema.decodeEffect(input.outputSchema)({
                       topic: "schedule",
                       needsReply: true,
                       reply: replies.shift() ?? "",
                       why: "Hours note",
                       basis: ["n1"],
                       records: [],
-                    }).pipe(Effect.orDie),
+                    }).pipe(Effect.orDie);
+                  },
                 }),
                 Layer.mock(Replies)({
                   create: (reply) =>
@@ -257,6 +266,7 @@ it.effect(
       assert.notMatch((yield* Ref.get(cards))[1]!.why, /pay\.example/);
       yield* burst(4, "@sadok а в п'ятницю до котрої?", true, "У п'ятницю до 17:00");
       assert.strictEqual((yield* Ref.get(cards)).length, 2);
+      assert.deepStrictEqual([...models], ["sorting"]);
     }).pipe(
       Effect.provide(
         Records.layer.pipe(

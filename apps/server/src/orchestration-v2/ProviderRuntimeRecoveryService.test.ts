@@ -24,6 +24,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { BotSwitch } from "../bots/BotSwitch.ts";
 
 it.effect("expires orphaned runtime requests before command readiness", () => {
   const threadId = ThreadId.make("thread_recovery_requests");
@@ -497,6 +498,120 @@ it.effect("recovery closes a secret card's form but leaves a link card open", ()
     assert.equal(
       cards.some((card) => card.type === "link_request"),
       false,
+    );
+  }).pipe(Effect.provide(layer));
+});
+
+// A bot's own chat has nobody to send what waits there, so only other holds stay.
+it.effect.each([true, false])("after a restart, a bot's own chat (%s) is left ready", (isBot) => {
+  const threadId = ThreadId.make("thread_bot_chat_restart");
+  let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+    null;
+  // The first was starting, the second waited behind it, the third the switch already held.
+  const keys = ["sent", "waiting", "held"] as const;
+  const runs = keys.map((key, index) => ({
+    id: RunId.make(`run_${key}`),
+    ordinal: index + 1,
+    status: key === "sent" ? "starting" : "queued",
+    ...(key === "held" ? { queueHeld: true } : {}),
+    startedAt: null,
+    activeAttemptId: RunAttemptId.make(`attempt_${key}`),
+    rootNodeId: NodeId.make(`node_${key}`),
+    providerThreadId: ProviderThreadId.make("provider_thread_bot_chat"),
+    userMessageId: MessageId.make(`message_${key}`),
+    providerInstanceId: ProviderInstanceId.make("codex"),
+  }));
+  const projection = {
+    thread: { id: threadId },
+    runtimeRequests: [],
+    providerSessions: [],
+    providerThreads: [],
+    providerTurns: [],
+    runs,
+    attempts: [],
+    nodes: [],
+    subagents: [],
+    messages: keys.map((key) => ({
+      id: MessageId.make(`message_${key}`),
+      createdBy: "user",
+      creationSource: "web",
+      text: key,
+      attachments: [],
+    })),
+    turnItems: [
+      {
+        id: TurnItemId.make("item_sent"),
+        type: "user_message",
+        runId: RunId.make("run_sent"),
+        messageId: MessageId.make("message_sent"),
+        inputIntent: "turn_start",
+        status: "completed",
+      },
+    ],
+  } as unknown as OrchestrationV2ThreadProjection;
+  const layer = ProviderRuntimeRecovery.layer.pipe(
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(BotSwitch)({ resumesAfterRestart: () => Effect.succeed(isBot) }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getRecoveryThreadIds: () => Effect.succeed([threadId]),
+          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getMessagesById: (_threadId, messageIds) =>
+            Effect.succeed(
+              new Map(
+                projection.messages
+                  .filter((message) => messageIds.includes(message.id))
+                  .map((message) => [message.id, message]),
+              ),
+            ),
+          getThreadRecords: () => Effect.succeed(projection),
+        }),
+        Layer.mock(EventSink.EventSinkV2)({
+          commitCommand: (input) => {
+            committedInput = input;
+            return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+          },
+        }),
+        IdAllocator.layer,
+        Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+          runRecoveryOnce: Effect.succeed(false),
+        }),
+        Layer.mock(EffectOutbox.EffectOutboxV2)({
+          reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+        }),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+    const events = committedInput?.events ?? [];
+    assert.deepEqual(
+      events.flatMap((event) =>
+        event.type === "run.updated"
+          ? [[String(event.payload.userMessageId), event.payload.status, event.payload.queueHeld]]
+          : [],
+      ),
+      [
+        ["message_sent", "queued", !isBot],
+        ["message_waiting", "queued", !isBot],
+        ["message_held", "queued", true],
+      ],
+    );
+    // What the chat shows: a row that is not waiting input is visible from the start.
+    assert.deepEqual(
+      events.flatMap((event) =>
+        event.type === "turn-item.updated" && event.payload.type === "user_message"
+          ? [[event.payload.messageId, event.payload.inputIntent, event.payload.status]]
+          : [],
+      ),
+      isBot
+        ? [
+            ["message_sent", "turn_start", "completed"],
+            ["message_waiting", "turn_start", "completed"],
+          ]
+        : [["message_sent", "queued_turn", "pending"]],
     );
   }).pipe(Effect.provide(layer));
 });

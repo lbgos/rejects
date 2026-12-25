@@ -81,6 +81,19 @@ export const enterCgroup = (
     ? { command, args }
     : { command: "/bin/sh", args: ["-c", ENTER_SCRIPT, "bot-sandbox", procs, command, ...args] };
 
+// Runs nothing without the filter's file; bwrap itself refuses one the kernel does not take.
+const FILTER_SCRIPT =
+  '[ -r "$1" ] || { echo "bot sandbox: could not read $1" >&2; exit 126; }; exec 9<"$1"; shift; exec "$@"';
+
+/** `command` is bwrap; it closes the filter's descriptor before the sandboxed command starts. */
+export const withFilter = (filter: string, bwrap: string, args: ReadonlyArray<string>) => ({
+  command: "/bin/sh",
+  args: ["-c", FILTER_SCRIPT, "bot-sandbox", filter, bwrap, "--seccomp", "9", ...args],
+});
+
+/** Exits 0 when it may not listen. Only our filter refuses that; a container has a filter of its own. */
+export const FILTER_PROBE = `const s=require("node:net").createServer();s.on("error",(e)=>process.exit(e.code==="EPERM"?0:1));s.listen(0,"127.0.0.1",()=>process.exit(1));`;
+
 export const LOOPBACK_PROBE = `const s=require("node:net").connect(Number(process.argv[1]),"127.0.0.1");s.on("connect",()=>process.exit(0));s.on("error",()=>process.exit(1));setTimeout(()=>process.exit(1),3000);`;
 
 export const netRuleMissingReason = (detail: string) =>
@@ -103,9 +116,94 @@ export interface SandboxLayout {
   readonly files?: ReadonlyArray<{ readonly source: string; readonly target: string }>;
   readonly system?: ReadonlyArray<string>;
   readonly ssh?: string | undefined;
+  /** Real paths no sandbox shows, though a directory mounted above may hold them. */
+  readonly hidden?: HiddenPaths | undefined;
   /** Environment explicitly passed after bwrap clears the host environment. */
   readonly environment?: Readonly<Record<string, string>> | undefined;
 }
+
+export interface HiddenPaths {
+  readonly directories: ReadonlyArray<string>;
+  readonly files: ReadonlyArray<string>;
+}
+
+const SECRET_VARIABLE = /secret|token|key|password|credential/i;
+const HOME_VARIABLES = new Set([
+  "HOME",
+  "CLAUDE_CONFIG_DIR",
+  "CODEX_HOME",
+  "GROK_HOME",
+  "OPENCODE_DATA_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+]);
+
+/** The settings files in the state directory that name key files or provider homes. */
+export const SECRET_SETTINGS = [
+  "bot-computer.json",
+  "voice.json",
+  "music.json",
+  "lab.json",
+  "settings.json",
+];
+const KEY_FILE_FIELDS = new Set(["identityFile", "browserIdentityFile", "readKey", "changeKey"]);
+const HOME_FIELDS = new Set(["homePath", "shadowHomePath"]);
+
+export interface SecretPaths {
+  readonly files: ReadonlyArray<string>;
+  /** Directories that hold credentials among other things. */
+  readonly homes: ReadonlyArray<string>;
+}
+
+/** What the variables name; a value that is a secret itself is no existing path, so it drops out later. */
+export const secretPathsInEnv = (
+  env: Readonly<Record<string, string | undefined>>,
+): SecretPaths => {
+  const entries = Object.entries(env).map(([name, value]) => [name, value?.trim() ?? ""] as const);
+  return {
+    files: entries.flatMap(([name, value]) => (SECRET_VARIABLE.test(name) && value ? [value] : [])),
+    homes: entries.flatMap(([name, value]) =>
+      HOME_VARIABLES.has(name) ? value.split(",").filter(Boolean) : [],
+    ),
+  };
+};
+
+/** Read without the settings' own schemas, so a file with one bad field still gives its paths. */
+export const secretPathsIn = (settings: unknown): SecretPaths => {
+  if (typeof settings !== "object" || settings === null) return { files: [], homes: [] };
+  const fields = Object.entries(settings);
+  const { name, value } = settings as { readonly name?: unknown; readonly value?: unknown };
+  const named = (names: ReadonlySet<string>) =>
+    fields.flatMap(([field, text]) =>
+      names.has(field) && typeof text === "string" && text.trim() ? [text.trim()] : [],
+    );
+  const found = [
+    { files: named(KEY_FILE_FIELDS), homes: named(HOME_FIELDS) },
+    // A provider instance's environment is a list of `{ name, value }`.
+    ...(typeof name === "string" && typeof value === "string"
+      ? [secretPathsInEnv({ [name]: value })]
+      : []),
+    ...fields.map(([, nested]) => secretPathsIn(nested)),
+  ];
+  return {
+    files: found.flatMap((entry) => entry.files),
+    homes: found.flatMap((entry) => entry.homes),
+  };
+};
+
+/** Where the sandbox would show a hidden file: under every mount that holds it, unless a later one covers that place. */
+const shownAt = (layout: SandboxLayout, file: string) => {
+  const mounts = [
+    ...[...SYSTEM_DIRS, ...(layout.system ?? [])].map((dir) => ({ source: dir, target: dir })),
+    ...(layout.hidden?.directories ?? []).map((dir) => ({ source: undefined, target: dir })),
+    ...botMounts(layout),
+  ];
+  return mounts.flatMap((mount) => {
+    if (mount.source === undefined || !isWithin(mount.source, file)) return [];
+    const target = mount.target + file.slice(mount.source.length);
+    return mounts.findLast((other) => isWithin(other.target, target)) === mount ? [target] : [];
+  });
+};
 
 /** The sandbox dies with its parent, so a killed launcher takes every process inside with it. */
 export const bwrapArgs = (layout: SandboxLayout): string[] => [
@@ -118,6 +216,7 @@ export const bwrapArgs = (layout: SandboxLayout): string[] => [
   "--clearenv",
   ...SYSTEM_DIRS.flatMap((dir) => ["--ro-bind-try", dir, dir]),
   ...(layout.system ?? []).flatMap((dir) => ["--ro-bind-try", dir, dir]),
+  ...(layout.hidden?.directories ?? []).flatMap((dir) => ["--tmpfs", dir]),
   "--proc",
   "/proc",
   "--dev",
@@ -135,6 +234,9 @@ export const bwrapArgs = (layout: SandboxLayout): string[] => [
   ...layout.readOnly.flatMap((path) => ["--ro-bind", path, path]),
   ...(layout.files ?? []).flatMap(({ source, target }) => ["--ro-bind", source, target]),
   ...(layout.ssh ? ["--ro-bind", layout.ssh, `${layout.home}/.ssh`] : []),
+  ...(layout.hidden?.files ?? []).flatMap((file) =>
+    shownAt(layout, file).flatMap((target) => ["--ro-bind", "/dev/null", target]),
+  ),
   ...Object.entries(layout.environment ?? {}).flatMap(([name, value]) => ["--setenv", name, value]),
   "--setenv",
   "HOME",
@@ -224,16 +326,17 @@ export const providerDirs = (
 export const isWithin = (parent: string, child: string) =>
   child === parent || child.startsWith(parent.endsWith("/") ? parent : `${parent}/`);
 
+const botMounts = (layout: SandboxLayout) => [
+  { source: layout.homeSource, target: layout.home },
+  ...(layout.workspace ? [layout.workspace] : []),
+  ...layout.binds,
+  ...(layout.attachments ? [layout.attachments] : []),
+  ...layout.readOnly.map((path) => ({ source: path, target: path })),
+  ...(layout.files ?? []),
+];
+
 export const hostPathOf = (layout: SandboxLayout, target: string) => {
-  const mounts = [
-    { source: layout.homeSource, target: layout.home },
-    ...(layout.workspace ? [layout.workspace] : []),
-    ...layout.binds,
-    ...(layout.attachments ? [layout.attachments] : []),
-    ...layout.readOnly.map((path) => ({ source: path, target: path })),
-    ...(layout.files ?? []),
-  ];
-  const mount = mounts.findLast((candidate) => isWithin(candidate.target, target));
+  const mount = botMounts(layout).findLast((candidate) => isWithin(candidate.target, target));
   return mount === undefined ? target : mount.source + target.slice(mount.target.length);
 };
 
@@ -293,6 +396,9 @@ export const sandboxedDriverReason = (driver: string) => {
 
 export const brokenBwrapReason = (detail: string) =>
   `The bot sandbox is on, but bubblewrap cannot create a sandbox on this server (${detail}), so the bot did not run. Unprivileged user namespaces must work, and the server's systemd unit must not set RestrictSUIDSGID=yes; or ${SANDBOX_OFF_HINT}.`;
+
+export const filterMissingReason = (detail: string) =>
+  `The bot sandbox needs a filter that keeps bots off this machine's own sockets, but it cannot be loaded (${detail}), so the bot did not run. The server needs an x86-64 or arm64 processor and a kernel with CONFIG_SECCOMP_FILTER; or ${SANDBOX_OFF_HINT}.`;
 
 /** A command that refuses to run: it prints why and exits 126, for spawn paths that cannot fail. */
 export const refusalCommand = (reason: string) => ({

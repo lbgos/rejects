@@ -2,6 +2,7 @@ import {
   type BotCreateInput,
   BotInput,
   type BotRecord,
+  type BotUpdateInput,
   CommandId,
   DEFAULT_BOT_DAILY_TOKEN_CAP,
   type ModelSelection,
@@ -17,8 +18,10 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import { AiPresets } from "../ai/AiPresets.ts";
 import * as Config from "../config.ts";
 import * as Memory from "./BotMemoryStore.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import * as Store from "./BotStore.ts";
 import * as Computer from "./BotComputer.ts";
 import * as Sandbox from "./BotSandbox.ts";
@@ -55,7 +58,7 @@ export class BotService extends Context.Service<
       input: BotCreateInput,
     ) => Effect.Effect<BotRecord, BotServiceError | Store.BotStoreError>;
     readonly update: (
-      input: BotInput & { readonly threadId: ThreadId },
+      input: BotUpdateInput,
     ) => Effect.Effect<BotRecord, BotServiceError | Store.BotStoreError>;
     readonly clear: (
       threadId: ThreadId,
@@ -75,6 +78,19 @@ export class BotService extends Context.Service<
   }
 >()("t3/bots/BotService") {}
 const decodeBot = Schema.decodeUnknownEffect(BotInput);
+const {
+  modelSelection: _model,
+  modelTemplate: _template,
+  workerModel: _worker,
+  ...wordFields
+} = BotInput.fields;
+const decodeWords = Schema.decodeUnknownEffect(Schema.Struct(wordFields));
+const trimmed = <A extends Pick<BotInput, "name" | "persona" | "description">>(raw: A) => ({
+  ...raw,
+  name: raw.name.trim(),
+  persona: raw.persona.trim(),
+  ...(raw.description === undefined ? {} : { description: raw.description.trim() }),
+});
 const EmptyChat = Schema.Struct({
   description: Schema.String,
   starters: Schema.Array(Schema.String),
@@ -105,6 +121,8 @@ const make = Effect.gen(function* () {
   const config = yield* Config.ServerConfig;
   const textGeneration = yield* TextGeneration.TextGeneration;
   const lock = yield* Semaphore.make(1);
+  const botSwitch = yield* BotSwitch;
+  const presets = yield* AiPresets;
   /** Fills a custom bot's missing description and starters once; a failure leaves them empty. */
   const fillEmptyChat = Effect.fn("BotService.fillEmptyChat")(
     function* (bot: BotRecord) {
@@ -131,12 +149,7 @@ const make = Effect.gen(function* () {
   );
   const validate = Effect.fn("BotService.validate")(
     function* (raw: BotInput) {
-      const input = yield* decodeBot({
-        ...raw,
-        name: raw.name.trim(),
-        persona: raw.persona.trim(),
-        ...(raw.description === undefined ? {} : { description: raw.description.trim() }),
-      });
+      const input = yield* decodeBot(trimmed(raw));
       const configured = yield* providers.getProviders;
       const available = (selection: ModelSelection) => {
         const provider = configured.find((p) => p.instanceId === selection.instanceId);
@@ -225,6 +238,7 @@ const make = Effect.gen(function* () {
           notifiedAt: null,
         };
         yield* store.put(bot);
+        yield* presets.created(bot);
         yield* threads.dispatch({
           type: "thread.pin",
           commandId: CommandId.make(`bots:pin:${uuid}`),
@@ -233,7 +247,7 @@ const make = Effect.gen(function* () {
         // A standalone bot's model may sit outside the call policy's allowlist, and its job goes
         // to no other model: its create call brings its own description and starters.
         if (!builtin && !bot.standalone && (!bot.starters?.length || !bot.description))
-          yield* fillEmptyChat(bot).pipe(Effect.forkDetach);
+          yield* botSwitch.run(fillEmptyChat(bot)).pipe(Effect.ignore, Effect.forkDetach);
         return bot;
       }).pipe(
         Effect.mapError((cause) =>
@@ -353,6 +367,7 @@ const make = Effect.gen(function* () {
           for (const task of (yield* tasks.list()).tasks)
             if (task.threadId === bot.threadId) yield* tasks.delete({ id: task.id });
           yield* store.remove(bot.threadId);
+          yield* presets.forget(bot.threadId);
           yield* memory.drop(bot.threadId).pipe(Effect.ignore({ log: true }));
           if (bot.localNetwork?.length) yield* sandbox.publishNetwork;
           // Its tab closes in the background; an unreachable computer must not hold up the delete.
@@ -368,7 +383,11 @@ const make = Effect.gen(function* () {
     update: (raw) =>
       lock.withPermit(
         Effect.gen(function* () {
-          const input = yield* validate(raw);
+          const { modelSelection: picked } = raw;
+          const input =
+            picked === undefined
+              ? yield* decodeWords(trimmed(raw))
+              : yield* validate({ ...raw, modelSelection: picked });
           const bot = yield* store.get(raw.threadId);
           if (!bot) return yield* new Store.BotStoreError({ operation: "missing" });
           if (
@@ -379,28 +398,38 @@ const make = Effect.gen(function* () {
           )
             return yield* new Store.BotStoreError({ operation: "duplicate" });
           const id = yield* crypto.uuidV4();
-          yield* threads.dispatch({
-            type: "thread.model-selection.set",
-            commandId: CommandId.make(`bots:model:${id}`),
-            threadId: bot.threadId,
-            modelSelection: input.modelSelection,
+          const save = Effect.fn("BotService.saveEdit")(function* (
+            modelSelection?: ModelSelection,
+          ) {
+            if (modelSelection !== undefined)
+              yield* threads.dispatch({
+                type: "thread.model-selection.set",
+                commandId: CommandId.make(`bots:model:${id}`),
+                threadId: bot.threadId,
+                modelSelection,
+              });
+            yield* threads.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`bots:name:${id}`),
+              threadId: bot.threadId,
+              title: input.name,
+            });
+            const used =
+              (yield* store.list).find((b) => b.threadId === bot.threadId)?.tokensToday ?? 0;
+            return yield* store.edit(bot.threadId, (current) => {
+              const { stopReason, ...rest } = current;
+              // A stop reason describes the cap that was hit; raising the cap above usage clears it.
+              const kept =
+                input.dailyTokenCap > used || stopReason === undefined ? {} : { stopReason };
+              if (modelSelection === undefined) return { ...rest, ...kept, ...input };
+              // The input sets the models whole: a model picked by hand drops the template.
+              const { modelTemplate: _template, workerModel: _worker, ...own } = rest;
+              return { ...own, ...kept, ...input, modelSelection };
+            });
           });
-          yield* threads.dispatch({
-            type: "thread.metadata.update",
-            commandId: CommandId.make(`bots:name:${id}`),
-            threadId: bot.threadId,
-            title: input.name,
-          });
-          const used =
-            (yield* store.list).find((b) => b.threadId === bot.threadId)?.tokensToday ?? 0;
-          return yield* store.edit(bot.threadId, (current) => {
-            // The input sets the models whole: a model picked by hand drops the template.
-            const { stopReason, modelTemplate: _template, workerModel: _worker, ...rest } = current;
-            // A stop reason describes the cap that was hit; raising the cap above usage clears it.
-            const kept =
-              input.dailyTokenCap > used || stopReason === undefined ? {} : { stopReason };
-            return { ...rest, ...kept, ...input };
-          });
+          return yield* picked === undefined
+            ? save()
+            : presets.handEdit(bot.threadId, { ...raw, modelSelection: picked }, save);
         }).pipe(
           Effect.mapError((cause) =>
             isStoreError(cause) || isServiceError(cause) ? cause : new BotServiceError({ cause }),

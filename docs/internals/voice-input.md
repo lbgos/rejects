@@ -71,6 +71,29 @@ The Silero silence detector is optional. If its download fails, recordings use
 raw audio during the retry cooldown so a detector outage cannot block dictation.
 Explicitly installing a speech model also retries the detector without waiting.
 
+## Bot dictation and voice notes
+
+Bot chats and Telegram voice notes do not use the speech service above. They go through
+[SpeechToText](../../apps/server/src/voice/SpeechToText.ts), which `voice.json` in the state
+directory configures: `engine`, Nemotron, Whisper, then the cloud when the caller allows it.
+Dictation never allows it. `engine` receives audio with no opt-in, so the settings accept
+only `localhost` or a loopback or private IP address there: a name is not looked up, since it can
+resolve anywhere. Engine requests use their own connection, which ignores a proxy set in the
+environment and follows no redirect. They carry the Shared dictionary's terms in the `prompt`
+field, from the main bot's project for Telegram and from the environment for dictation, which
+names no project. The cloud never gets them.
+
+On Linux, audio never reaches this server's disk (Nemotron's script stages it on the speech host). `engine` and the cloud get the original file. Whisper needs PCM, and
+ffmpeg has to seek in an MP4 whose index is at the end, so it reads a
+[RAM file](../../apps/server/src/voice/ramFile.ts) that has no name; without a tmpfs `/dev/shm`
+Whisper reports itself unavailable there. Other systems have no such file, so ffmpeg reads a private
+temporary file that is removed with the job. A queued Telegram voice note stays with Telegram and is
+downloaded again for each try. Logs carry no error causes from this path, because an HTTP
+client error holds the request with its body.
+
+The error codes in [contracts/voice.ts](../../packages/contracts/src/voice.ts) are stable for
+native clients. With `engine` set, dictation answers within 85 seconds.
+
 ## Cancellation and resource ownership
 
 Cancellation invalidates a result immediately, but resources stay owned until the

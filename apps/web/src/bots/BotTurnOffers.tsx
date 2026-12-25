@@ -1,5 +1,10 @@
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { BOTS_ENDPOINTS, type EnvironmentId, type MessageId } from "@t3tools/contracts";
+import {
+  BOTS_ENDPOINTS,
+  BOTS_OFF_MESSAGE,
+  type EnvironmentId,
+  type MessageId,
+} from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronRightIcon } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -45,6 +50,7 @@ export function BotTurnOffers({
     const messageId = newMessageId();
     // The nonce only ever reaches this client, so a tool result cannot approve the proposal.
     const pending = await botRequest(environmentId, BOTS_ENDPOINTS.proposal, {}).catch(() => null);
+    let off = false;
     const approved =
       pending?.id === proposalId &&
       (await botRequest(environmentId, BOTS_ENDPOINTS.approveProposal, {
@@ -53,13 +59,18 @@ export function BotTurnOffers({
         messageId,
       }).then(
         () => true,
-        () => false,
+        (error) => {
+          off = error instanceof Error && error.message === BOTS_OFF_MESSAGE;
+          return false;
+        },
       ));
     setApproving(false);
     if (!approved) {
       toastManager.add({
         type: "error",
-        title: t("This proposal is out of date. Ask the bot again."),
+        title: off
+          ? t("Bots are off. Turn them on in Superlab.")
+          : t("This proposal is out of date. Ask the bot again."),
       });
       return;
     }

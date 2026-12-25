@@ -2,7 +2,10 @@ import {
   BOT_BRIDGE_ENDPOINTS,
   BOT_MEMORY_NOTES_MAX,
   BOTS_ENDPOINTS,
+  BOTS_OFF_MESSAGE,
+  BOTS_SETUP_WITH_CHOICE,
   AuthOrchestrationOperateScope,
+  AuthProvidersManageScope,
   STUCK_CONTROL_ENDPOINT,
   TAB_TRANSITION_ENDPOINT,
   editNote,
@@ -12,24 +15,29 @@ import {
   type BotDreamRun,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as ByteSize from "effect/ByteSize";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
+  HttpIncomingMessage,
   HttpRouter,
   HttpServerRequest,
   HttpServerResponse,
   HttpServerRespondable,
 } from "effect/http";
-import { authenticateHttpScope } from "../auth/http.ts";
+import { authenticateHttpScope, authenticateHttpSession, requireHttpScopes } from "../auth/http.ts";
+import { AiError } from "../ai/AiError.ts";
+import { refusal } from "../ai/http.ts";
 import * as WebPush from "../push/WebPush.ts";
 import * as BotBridge from "./BotBridge.ts";
 import * as Bots from "./BotService.ts";
 import * as BotMemoryStore from "./BotMemoryStore.ts";
 import * as BotSetup from "./BotSetup.ts";
 import * as BotStore from "./BotStore.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import * as BotComputer from "./BotComputer.ts";
 import * as BotRecordings from "./BotRecordings.ts";
 import * as BotNotifications from "./BotNotifications.ts";
@@ -39,11 +47,17 @@ import * as StuckControls from "./StuckControls.ts";
 import { BotSandbox } from "./BotSandbox.ts";
 import { collectReadiness } from "./readiness.ts";
 import * as ServerConfig from "../config.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import type { HttpClient } from "effect/http";
 const failure = (status: number, message: string) =>
   HttpServerResponse.jsonUnsafe({ error: { message } }, { status });
+
+const botsOff = HttpServerResponse.jsonUnsafe(
+  { error: { code: "bots_off", message: BOTS_OFF_MESSAGE } },
+  { status: 403 },
+);
 
 type Endpoint<P extends Schema.Top, S extends Schema.Top> = {
   readonly path: HttpRouter.PathInput;
@@ -75,6 +89,7 @@ export const routeWithScopes = <P extends Schema.Top, S extends Schema.Top, E ex
       if (Option.isNone(payload)) return failure(400, "Invalid request payload.");
       const result = yield* handle(payload.value, session.scopes).pipe(Effect.result);
       if (result._tag === "Failure") {
+        if (result.failure._tag === "BotsOffError") return botsOff;
         return failure(500, result.failure.message);
       }
       const encoded = yield* encode(result.success).pipe(Effect.option);
@@ -95,6 +110,55 @@ export const route = <P extends Schema.Top, S extends Schema.Top, E extends Rout
   endpoint: Endpoint<P, S>,
   handle: (payload: P["Type"]) => Effect.Effect<S["Type"], E>,
 ) => routeWithScopes(endpoint, (payload) => handle(payload));
+
+const decodeSetup = Schema.decodeUnknownEffect(Schema.fromJsonString(BOTS_ENDPOINTS.setup.payload));
+const decodeSetupWithChoice = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(BOTS_SETUP_WITH_CHOICE.payload),
+);
+const decodeAnyChoice = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ choice: Schema.Unknown })),
+);
+
+const SETUP_MAX_BYTES = 16_000;
+
+/** One path, two callers: with a `choice` it writes a preset, so it asks for the scopes of one. */
+export const setupRoute = (setup: BotSetup.BotSetup["Service"]) =>
+  HttpRouter.add(
+    "POST",
+    BOTS_ENDPOINTS.setup.path,
+    Effect.gen(function* () {
+      // Which scope it needs is in the body, and nobody without a session gets it read.
+      const session = yield* authenticateHttpSession();
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const body = yield* request.text.pipe(
+        Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(SETUP_MAX_BYTES)),
+        Effect.orElseSucceed(() => ""),
+      );
+      if (Option.isNone(yield* decodeAnyChoice(body).pipe(Effect.option))) {
+        yield* requireHttpScopes(session, [BOTS_ENDPOINTS.setup.scope]);
+        const payload = yield* decodeSetup(body).pipe(Effect.option);
+        if (Option.isNone(payload)) return failure(400, "Invalid request payload.");
+        return HttpServerResponse.jsonUnsafe(yield* setup.setup(payload.value));
+      }
+      yield* requireHttpScopes(session, [BOTS_SETUP_WITH_CHOICE.scope, AuthProvidersManageScope]);
+      const payload = yield* decodeSetupWithChoice(body).pipe(Effect.option);
+      if (Option.isNone(payload)) return refusal(new AiError({ code: "invalid" }));
+      return HttpServerResponse.jsonUnsafe(yield* setup.setupWithChoice(payload.value));
+    }).pipe(
+      Effect.catchTags({
+        BotsOffError: () => Effect.succeed(botsOff),
+        BotServiceError: ({ message }) => Effect.succeed(failure(500, message)),
+        BotStoreError: ({ message }) => Effect.succeed(failure(500, message)),
+        AiError: (error) => Effect.succeed(refusal(error)),
+        AiChangedElsewhereError: (error) => Effect.succeed(refusal(error)),
+        AiStoreUnreadableError: (error) => Effect.succeed(refusal(error)),
+        AiStoreWriteError: (error) => Effect.succeed(refusal(error)),
+        EnvironmentAuthInvalidError: HttpServerRespondable.toResponse,
+        EnvironmentInternalError: HttpServerRespondable.toResponse,
+        EnvironmentScopeRequiredError: HttpServerRespondable.toResponse,
+      }),
+    ),
+  );
 
 /** A note request names the user's notes (no thread), a bot's own, or a memory group's. */
 const noteScope = (
@@ -118,6 +182,8 @@ export const layer = Layer.unwrap(
     const previews = yield* LinkPreviews.LinkPreviews;
     const stuck = yield* StuckControls.StuckControls;
     const sandbox = yield* BotSandbox;
+    const botSwitch = yield* BotSwitch;
+    const tasks = yield* ScheduledTaskService.ScheduledTaskService;
     const config = yield* ServerConfig.ServerConfig;
     const readinessContext = yield* Effect.context<
       FileSystem.FileSystem | Path.Path | HttpClient.HttpClient
@@ -163,9 +229,12 @@ export const layer = Layer.unwrap(
             Effect.all({
               list: botStore.list,
               runs: dreams.runs.pipe(Effect.orElseSucceed((): ReadonlyArray<BotDreamRun> => [])),
+              on: botSwitch.enabled,
+              // Left out when unreadable, so no reader takes a failure for "none".
+              schedules: tasks.countByThread.pipe(Effect.orElseSucceed(() => null)),
             }),
           ),
-          Effect.flatMap(({ list, runs }) =>
+          Effect.flatMap(({ list, runs, on, schedules }) =>
             memory.counts.pipe(
               Effect.orElseSucceed(() => new Map<string, number>()),
               Effect.map((counts) =>
@@ -173,6 +242,8 @@ export const layer = Layer.unwrap(
                   ...bot,
                   noteCount: counts.get(bot.threadId) ?? 0,
                   dreams: runs.filter((run) => run.threadId === bot.threadId),
+                  ...(schedules === null ? {} : { schedules: schedules.get(bot.threadId) ?? 0 }),
+                  ...(on ? {} : { off: true }),
                 })),
               ),
             ),
@@ -182,7 +253,7 @@ export const layer = Layer.unwrap(
       route(BOTS_ENDPOINTS.create, bots.create),
       route(BOTS_ENDPOINTS.preferences, () => botStore.preferences),
       route(BOTS_ENDPOINTS.setPreferences, botStore.setPreferences),
-      route(BOTS_ENDPOINTS.setup, setup.setup),
+      setupRoute(setup),
       route(BOTS_ENDPOINTS.readiness, () =>
         sandbox.state.pipe(
           Effect.flatMap((state) => collectReadiness(config, state)),
@@ -191,7 +262,7 @@ export const layer = Layer.unwrap(
       ),
       route(BOTS_ENDPOINTS.proposal, () => setup.proposal),
       route(BOTS_ENDPOINTS.approveProposal, ({ proposalId, nonce, messageId }) =>
-        setup.approve(proposalId, nonce, messageId).pipe(Effect.as({})),
+        botSwitch.hold(setup.approve(proposalId, nonce, messageId)).pipe(Effect.as({})),
       ),
       route(BOTS_ENDPOINTS.releaseProposal, ({ proposalId }) =>
         setup.release(proposalId).pipe(Effect.as({})),
@@ -265,7 +336,9 @@ export const layer = Layer.unwrap(
       ),
       route(BOT_BRIDGE_ENDPOINTS.state, () => bridge.state),
       route(BOT_BRIDGE_ENDPOINTS.grant, (input) => bridge.grant(input).pipe(Effect.as({}))),
-      route(BOT_BRIDGE_ENDPOINTS.decide, bridge.decide),
+      route(BOT_BRIDGE_ENDPOINTS.decide, (input) =>
+        input.approve ? botSwitch.hold(bridge.decide(input)) : bridge.decide(input),
+      ),
       route(STUCK_CONTROL_ENDPOINT, stuck.report),
       route(TAB_TRANSITION_ENDPOINT, (report) =>
         Effect.logInfo(`tab-transition ${JSON.stringify(report)}`).pipe(Effect.as({})),

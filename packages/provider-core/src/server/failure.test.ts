@@ -91,6 +91,7 @@ it("preserves actionable handoff and refusal errors wrapped by turn startup", ()
   for (const error of [
     new ContextHandoffBudgetError(),
     new ContextHandoffBackgroundWorkError(),
+    { _tag: "ClaudeKeyHeldBackError", message: "Enter the key again in the AI connections." },
     {
       _tag: "ProviderLaunchRefusedError",
       message: "Zero data retention is on, and Luna (Codex) is not on its list.",

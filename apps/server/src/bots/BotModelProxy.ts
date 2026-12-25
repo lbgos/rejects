@@ -1,17 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect's Crypto has no timingSafeEqual.
+import { BOTS_OFF_MESSAGE } from "@t3tools/contracts";
 import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import {
-  HttpClient,
-  HttpClientRequest,
-  HttpRouter,
-  HttpServerRequest,
-  HttpServerResponse,
-} from "effect/http";
+import { HttpClientRequest, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { send } from "../ai/address.ts";
+import { ANTHROPIC_ADDRESS, withKeysOf } from "../ai/claudeKeys.ts";
 import * as ServerConfig from "../config.ts";
+import { BotSwitch } from "./BotSwitch.ts";
 import { runtimeOriginForConfig } from "../serverRuntimeState.ts";
 
 /** The server keeps the provider's real key; a bot's sandbox gets this route's loopback URL and a token that works nowhere else. */
@@ -30,14 +28,15 @@ export interface ModelGrant {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-export const claudeUpstream = (
+export const claudeUpstream = Effect.fn("BotModelProxy.claudeUpstream")(function* (
   settings: unknown,
   environment: Readonly<Record<string, string | undefined>>,
-): ModelUpstream | undefined => {
-  const env: Record<string, unknown> = {
+) {
+  const merged: Record<string, unknown> = {
     ...environment,
     ...(isRecord(settings) && isRecord(settings.env) ? settings.env : {}),
   };
+  const env = yield* withKeysOf(merged.ANTHROPIC_BASE_URL, merged);
   const value = (name: string) => {
     const entry = env[name];
     return typeof entry === "string" && entry.trim() ? entry.trim() : undefined;
@@ -53,9 +52,9 @@ export const claudeUpstream = (
   }
   if (token !== undefined) headers.authorization = `Bearer ${token}`;
   if (apiKey !== undefined) headers["x-api-key"] = apiKey;
-  const baseUrl = (value("ANTHROPIC_BASE_URL") ?? "https://api.anthropic.com").replace(/\/+$/, "");
-  return { baseUrl, headers };
-};
+  const baseUrl = (value("ANTHROPIC_BASE_URL") ?? ANTHROPIC_ADDRESS).replace(/\/+$/, "");
+  return { baseUrl, headers } satisfies ModelUpstream;
+});
 
 // `*_TOKENS` settings are counts, not credentials.
 const CREDENTIAL_NAME = /secret|token(?!s)|key|password|auth|credential|header/i;
@@ -196,6 +195,8 @@ const handler = Effect.gen(function* () {
     return refusal(403, "permission_error", "The bot model route answers on loopback only.");
   const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.authorization ?? "")?.[1];
   const presented = bearer ?? request.headers["x-api-key"];
+  if (!(yield* (yield* BotSwitch).enabled))
+    return refusal(403, "permission_error", BOTS_OFF_MESSAGE);
   const proxy = yield* BotModelProxy;
   const granted = presented ? yield* proxy.resolve(presented) : undefined;
   if (granted === undefined)
@@ -220,8 +221,8 @@ const handler = Effect.gen(function* () {
         })
       : (self) => self,
   );
-  const client = HttpClient.withScope(yield* HttpClient.HttpClient);
-  const response = yield* client.execute(forwarded).pipe(Effect.option);
+  // The upstream's key goes to its own address only: looked up now, no redirect and no proxy.
+  const response = yield* send(forwarded).pipe(Effect.option);
   if (Option.isNone(response)) {
     yield* Effect.logWarning("A bot's model request did not reach its provider", {
       bot: granted.bot,

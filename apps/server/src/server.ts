@@ -1,3 +1,9 @@
+import * as AiConnections from "./ai/AiConnections.ts";
+import * as AiHttp from "./ai/http.ts";
+import * as AiPresets from "./ai/AiPresets.ts";
+import * as AiStore from "./ai/AiStore.ts";
+import * as AiPrivateModel from "./ai/privateModel.ts";
+import * as KeyServers from "./ai/KeyServers.ts";
 import * as BotHttp from "./bots/http.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
@@ -40,7 +46,7 @@ import {
   keepIdleConnections,
   rejectRequestsUntilServing,
 } from "./httpResponseErrorGuard.ts";
-import { installTrustedProxyGate } from "./auth/TrustedProxyAuth.ts";
+import { installTrustedProxyGate, trustedProxyLoopbackNotice } from "./auth/TrustedProxyAuth.ts";
 import { resolveLauncherPath } from "./cloud/pinnedRuntime.ts";
 import { fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
@@ -248,9 +254,14 @@ import * as VoiceHttp from "./voice/http.ts";
 import * as FleetHandoff from "./auth/fleetHandoff.ts";
 import * as BotMemoryStore from "./bots/BotMemoryStore.ts";
 import * as BotStore from "./bots/BotStore.ts";
+import * as BotSwitch from "./bots/BotSwitch.ts";
+import * as BotSwitchHttp from "./bots/botSwitchHttp.ts";
+import * as PrivateChat from "./privateChat/PrivateChat.ts";
+import * as PrivateChatHttp from "./privateChat/http.ts";
 import * as MemoryEmbedder from "./bots/MemoryEmbedder.ts";
 import * as BotBridge from "./bots/BotBridge.ts";
 import * as MusicLibrary from "./music/MusicLibrary.ts";
+import * as Continuation from "./connections/continuation.ts";
 import * as LabShell from "./lab/LabShell.ts";
 import * as LabHttp from "./lab/http.ts";
 import * as ConnectionStore from "./connections/ConnectionStore.ts";
@@ -398,6 +409,9 @@ const layerHttpServer = Layer.unwrap(
       privateNetworkOnly: config.privateNetworkOnly,
     });
     yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
+    const proxyNotice =
+      config.trustedProxyAuth && trustedProxyLoopbackNotice(config.trustedProxyAuth);
+    if (proxyNotice !== undefined) yield* Effect.logWarning(proxyNotice);
     return NodeHttpServer.layer(
       () => {
         const server = rejectRequestsUntilServing(
@@ -846,6 +860,9 @@ const layerRuntimeDependencies = Layer.merge(BotReactor.layer, BotSegments.layer
   Layer.provideMerge(BotComputer.layer.pipe(Layer.provideMerge(BotSandbox.layer))),
   Layer.provideMerge(BotNotifications.layer),
   Layer.provideMerge(WebPush.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+  // Below everything that picks a model for a bot; without it they silently pick as before.
+  Layer.provideMerge(AiPresets.layer),
+  Layer.provideMerge(AiConnections.layer.pipe(Layer.provide(BotSandbox.layer))),
   Layer.provideMerge(layerBotMemory),
   Layer.provideMerge(layerRuntimeCoreDependencies),
   // Misc.
@@ -903,6 +920,9 @@ const layerMakeRoutesBase = Layer.mergeAll(
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
     BotHttp.layer,
+    BotSwitchHttp.layer,
+    AiHttp.layer,
+    PrivateChatHttp.layer,
     BotModelProxy.routeLayer,
     TelegramHttp.layer,
     VoiceHttp.layer,
@@ -928,6 +948,7 @@ const layerMakeRoutesBase = Layer.mergeAll(
   Layer.effectDiscard(BotBridge.BotBridge.pipe(Effect.flatMap((bridge) => bridge.start()))),
   Layer.effectDiscard(MusicLibrary.MusicLibrary.pipe(Effect.flatMap((music) => music.start()))),
   Layer.effectDiscard(LabShell.LabShell.pipe(Effect.flatMap((lab) => lab.start()))),
+  Continuation.layerKept,
   Layer.effectDiscard(
     Connections.Connections.pipe(Effect.flatMap((connections) => connections.start())),
   ),
@@ -1054,6 +1075,7 @@ const layerMakeRoutes = layerMakeRoutesWithBots.pipe(
   Layer.provide(layerCommandReadiness),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),
+  Layer.provide(ServerHttp.layerUntracedSheet),
 );
 
 const layerMakeServer = Layer.unwrap(
@@ -1504,6 +1526,7 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
+      Layer.provide(PrivateChat.layer.pipe(Layer.provide(AiPrivateModel.layer))),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
       Layer.provideMerge(
@@ -1528,6 +1551,12 @@ const layerMakeServer = Layer.unwrap(
       ),
       Layer.provideMerge(
         layerCallPolicy.pipe(Layer.provide(layerServerSettings), Layer.provide(BotStore.layer)),
+      ),
+      // Below everything that starts bot work, so the switch is read before any of it is built.
+      Layer.provideMerge(BotSwitch.layer.pipe(Layer.provide(BotStore.layer))),
+      // Below the settings and the providers: no key is read before its server is known.
+      Layer.provideMerge(
+        Layer.merge(AiStore.layer, KeyServers.layer.pipe(Layer.provide(ServerSecretStore.layer))),
       ),
       Layer.provideMerge(layerPlatformServices),
       Layer.provide(Layer.succeed(HostProcess.InvokedAs, invokedAs)),

@@ -15,8 +15,10 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
-import { FetchHttpClient, HttpClient } from "effect/http";
+import { HttpClient } from "effect/http";
 
+import { layerHttpClient, serverOf } from "../ai/address.ts";
+import { KeyServers } from "../ai/KeyServers.ts";
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -61,6 +63,7 @@ export const make = Effect.gen(function* () {
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
   const http = yield* HttpClient.HttpClient;
+  const keys = yield* KeyServers;
   const modelCache = yield* Ref.make(new Map<ProviderInstanceId, CachedModels>());
   // Settings already drop saved generators under an allow-list; this stops unsaved ones too.
   const allowListed =
@@ -76,11 +79,20 @@ export const make = Effect.gen(function* () {
     return textGeneratorForSelection(settings, id);
   });
 
-  const connect = Effect.fn("TextGenerators.connect")(function* (config: TextGeneratorConfig) {
+  const connect = Effect.fn("TextGenerators.connect")(function* (
+    config: TextGeneratorConfig,
+    // Typed into the form that is being tested, so it is meant for the address beside it.
+    entered = false,
+  ) {
     const label = generatorLabel(config);
     const apiKey = yield* requireSettingsSecret(secrets, config.apiKey).pipe(
       Effect.mapError((cause) => new TextGeneratorRequestError({ detail: cause.message, cause })),
     );
+    if (!entered && apiKey && !(yield* keys.allows(apiKey, serverOf(config.baseUrl)))) {
+      return yield* new TextGeneratorRequestError({
+        detail: `The address of ${label} changed. Enter the key again.`,
+      });
+    }
     return { baseUrl: config.baseUrl, apiKey, label } satisfies TextGeneratorConnection;
   });
 
@@ -153,7 +165,10 @@ export const make = Effect.gen(function* () {
       ) {
         return { models: cached.models };
       }
-      const connection = yield* connect(config);
+      const connection = yield* connect(
+        config,
+        input.config !== undefined && input.config.apiKey !== SECRET_REDACTED,
+      );
       const driver = TEXT_GENERATOR_DRIVERS[config.kind];
       const models = yield* driver
         .listModels(connection)
@@ -186,5 +201,5 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(TextGenerators, make).pipe(
-  Layer.provide([SecretResolverLayer.layer, FetchHttpClient.layer]),
+  Layer.provide([SecretResolverLayer.layer, layerHttpClient]),
 );

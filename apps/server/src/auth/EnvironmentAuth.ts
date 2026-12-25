@@ -3,6 +3,8 @@ import {
   AuthAccessWriteScope,
   AuthMcpClientAccess,
   AuthOrchestrationOperateScope,
+  AuthProvidersManageScope,
+  AuthSettingsWriteScope,
   AuthStandardClientScopes,
   type AuthAccessTokenResult,
   type AuthBrowserSessionResult,
@@ -1609,7 +1611,10 @@ export const make = Effect.gen(function* () {
       .issue({
         subject: MCP_CLIENT_SUBJECT,
         method: "bearer-access-token",
-        scopes: input.scopes ?? mcpClientScopes(input.access),
+        // Narrowed, so no caller can hand an agent the settings credential's scopes.
+        scopes: (input.scopes ?? mcpClientScopes(input.access)).filter(
+          (scope) => scope !== AuthSettingsWriteScope && scope !== AuthProvidersManageScope,
+        ),
         ttl: input.ttl ?? MCP_CLIENT_SESSION_TTL,
         ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),
         peerLink: input.peerLink,

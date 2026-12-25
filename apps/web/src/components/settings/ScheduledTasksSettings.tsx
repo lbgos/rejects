@@ -44,6 +44,7 @@ import {
   ProviderInstanceId,
   resolveEnvironmentMachineKind,
   SCHEDULED_TASK_MISSED_RUN,
+  SCHEDULED_TASK_MISSED_WHILE_OFF,
   scheduledTaskThreadMode,
 } from "@t3tools/contracts";
 import {
@@ -788,8 +789,15 @@ function ScheduledTaskRow({
       );
     }
   };
-  // A run the server slept through is not a failure of the task; the status says which it was.
-  const missed = task.lastRunStatus === "failed" && task.lastRunError === SCHEDULED_TASK_MISSED_RUN;
+  // A run that never started is not a failure of the task; the status says why it did not.
+  const missed =
+    task.lastRunStatus !== "failed"
+      ? null
+      : task.lastRunError === SCHEDULED_TASK_MISSED_RUN
+        ? "The server was off at that time."
+        : task.lastRunError === SCHEDULED_TASK_MISSED_WHILE_OFF
+          ? "Bots were off at that time."
+          : null;
   const phone = useMediaQuery("max-md");
   const threadLinked = task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread";
   return (
@@ -827,7 +835,7 @@ function ScheduledTaskRow({
               {missed ? (
                 <>
                   <span className="text-warning-foreground">missed</span>
-                  <span>The server was off at that time.</span>
+                  <span>{missed}</span>
                 </>
               ) : task.lastRunStatus !== "never" ? (
                 <span className={statusTone(task.lastRunStatus)}>

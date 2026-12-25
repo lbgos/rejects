@@ -1173,11 +1173,13 @@ it("readThread and sendToThread reach threads in other projects", async () => {
             Effect.map(([last]) => JSON.stringify(last?.result)),
             Effect.provideService(McpInvocationContext.McpInvocationContext, botScope),
           );
-        const save = Effect.andThen(schedule, forPeer);
-        yield* save;
+        yield* schedule;
+        expect((yield* forPeer).includes("Nothing was saved")).toBe(!saved);
         yield* service.readThread(botScope, { threadId: foreignThreadId });
-        yield* save;
-        expect(scheduledByUser).toEqual([saved, saved, false, false]);
+        expect((yield* forPeer).includes("Nothing was saved")).toBe(true);
+        yield* schedule;
+        // Main changes no other bot in a run that does not speak for the user.
+        expect(scheduledByUser).toEqual(saved ? [true, true, false] : [false, false]);
         // A run that read Telegram chats saves none.
         yield* service.sealRun(botScope);
         for (const refused of [(yield* Effect.flip(schedule)).message, yield* forPeer])

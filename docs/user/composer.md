@@ -273,6 +273,10 @@ the provider, Resume sends that request again.
 Sending a new message also resumes the queue, unless it steers a turn that is already
 running. You can edit or remove held messages without starting them.
 
+A bot's chat does not wait for you after a restart. The messages that were queued there are sent
+by themselves, one after the other. They stay held if you stopped the bot, turned bots off, or the
+bot is at its daily cap.
+
 The pencil on a queued message opens it in the composer for editing. The original message
 stays in the queue until you save, and it is highlighted while you edit. The message's
 attachments appear above the text with a remove control, and new images can be added the usual way.
