@@ -341,6 +341,7 @@ const make = Effect.gen(function* () {
   const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const catalogs = yield* ModelCatalog.ModelCatalog;
   const config = yield* ServerConfig.ServerConfig;
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const scope = yield* Effect.scope;
   const services = yield* Effect.context<
@@ -949,7 +950,12 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const freeId = (settings: ServerSettings, file: AiFile, name: string) => {
+  const homes = path.join(config.stateDir, "ai-homes");
+  const freeId = Effect.fnUntraced(function* (
+    settings: ServerSettings,
+    file: AiFile,
+    name: string,
+  ) {
     const words = name
       .normalize("NFKD")
       .toLowerCase()
@@ -958,6 +964,8 @@ const make = Effect.gen(function* () {
       .slice(0, 50);
     const base = words || "connection";
     const taken = new Set([
+      // A removed connection leaves its folder, and its sign-in can still be in there.
+      ...(yield* fs.readDirectory(homes).pipe(Effect.orElseSucceed(() => []))),
       ...Object.keys(deriveProviderInstanceConfigMap(settings)),
       ...Object.keys(settings.textGenerators),
       ...file.connections.map(({ id }) => id),
@@ -966,7 +974,7 @@ const make = Effect.gen(function* () {
       const id = count === 1 ? base : `${base}-${count}`;
       if (!taken.has(id)) return id;
     }
-  };
+  });
 
   const savePlan = Effect.fn("AiConnections.savePlan")(function* (
     request: AiConnectionSaveRequest,
@@ -987,7 +995,8 @@ const make = Effect.gen(function* () {
       !current.sources.some(({ id }) => id === usual) &&
       all.some(({ id, kind }) => id === usual && kind === request.kind);
     const id =
-      source?.id ?? (isUsualFree ? usual : freeId(current.settings, current.file, request.name));
+      source?.id ??
+      (isUsualFree ? usual : yield* freeId(current.settings, current.file, request.name));
     const instanceId = ProviderInstanceId.make(id);
     const existing = deriveProviderInstanceConfigMap(current.settings)[instanceId];
     const instance: ProviderInstanceConfig = existing ?? {
@@ -1149,7 +1158,7 @@ const make = Effect.gen(function* () {
     const { statement, stillMissing, isMoved, isSameKey, changesSettings } = asked;
     const { losesKey, losesStatement, cleared } = asked;
     const record = source === undefined ? undefined : recordOf(file, source.id);
-    const id = source?.id ?? freeId(settings, file, request.name);
+    const id = source?.id ?? (yield* freeId(settings, file, request.name));
 
     // Also the same key as before: entering it again is what says that it belongs here now.
     if (key !== undefined) yield* keys.tie(key, address.server);

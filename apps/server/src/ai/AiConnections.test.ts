@@ -1114,4 +1114,39 @@ describe("AiConnections", () => {
       );
     }).pipe(run({ ...local, "models.example": ["203.0.113.5"] })),
   );
+
+  it.live("a name used before does not get the removed connection's folder and sign-in", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const gate = yield* fakeServer({ key: undefined });
+      const { ai, save, settings } = yield* start();
+      const add = Effect.fnUntraced(function* (request: Parameters<typeof save>[0]) {
+        const { state } = yield* save(request);
+        const { id } = state.connections.find(({ name }) => name === request.name)!;
+        const { config } = (yield* settings.getSettings).providerInstances[
+          ProviderInstanceId.make(id)
+        ]!;
+        return { id, home: (config as { readonly homePath: string }).homePath };
+      });
+      const removeIt = Effect.fnUntraced(function* (id: string) {
+        yield* ai.remove({ id, revision: (yield* ai.state).revision });
+      });
+      yield* save({ kind: "claude", name: "Claude" });
+
+      const plan = yield* add({ kind: "claude", name: "Mine" });
+      yield* fs.makeDirectory(plan.home, { recursive: true });
+      yield* fs.writeFileString(path.join(plan.home, ".credentials.json"), "{}");
+      yield* removeIt(plan.id);
+
+      const next = yield* add({ kind: "claude", name: "Mine" });
+      assert.notStrictEqual(next.id, plan.id);
+      assert.isFalse(yield* fs.exists(path.join(next.home, ".credentials.json")));
+      yield* removeIt(next.id);
+
+      const address = gate.at("gate.example");
+      const server = yield* add({ kind: "server", name: "Mine", address });
+      assert.isFalse(yield* fs.exists(path.join(server.home, ".credentials.json")));
+    }).pipe(run(local)),
+  );
 });
