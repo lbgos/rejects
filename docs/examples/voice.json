@@ -1,6 +1,6 @@
 {
   "engine": {
-    "url": "http://192.168.1.32:8000/v1/audio/transcriptions",
+    "url": "http://127.0.0.1:8000/v1/audio/transcriptions",
     "model": "speech-model"
   },
   "nemotron": {

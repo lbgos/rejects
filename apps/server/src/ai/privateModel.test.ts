@@ -16,7 +16,7 @@ const target = {
   scheme: "http" as const,
   host: "workshop.example",
   port: 8000,
-  address: "192.168.1.20",
+  address: "192.168.1.20", // leak-scan: allow
   basePath: "/v1",
   key: undefined,
   local: true,
@@ -61,7 +61,7 @@ it.effect("private chat gets the preset chosen for it, or why it can't have it",
       model: "oak-27b",
       modelName: "Oak 27B",
       pictures: true,
-      address: "192.168.1.20",
+      address: "192.168.1.20", // leak-scan: allow
       local: true,
       reasoningEffort: "high",
     });

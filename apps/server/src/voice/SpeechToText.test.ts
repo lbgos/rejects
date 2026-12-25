@@ -60,9 +60,9 @@ it.each([
   { url: "http://127.0.0.1:8000/v1/audio/transcriptions", accepted: true },
   { url: "http://localhost:8000/v1/audio/transcriptions", accepted: true },
   { url: "http://[::1]:8000/v1/audio/transcriptions", accepted: true },
-  { url: "http://10.0.0.5:8000/v1/audio/transcriptions", accepted: true },
-  { url: "http://172.16.0.5:8000/v1/audio/transcriptions", accepted: true },
-  { url: "http://192.168.1.10:8000/v1/audio/transcriptions", accepted: true },
+  { url: "http://10.0.0.5:8000/v1/audio/transcriptions", accepted: true }, // leak-scan: allow
+  { url: "http://172.16.0.5:8000/v1/audio/transcriptions", accepted: true }, // leak-scan: allow
+  { url: "http://192.168.1.10:8000/v1/audio/transcriptions", accepted: true }, // leak-scan: allow
   { url: "http://[fd00::1]:8000/v1/audio/transcriptions", accepted: true },
   { url: "http://[fe80::1]:8000/v1/audio/transcriptions", accepted: true },
   { url: "http://printer.local:8000/v1/audio/transcriptions", accepted: false },

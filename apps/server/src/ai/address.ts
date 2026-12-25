@@ -42,12 +42,12 @@ export const parseAddress = (address: string): AiAddress | undefined => {
 // Without 198.18.0.0/15: proxies that answer DNS themselves hand it out for public names.
 const PRIVATE = new NodeNet.BlockList();
 for (const [network, prefix] of [
-  ["10.0.0.0", 8],
-  ["100.64.0.0", 10],
+  ["10.0.0.0", 8], // leak-scan: allow
+  ["100.64.0.0", 10], // leak-scan: allow
   ["127.0.0.0", 8],
   ["169.254.0.0", 16],
-  ["172.16.0.0", 12],
-  ["192.168.0.0", 16],
+  ["172.16.0.0", 12], // leak-scan: allow
+  ["192.168.0.0", 16], // leak-scan: allow
 ] as const)
   PRIVATE.addSubnet(network, prefix, "ipv4");
 for (const [network, prefix] of [

@@ -27,11 +27,11 @@ describe("AI addresses", () => {
 
   it.each([
     ["127.0.0.1", true],
-    ["10.1.2.3", true],
-    ["172.31.0.1", true],
-    ["192.168.1.1", true],
-    ["100.100.1.1", true],
-    ["::ffff:10.0.0.1", true],
+    ["10.1.2.3", true], // leak-scan: allow
+    ["172.31.0.1", true], // leak-scan: allow
+    ["192.168.1.1", true], // leak-scan: allow
+    ["100.100.1.1", true], // leak-scan: allow
+    ["::ffff:10.0.0.1", true], // leak-scan: allow
     ["fd00::1", true],
     ["fe80::1%eth0", true],
     ["172.32.0.1", false],
