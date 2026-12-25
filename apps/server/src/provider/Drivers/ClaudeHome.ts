@@ -8,7 +8,7 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { claudeRoute, withKeysOf } from "../../ai/claudeKeys.ts";
+import { CLAUDE_KEY_VARIABLES, claudeRoute, NO_KEY, withKeysOf } from "../../ai/claudeKeys.ts";
 
 const quotePath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
@@ -81,7 +81,13 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   delete baseEnvironment.ELECTRON_RUN_AS_NODE;
   const merged = yield* mergeProviderInstanceEnvironment(instanceEnvironment, baseEnvironment);
   const { own, baseUrl } = yield* claudeRoute(config, merged);
-  const environment = yield* withKeysOf(baseUrl, merged);
+  const kept = yield* withKeysOf(baseUrl, merged);
+  const isHeldBack = CLAUDE_KEY_VARIABLES.some((name) => kept[name] !== merged[name]);
+  // Without any key Claude Code sends its folder's login, and to the same address.
+  const environment =
+    isHeldBack && !kept.ANTHROPIC_API_KEY?.trim()
+      ? { ...kept, ANTHROPIC_AUTH_TOKEN: kept.ANTHROPIC_AUTH_TOKEN?.trim() || NO_KEY }
+      : kept;
   const settingsEntrypoint = own.CLAUDE_CODE_ENTRYPOINT;
   return settingsEntrypoint
     ? { ...environment, CLAUDE_CODE_ENTRYPOINT: settingsEntrypoint }

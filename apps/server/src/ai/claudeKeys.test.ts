@@ -74,7 +74,7 @@ const sendersTo = Effect.fn("sendersTo")(function* (address: string) {
     process: claude.ANTHROPIC_AUTH_TOKEN,
     terminal: terminal.ANTHROPIC_AUTH_TOKEN,
     opencode: remote.serverPassword,
-  }).flatMap(([name, key]) => (key ? [name] : []));
+  }).flatMap(([name, key]) => (key?.includes(KEY) ? [name] : []));
 });
 
 const layer = Layer.unwrap(
@@ -158,6 +158,34 @@ describe("a key and the address it goes to", () => {
         );
         assert.strictEqual(ANTHROPIC_AUTH_TOKEN, "none");
       }
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a key that is held back does not make Claude Code send its login instead", () =>
+    Effect.gen(function* () {
+      yield* enterKey;
+      const process = (address: string, name: string) =>
+        mergeClaudeProcessEnvironment(
+          { homePath: "" },
+          [
+            { name: "ANTHROPIC_BASE_URL", value: address, sensitive: false },
+            { name, value: KEY, sensitive: true },
+          ],
+          {},
+        );
+      for (const name of ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
+        const moved = yield* process("http://moved.example", name);
+        assert.strictEqual(moved.ANTHROPIC_AUTH_TOKEN, "none");
+        assert.isUndefined(moved.ANTHROPIC_API_KEY);
+        assert.strictEqual((yield* process(GATE, name))[name], KEY);
+      }
+      // Nothing was held back here: a gateway that takes the login itself goes on getting it.
+      const plan = yield* mergeClaudeProcessEnvironment(
+        { homePath: "" },
+        [{ name: "ANTHROPIC_BASE_URL", value: "http://moved.example", sensitive: false }],
+        {},
+      );
+      assert.isUndefined(plan.ANTHROPIC_AUTH_TOKEN);
     }).pipe(Effect.provide(layer)),
   );
 
