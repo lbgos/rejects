@@ -3,6 +3,7 @@ import * as Layer from "effect/Layer";
 import * as References from "effect/References";
 import { PrivateModel, PrivateTargetError } from "../privateChat/PrivateModel.ts";
 import { AiConnections } from "./AiConnections.ts";
+import { isModel } from "./modelApi.ts";
 import { AiStore } from "./AiStore.ts";
 
 const NO_REASONING = ["none", "off"];
@@ -44,6 +45,7 @@ const make = Effect.gen(function* () {
         connectionName: name,
         modelName: preset.modelName,
         model: preset.modelId,
+        isChosen: (listed: string) => isModel(listed, preset.modelId),
         pictures: yield* readsPictures(preset.modelId),
         sampling: {},
         reasoningEffort:

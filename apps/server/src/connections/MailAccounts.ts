@@ -52,7 +52,24 @@ const DraftSummary = Schema.Struct({
   cc: Schema.String,
   bcc: Schema.String,
   subject: Schema.String,
+  replyTo: Schema.String,
+  attachments: Schema.Array(Schema.String),
+  text: Schema.optional(Schema.String),
+  cardProblem: Schema.optional(Schema.Literals(["html", "no-text", "too-long"])),
 });
+const CARD_REFUSAL = {
+  html: "The draft has an HTML part, so the card can't show exactly what will be sent.",
+  "no-text": "The draft has no plain-text part.",
+  "too-long": "The draft's text is longer than 20,000 characters.",
+} as const;
+const rewriteDraft = (problem: keyof typeof CARD_REFUSAL) =>
+  `${CARD_REFUSAL[problem]} Write the draft anew with gmail_draft.`;
+const withoutCard = ({
+  text: _text,
+  replyTo: _replyTo,
+  attachments: _attachments,
+  ...row
+}: MailSendRequest): MailSendRequest => row;
 const recipients = (send: Pick<MailSendRequest, "to" | "cc" | "bcc">) =>
   [send.to, send.cc ?? "", send.bcc ?? ""].filter((header) => header.trim() !== "").join(", ");
 const Callback = Schema.Union([
@@ -188,7 +205,11 @@ const make = Effect.gen(function* () {
     store
       .mutate((file) => ({
         ...file,
-        sends: file.sends.map((s) => (s.id === id ? { ...s, ...change } : s)),
+        sends: file.sends.map((s) => {
+          if (s.id !== id) return s;
+          const next = { ...s, ...change };
+          return next.status === "pending" ? next : withoutCard(next);
+        }),
       }))
       .pipe(Effect.mapError((e) => fail(e.message)));
 
@@ -196,7 +217,9 @@ const make = Effect.gen(function* () {
     state: Effect.gen(function* () {
       return {
         accounts: yield* accounts.pipe(Effect.orElseSucceed((): ReadonlyArray<MailAccount> => [])),
-        sends: (yield* store.read).sends,
+        sends: (yield* store.read).sends.map((send) =>
+          send.status === "pending" ? send : withoutCard(send),
+        ),
       };
     }),
 
@@ -297,6 +320,8 @@ const make = Effect.gen(function* () {
             : refuse("Gmail's answer about the draft was unexpected."),
         ),
       );
+      if (draft.cardProblem !== undefined || draft.text === undefined)
+        return yield* refuse(rewriteDraft(draft.cardProblem ?? "no-text"));
       const everyone = recipients(draft);
       if (everyone === "") return yield* refuse("The draft has no recipient.");
       const file = yield* store.read;
@@ -316,6 +341,9 @@ const make = Effect.gen(function* () {
         cc: draft.cc,
         bcc: draft.bcc,
         subject: draft.subject,
+        text: draft.text,
+        replyTo: draft.replyTo,
+        attachments: draft.attachments,
         status: "pending",
         createdAt: yield* now,
         decidedAt: null,
@@ -363,13 +391,13 @@ const make = Effect.gen(function* () {
           sends: file.sends.map((s) => {
             if (s.id !== id || s.status !== "pending") return s;
             taken.request = s;
-            return { ...s, status: approve ? "sent" : "denied", decidedAt };
+            return withoutCard({ ...s, status: approve ? "sent" : "denied", decidedAt });
           }),
         }))
         .pipe(Effect.mapError((e) => fail(e.message)));
       const request = taken.request;
       if (request === undefined) return yield* fail("This email was already answered.");
-      if (!approve) return { ...request, status: "denied", decidedAt };
+      if (!approve) return withoutCard({ ...request, status: "denied", decidedAt });
       const account = (yield* accounts.pipe(Effect.mapError((e) => fail(e.message)))).find(
         (a) => a.id === request.accountId,
       );
@@ -402,7 +430,7 @@ const make = Effect.gen(function* () {
         title: `Sent to ${recipients(request)}`,
         line: `The user confirmed and the email "${request.subject}" to ${recipients(request)} was sent from ${request.address}.`,
       });
-      return { ...request, status: "sent", decidedAt };
+      return withoutCard({ ...request, status: "sent", decidedAt });
     }),
 
     disconnect: Effect.fn("MailAccounts.disconnect")(function* (id) {
@@ -416,7 +444,7 @@ const make = Effect.gen(function* () {
           ...file,
           sends: file.sends.map((s) =>
             s.accountId === id && s.status === "pending"
-              ? { ...s, status: "denied" as const, decidedAt: at }
+              ? withoutCard({ ...s, status: "denied" as const, decidedAt: at })
               : s,
           ),
         }))

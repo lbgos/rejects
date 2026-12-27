@@ -273,6 +273,24 @@ it.effect.each([
   }).pipe(Effect.provide(layer));
 });
 
+it.effect("the proposal the app sees names the bots in the order they were proposed", () => {
+  const { layer } = setup();
+  return Effect.gen(function* () {
+    const setupBots = yield* BotSetup.BotSetup;
+    const templates = ["digest", "mail", "bookkeeping"] as const;
+    const proposed = yield* setupBots.propose(scope(MAIN.threadId), templates);
+    const pending = yield* setupBots.proposal;
+    assert.isNotNull(pending);
+    assert.deepEqual(Object.keys(pending!).sort(), ["bots", "id", "nonce"]);
+    assert.equal(pending!.id, proposed.proposalId);
+    assert.match(pending!.nonce, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(
+      pending!.bots,
+      templates.map((id) => botTemplate(id).text.uk.name),
+    );
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect("what the main bot sees cannot approve its own proposal", () => {
   const { layer, created, state } = setup();
   return Effect.gen(function* () {

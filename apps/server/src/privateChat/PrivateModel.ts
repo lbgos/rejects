@@ -16,6 +16,8 @@ export interface PrivateTarget {
   readonly modelName: string;
   /** The model's id at the server, exactly as its model list has it. */
   readonly model: string;
+  /** Whether a name in the server's list means `model`; a list may write it another way. */
+  readonly isChosen: (listed: string) => boolean;
   /** The person said it runs on their own hardware, and the address is private; `open` checks the address again. */
   readonly local: boolean;
   readonly pictures: boolean;

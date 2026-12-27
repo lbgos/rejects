@@ -591,6 +591,9 @@ const vaultWithGoogle = Effect.gen(function* () {
         cc: "",
         bcc: "",
         subject: "Hi",
+        text: "Hello",
+        replyTo: "reply@example.com",
+        attachments: ["brief.pdf"],
       }),
     sendDraft: (token: string, draftId: string) =>
       Effect.sync(() => (sent.push(`${token}:${draftId}`), { id: "sent-1" })),
@@ -691,6 +694,30 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("Vault bot accounts"
       );
       assert.match(error.message, /not connected to this bot/);
       assert.lengthOf(searched, 2);
+    }),
+  );
+
+  it.effect("draft_get passes on the text, Reply-To and attachment names, and audits none", () =>
+    Effect.gen(function* () {
+      const { vault, connect, accountOf, store } = yield* vaultWithGoogle;
+      yield* connect(INBOX, "home@example.com");
+      const draft = yield* vault.accountOp({
+        accountId: accountOf(INBOX, "home@example.com").id,
+        botThreadId: INBOX,
+        op: "draft_get",
+        args: { draftId: "r-1" },
+        actor: "Inbox",
+      });
+      assert.deepInclude(draft, {
+        draftId: "r-1",
+        messageId: "m1",
+        text: "Hello",
+        replyTo: "reply@example.com",
+        attachments: ["brief.pdf"],
+      });
+      const audit = yield* store.readAudit;
+      assert.notInclude(JSON.stringify(audit), "Hello");
+      assert.notInclude(JSON.stringify(audit), "brief.pdf");
     }),
   );
 

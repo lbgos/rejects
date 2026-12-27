@@ -179,7 +179,11 @@ export class BotSetup extends Context.Service<
       },
       OrchestratorMcpFailure
     >;
-    readonly proposal: Effect.Effect<{ readonly id: string; readonly nonce: string } | null>;
+    readonly proposal: Effect.Effect<{
+      readonly id: string;
+      readonly nonce: string;
+      readonly bots: ReadonlyArray<string>;
+    } | null>;
     readonly approve: (
       proposalId: string,
       nonce: string,
@@ -331,7 +335,9 @@ const make = Effect.gen(function* () {
 
     proposal: bots.onboarding.pipe(
       Effect.map(({ proposal }) =>
-        proposal?.nonce === undefined ? null : { id: proposal.id, nonce: proposal.nonce },
+        proposal?.nonce === undefined
+          ? null
+          : { id: proposal.id, nonce: proposal.nonce, bots: proposal.bots.map((bot) => bot.name) },
       ),
     ),
 

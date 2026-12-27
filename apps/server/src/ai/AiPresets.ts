@@ -38,6 +38,7 @@ import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Providers from "../provider/ProviderRegistry.ts";
 import { AiConnections, type AiWriteError } from "./AiConnections.ts";
 import { AiError } from "./AiError.ts";
+import { isModel } from "./modelApi.ts";
 import {
   AiChangedElsewhereError,
   type AiFile,
@@ -428,15 +429,57 @@ const make = Effect.gen(function* () {
     return connection;
   });
 
-  const resolve = Effect.fn("AiPresets.resolve")(function* (choice: AiModelChoice) {
+  /**
+   * A model a preset or a bot already has on this connection, for a new preset whose list lacks it.
+   * Its levels are unknown, so only one that is in use there is offered.
+   */
+  const heldModels = Effect.fnUntraced(function* (
+    { connectionId, model, effort }: AiModelChoice,
+    providers: ReadonlyArray<ServerProvider>,
+  ) {
+    if (model === undefined) return [];
+    const file = yield* store.file;
+    const entries = [...file.presets, ...file.ownModel];
+    const records = yield* bots.list.pipe(Effect.orElseSucceed((): ReadonlyArray<BotRecord> => []));
+    const held = [
+      ...entries.map(({ selection }) => selection),
+      ...records.flatMap(({ modelSelection, workerModel }) =>
+        workerModel === undefined ? [modelSelection] : [modelSelection, workerModel],
+      ),
+    ].filter(
+      (selection) =>
+        selection.instanceId === connectionId &&
+        (isModel(selection.model, model) || isModel(model, selection.model)),
+    );
+    const [first] = held;
+    if (first === undefined) return [];
+    const named = entries.find(({ selection }) => modelSelectionsEqual(selection, first));
+    const isUsed = held.some((selection) => choiceOf(selection).effort === effort);
+    return [
+      {
+        id: model,
+        name: named?.modelName ?? modelNameOf(providers, first),
+        efforts: effort !== undefined && isUsed ? [effort] : [],
+      },
+    ];
+  });
+
+  const resolve = Effect.fn("AiPresets.resolve")(function* (
+    choice: AiModelChoice,
+    isNewPreset = false,
+  ) {
     const connection = yield* connectionForBots(choice.connectionId);
     const offer = yield* connections
       .models({ connectionId: choice.connectionId, job: "bots" })
       .pipe(Effect.option);
-    const resolved = Option.isSome(offer)
-      ? resolveChoice(choice, offer.value, yield* registry.getProviders)
-      : undefined;
-    if (resolved !== undefined) return resolved;
+    if (Option.isSome(offer)) {
+      const providers = yield* registry.getProviders;
+      const held = isNewPreset ? yield* heldModels(choice, providers) : [];
+      const resolved =
+        resolveChoice(choice, offer.value, providers) ??
+        resolveChoice(choice, { models: held, families: [] }, providers);
+      if (resolved !== undefined) return resolved;
+    }
     const file = yield* store.file;
     const known = [...file.presets, ...file.ownModel].find(
       (entry) =>
@@ -465,7 +508,9 @@ const make = Effect.gen(function* () {
     // Fallbacks need the gate that holds what a bot on one does.
     if (request.fallbackId !== null) return yield* new AiError({ code: "fallback_invalid" });
     const kept = old !== undefined && sameChoice(old.choice, request.choice);
-    const { choice, modelId, modelName, selection } = kept ? old : yield* resolve(request.choice);
+    const { choice, modelId, modelName, selection } = kept
+      ? old
+      : yield* resolve(request.choice, old === undefined);
     const sameModel =
       old !== undefined &&
       old.selection.instanceId === selection.instanceId &&

@@ -45,6 +45,7 @@ import * as AiConnections from "./AiConnections.ts";
 import * as AiStore from "./AiStore.ts";
 import { makeClaudeKeyCheck } from "./claudeKeys.ts";
 import * as KeyServers from "./KeyServers.ts";
+import { resolveChoice } from "./modelChoice.ts";
 import { fakeServer } from "./testing.ts";
 
 const KEY = "not-a-real-key-4c2e";
@@ -786,6 +787,48 @@ describe("AiConnections", () => {
       }
       assert.strictEqual(yield* codeOf(ai.privateTarget("shed")), "model_down");
       assert.isTrue((yield* ai.privateTarget("barn")).local);
+    }).pipe(run(local)),
+  );
+
+  it.live("a model the connection was set up with answers, and is listed once", () =>
+    Effect.gen(function* () {
+      // `oak-2.1`, written backwards as a gateway that lists models under other names does.
+      const other = "claude-fable-5-dd-1.2-kao";
+      const shed = yield* fakeServer({
+        key: undefined,
+        models: [{ id: other, display_name: "oak-2.1" }],
+      });
+      const own = (slug: string) => ({ slug, name: slug, isCustom: true, capabilities: null });
+      const models = [own("oak-2.1"), own("yew-1")];
+      const { ai, save } = yield* start({
+        providers: [{ ...signedIn("shed", "claudeAgent"), models }],
+      });
+      yield* save({ kind: "server", name: "Shed", address: shed.at("gate.example") });
+      const listed = yield* ai.models({ connectionId: "shed", job: "bots" });
+      assert.deepStrictEqual(
+        listed.models.map(({ id }) => id),
+        ["oak-2.1", "yew-1"],
+      );
+      // What a new preset asks of the list.
+      for (const model of ["yew-1", other])
+        assert.isDefined(resolveChoice({ connectionId: "shed", model }, listed, []), model);
+      const ask = (model: string) =>
+        ai.complete({
+          choice: { connectionId: "shed", model },
+          system: "",
+          text: "Hello",
+          json: false,
+          timeoutMs: 5000,
+        });
+      for (const [chosen, asked] of [
+        ["oak-2.1", "oak-2.1"],
+        [other, "oak-2.1"],
+        ["yew-1", "yew-1"],
+      ] as const) {
+        assert.strictEqual((yield* ask(chosen)).modelName, asked);
+        assert.include(shed.requests.at(-1)?.body, `"model":"${asked}"`);
+      }
+      assert.strictEqual(yield* codeOf(ask("fir-3")), "model_unavailable");
     }).pipe(run(local)),
   );
 

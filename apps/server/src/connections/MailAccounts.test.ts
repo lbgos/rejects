@@ -11,6 +11,7 @@ import {
   oauthClientMissing,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
@@ -71,13 +72,32 @@ const scope: McpInvocationContext.McpInvocationScope = {
  * MailAccounts with Inbox granted Gmail and two accounts in the faked vault; calls are recorded.
  * Without an OAuth client the vault refuses connect links.
  */
-const setup = (options: { readonly oauthClient?: boolean } = {}) => {
+const setup = (
+  options: {
+    readonly oauthClient?: boolean;
+    readonly draft?: Readonly<Record<string, unknown>>;
+  } = {},
+) => {
   const ops: Array<{ op: unknown; accountId: unknown; args: unknown }> = [];
   const launched: Array<string> = [];
   const accounts = [account("a-home", "home@example.com"), account("a-work", "work@example.org")];
+  const draft: Record<string, unknown> = {
+    draftId: "r-1",
+    messageId: "m1",
+    to: "anna@example.com",
+    cc: "",
+    bcc: "hidden@example.net",
+    subject: "Tuesday",
+    text: "Hello from the draft",
+    replyTo: "reply@example.com",
+    attachments: ["brief.pdf"],
+  };
+  for (const [key, value] of Object.entries(options.draft ?? {}))
+    if (value === undefined) delete draft[key];
+    else draft[key] = value;
   const layer = MailAccounts.layer.pipe(
     Layer.provideMerge(Store.layer),
-    Layer.provide(
+    Layer.provideMerge(
       Layer.mergeAll(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-mail-" }),
         Layer.mock(BotStore.BotStore)({
@@ -122,23 +142,12 @@ const setup = (options: { readonly oauthClient?: boolean } = {}) => {
                   }
                   if (path !== "/oauth/op") return {} as never;
                   ops.push({ op: fields.op, accountId: fields.accountId, args: fields.args });
-                  return (
-                    fields.op === "draft_get"
-                      ? {
-                          draftId: "r-1",
-                          messageId: "m1",
-                          to: "anna@example.com",
-                          cc: "",
-                          bcc: "hidden@example.net",
-                          subject: "Tuesday",
-                        }
-                      : { id: "sent" }
-                  ) as never;
+                  return (fields.op === "draft_get" ? draft : { id: "sent" }) as never;
                 }),
         }),
       ),
     ),
-    Layer.provide(NodeServices.layer),
+    Layer.provideMerge(NodeServices.layer),
     Layer.provide(NodeCrypto.layer),
   );
   const grantGmail = Effect.gen(function* () {
@@ -159,7 +168,8 @@ it.effect("a send waits for the user's confirm, and a confirm sends that draft o
   return Effect.gen(function* () {
     yield* grantGmail;
     const mail = yield* MailAccounts.MailAccounts;
-    yield* mail.requestSend(scope, "Work@Example.org", "r-1");
+    const answer = yield* mail.requestSend(scope, "Work@Example.org", "r-1");
+    assert.notInclude(answer, "Hello from the draft");
     assert.deepEqual(
       ops.map((o) => o.op),
       ["draft_get"],
@@ -173,21 +183,76 @@ it.effect("a send waits for the user's confirm, and a confirm sends that draft o
       to: "anna@example.com",
       cc: "",
       bcc: "hidden@example.net",
+      text: "Hello from the draft",
+      replyTo: "reply@example.com",
+      attachments: ["brief.pdf"],
     });
 
     assert.match((yield* Effect.flip(mail.decideSend("forged", true))).message, /already answered/);
     const sent = yield* mail.decideSend(request!.id, true);
     assert.strictEqual(sent.status, "sent");
+    assert.isFalse("text" in sent);
+    assert.isFalse("replyTo" in sent);
+    assert.isFalse("attachments" in sent);
     assert.deepEqual(ops.slice(1), [
       { op: "send", accountId: "a-work", args: { draftId: "r-1", messageId: "m1" } },
     ]);
     assert.match(launched[0] ?? "", /Sent to anna@example.com, hidden@example.net/);
+    assert.notInclude(launched.join("\n"), "Hello from the draft");
+    // The answered row keeps no mail text, in memory or in the stored file.
+    const answered = (yield* mail.state).sends[0]!;
+    assert.isUndefined(answered.text);
+    assert.isUndefined(answered.replyTo);
+    assert.isUndefined(answered.attachments);
+    const config = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const storedText = yield* fs.readFileString(`${config.stateDir}/connections.json`);
+    const stored = JSON.parse(storedText) as {
+      sends: Array<Record<string, unknown>>;
+    };
+    const storedRow = stored.sends.find((s) => s.id === request!.id)!;
+    assert.isFalse("text" in storedRow);
+    assert.isFalse("replyTo" in storedRow);
+    assert.isFalse("attachments" in storedRow);
+    assert.notInclude(storedText, "Hello from the draft");
     // A second tap or a replayed request sends nothing more.
     assert.match(
       (yield* Effect.flip(mail.decideSend(request!.id, true))).message,
       /already answered/,
     );
     assert.lengthOf(ops, 2);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each([
+  {
+    why: "an HTML part",
+    draft: { cardProblem: "html", text: undefined, attachments: [] },
+    says: /HTML part.*gmail_draft/,
+  },
+  {
+    why: "no plain-text part",
+    draft: { cardProblem: "no-text", text: undefined, attachments: [] },
+    says: /no plain-text part.*gmail_draft/,
+  },
+  {
+    why: "text longer than 20,000 characters",
+    draft: { cardProblem: "too-long", text: undefined, attachments: [] },
+    says: /longer than 20,000 characters.*gmail_draft/,
+  },
+])("a draft with $why gets no card and tells the bot why", ({ draft, says }) => {
+  const { layer, ops, launched, grantGmail } = setup({ draft });
+  return Effect.gen(function* () {
+    yield* grantGmail;
+    const mail = yield* MailAccounts.MailAccounts;
+    const error = yield* Effect.flip(mail.requestSend(scope, "home@example.com", "r-1"));
+    assert.match(error.message, says);
+    assert.deepEqual(
+      ops.map((o) => o.op),
+      ["draft_get"],
+    );
+    assert.deepEqual((yield* mail.state).sends, []);
+    assert.deepEqual(launched, []);
   }).pipe(Effect.provide(layer));
 });
 
@@ -198,7 +263,9 @@ it.effect("Don't send and a disconnect both leave the draft unsent", () => {
     const mail = yield* MailAccounts.MailAccounts;
     yield* mail.requestSend(scope, "home@example.com", "r-1");
     const [first] = (yield* mail.state).sends;
-    assert.strictEqual((yield* mail.decideSend(first!.id, false)).status, "denied");
+    const denied = yield* mail.decideSend(first!.id, false);
+    assert.strictEqual(denied.status, "denied");
+    assert.isFalse("text" in denied);
 
     yield* mail.requestSend(scope, "home@example.com", "r-1");
     const second = (yield* mail.state).sends.find((s) => s.status === "pending")!;
@@ -207,6 +274,11 @@ it.effect("Don't send and a disconnect both leave the draft unsent", () => {
       (yield* Effect.flip(mail.decideSend(second.id, true))).message,
       /already answered/,
     );
+    for (const row of (yield* mail.state).sends) {
+      assert.isUndefined(row.text);
+      assert.isUndefined(row.replyTo);
+      assert.isUndefined(row.attachments);
+    }
     assert.deepEqual(
       ops.map((o) => o.op),
       ["draft_get", "draft_get"],

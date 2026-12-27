@@ -81,6 +81,10 @@ export const MailSendRequest = Schema.Struct({
   cc: Schema.optionalKey(Schema.String),
   bcc: Schema.optionalKey(Schema.String),
   subject: Schema.String,
+  /** The draft's plain text, reply address and attachment names, only while it waits for the user. */
+  text: Schema.optionalKey(Schema.String),
+  replyTo: Schema.optionalKey(Schema.String),
+  attachments: Schema.optionalKey(Schema.Array(Schema.String)),
   status: Schema.Literals(["pending", "sent", "denied", "failed"]),
   createdAt: Schema.String,
   decidedAt: Schema.NullOr(Schema.String),

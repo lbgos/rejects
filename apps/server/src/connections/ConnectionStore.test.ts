@@ -26,7 +26,7 @@ const file = (sends: ReadonlyArray<unknown>) =>
   });
 
 it.each([
-  { row: "a send row without cc and bcc", sends: [send], kept: ["send-1"] },
+  { row: "a send row without cc, bcc or card fields", sends: [send], kept: ["send-1"] },
   {
     row: "a send row that no longer decodes, beside a good one",
     sends: [{ ...send, id: "broken", status: "queued" }, send],
@@ -39,5 +39,8 @@ it.each([
     kept,
   );
   assert.isUndefined(state.sends[0]?.cc);
+  assert.isUndefined(state.sends[0]?.text);
+  assert.isUndefined(state.sends[0]?.replyTo);
+  assert.isUndefined(state.sends[0]?.attachments);
   assert.deepEqual(state.settings.gmail.bots, [ThreadId.make("inbox")]);
 });

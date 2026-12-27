@@ -30,6 +30,8 @@ import { PrivateModel, type PrivateTarget, PrivateTargetError } from "./PrivateM
 
 const MODEL = "oak-27b";
 const OTHER_MODEL = "birch-7b";
+/** `MODEL` as a list may also write it. */
+const OTHER_NAME = "claude-fable-5-dd-b72-kao";
 const PNG = Buffer.from("\x89PNG\r\n\x1a\n", "latin1").toString("base64");
 
 const RequestBody = Schema.fromJsonString(
@@ -130,6 +132,7 @@ const setup = Effect.fnUntraced(function* (overrides: Partial<PrivateTarget> = {
       connectionName: "Workshop",
       modelName: "Oak 27B",
       model: MODEL,
+      isChosen: (listed) => listed === MODEL || listed === OTHER_NAME,
       local: true,
       pictures: false,
       scheme: "http",
@@ -529,6 +532,19 @@ describe("PrivateChat", () => {
         }
         assert.isFalse(seen.includes("text") && code === "model_unavailable", name);
         if (code === "done") kept.push(question, { role: "assistant", content: "Hi" });
+      }
+
+      // A list that gives the chosen model its other name still has it.
+      model.list.names = [OTHER_NAME, OTHER_MODEL];
+      yield* chat.send(ask(chatId, "other name"));
+      const named = yield* model.next;
+      say(named, chunk({ content: "Hi" }), finished);
+      named.response.end();
+      for (let done = false; !done;) {
+        const { events, next } = yield* chat.events({ chatId, after });
+        assert.isFalse(events.some(({ type }) => type === "failed"));
+        done = events.some(({ type }) => type === "done");
+        after = next;
       }
 
       model.list.names = ["elm-7b"];
