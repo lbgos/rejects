@@ -8,7 +8,9 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  CARD_WITHDRAWN,
   oauthClientMissing,
+  RunId,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -19,6 +21,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import * as BotSwitch from "../bots/BotSwitch.ts";
+import { RunCards } from "../bots/RunCards.ts";
+import { makeTestRuns } from "../bots/RunCards.testkit.ts";
 import * as ServerConfig from "../config.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -87,6 +91,7 @@ const setup = (
     readonly woken?: Deferred.Deferred<string>;
   } = {},
 ) => {
+  const runs = makeTestRuns();
   const failing = new Map<unknown, Vault.VaultCallError>();
   const ops: Array<{ op: unknown; accountId: unknown; args: unknown }> = [];
   const launched: Array<string> = [];
@@ -106,7 +111,7 @@ const setup = (
     if (value === undefined) delete draft[key];
     else draft[key] = value;
   const layer = MailAccounts.layer.pipe(
-    Layer.provideMerge(Layer.merge(Store.layer, BotSwitch.layer)),
+    Layer.provideMerge(Layer.mergeAll(Store.layer, BotSwitch.layer, runs.layer)),
     Layer.provideMerge(
       Layer.mergeAll(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-mail-" }),
@@ -179,7 +184,7 @@ const setup = (
       },
     }));
   });
-  return { layer, ops, launched, failing, grantGmail };
+  return { layer, ops, launched, failing, grantGmail, runs: runs.world, layerRuns: runs.layer };
 };
 
 it.effect("a send waits for the user's confirm, and a confirm sends that draft once", () => {
@@ -509,5 +514,161 @@ it.effect("without an OAuth client, a bot is sent to Main and Main keeps the own
       (yield* Effect.flip(mail.connectLink(scopeOf(main), "gmail"))).message,
       oauthClientMissing("gmail"),
     );
+  }).pipe(Effect.provide(layer));
+});
+
+const isSend = (op: { readonly op: unknown }) => op.op === "send";
+
+it.effect("a stop withdraws the email of the stopped run only, also across a restart", () => {
+  const { layer, layerRuns, ops, grantGmail, runs } = setup();
+  return Effect.gen(function* () {
+    yield* grantGmail;
+    const mail = yield* MailAccounts.MailAccounts;
+    runs.start(inbox.threadId, "r1");
+    yield* mail.requestSend(scope, "work@example.org", "r-0");
+    // "Don't send" asks nothing of the run.
+    runs.broken = true;
+    const unwanted = (yield* mail.state).sends[0]!.id;
+    assert.match((yield* Effect.flip(mail.decideSend(unwanted, true))).message, /Try again/);
+    assert.strictEqual((yield* mail.decideSend(unwanted, false)).status, "denied");
+    runs.broken = false;
+    yield* mail.requestSend(scope, "work@example.org", "r-0");
+    runs.end("r1", "completed");
+    runs.start(inbox.threadId, "r2");
+    yield* mail.requestSend(scope, "home@example.com", "r-1");
+    const [, earlier, stopped] = (yield* mail.state).sends;
+    runs.stop("r2", { at: "2026-12-28T11:00:00.000Z" });
+
+    // The engine went down between the stop and the withdrawal: a new one reads the same files.
+    yield* Effect.gen(function* () {
+      const restarted = yield* MailAccounts.MailAccounts;
+      assert.strictEqual((yield* restarted.state).sends[2]?.status, "pending");
+      for (const approve of [true, false])
+        assert.strictEqual(
+          (yield* Effect.flip(restarted.decideSend(stopped!.id, approve))).message,
+          CARD_WITHDRAWN,
+        );
+      const row = (yield* restarted.state).sends[2]!;
+      assert.deepInclude(row, { status: "denied", error: CARD_WITHDRAWN });
+      assert.isNotNull(row.decidedAt);
+      assert.isFalse("text" in row);
+      assert.lengthOf(ops.filter(isSend), 0);
+      assert.strictEqual((yield* restarted.decideSend(earlier!.id, true)).status, "sent");
+      // No answered card leaves its text in the stored file.
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      assert.notInclude(
+        yield* fs.readFileString(`${stateDir}/connections.json`),
+        "Hello from the draft",
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.fresh(
+          MailAccounts.layer.pipe(
+            Layer.provide(Layer.mergeAll(Store.layer, layerRuns, NodeCrypto.layer)),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each([
+  { first: "the stop is saved between the press's check and its taking the card", sent: true },
+  { first: "the stop withdraws the card between the press's check and its taking it", sent: false },
+  { first: "the press takes the card between the stop's look and its withdrawal", sent: true },
+])("Stop and Send at once, one wins: $first", ({ first, sent }) => {
+  const { layer, ops, launched, grantGmail, runs } = setup();
+  return Effect.gen(function* () {
+    yield* grantGmail;
+    const mail = yield* MailAccounts.MailAccounts;
+    const runCards = yield* RunCards;
+    runs.start(inbox.threadId, "r1");
+    yield* mail.requestSend(scope, "home@example.com", "r-1");
+    const id = (yield* mail.state).sends[0]!.id;
+    const saveStop = Effect.sync(() => runs.stop("r1"));
+    const looked = yield* Deferred.make<void>();
+    const goOn = yield* Deferred.make<void>();
+    const pause = Deferred.succeed(looked, undefined).pipe(Effect.andThen(Deferred.await(goOn)));
+
+    runs.afterLook = pause;
+    const press = yield* Effect.forkChild(Effect.result(mail.decideSend(id, true)));
+    yield* Deferred.await(looked);
+    yield* saveStop;
+    if (first.startsWith("the stop withdraws")) yield* runCards.settle;
+    if (first.startsWith("the press takes")) {
+      const stopLooked = yield* Deferred.make<void>();
+      const stopGoesOn = yield* Deferred.make<void>();
+      runs.afterLook = Deferred.succeed(stopLooked, undefined).pipe(
+        Effect.andThen(Deferred.await(stopGoesOn)),
+      );
+      const stop = yield* Effect.forkChild(runCards.settle);
+      yield* Deferred.await(stopLooked);
+      yield* Deferred.succeed(goOn, undefined);
+      yield* Fiber.join(press);
+      yield* Deferred.succeed(stopGoesOn, undefined);
+      yield* Fiber.join(stop);
+    } else yield* Deferred.succeed(goOn, undefined);
+    const pressed = yield* Fiber.join(press);
+    yield* runCards.settle;
+
+    assert.lengthOf(ops.filter(isSend), sent ? 1 : 0);
+    assert.lengthOf(launched, sent ? 1 : 0);
+    assert.deepInclude(
+      (yield* mail.state).sends[0],
+      sent ? { status: "sent", error: null } : { status: "denied", error: CARD_WITHDRAWN },
+    );
+    assert.strictEqual(
+      pressed._tag === "Failure" ? pressed.failure.message : null,
+      sent ? null : CARD_WITHDRAWN,
+    );
+    // The bot is told of a withdrawal only when there was one, and so is the bot list.
+    assert.lengthOf(yield* runCards.withdrawnFrom([RunId.make("r1")]), sent ? 0 : 1);
+    assert.lengthOf(runs.previews, sent ? 0 : 1);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("a stop during a send already under way withdraws nothing", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const answer = yield* Deferred.make<void>();
+    const { layer, grantGmail, runs } = setup({
+      sending: Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(answer))),
+    });
+    yield* Effect.gen(function* () {
+      yield* grantGmail;
+      const mail = yield* MailAccounts.MailAccounts;
+      const runCards = yield* RunCards;
+      runs.start(inbox.threadId, "r1");
+      yield* mail.requestSend(scope, "home@example.com", "r-1");
+      const press = yield* Effect.forkChild(
+        mail.decideSend((yield* mail.state).sends[0]!.id, true),
+      );
+      yield* Deferred.await(started);
+      runs.stop("r1");
+      assert.deepEqual(yield* runCards.withdrawnFrom([RunId.make("r1")]), []);
+      assert.match((yield* mail.state).sends[0]?.error ?? "", /may have been sent: look in Sent/);
+      yield* Deferred.succeed(answer, undefined);
+      assert.strictEqual((yield* Fiber.join(press)).status, "sent");
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("an email a stopped run asks for just after the stop does not stay open", () => {
+  const { layer, ops, grantGmail, runs } = setup();
+  return Effect.gen(function* () {
+    yield* grantGmail;
+    const mail = yield* MailAccounts.MailAccounts;
+    runs.start(inbox.threadId, "r1");
+    // The call had looked, then the stop came, then the call saved its card.
+    runs.afterLook = Effect.sync(() => runs.stop("r1"));
+    yield* mail.requestSend(scope, "home@example.com", "r-1");
+    assert.deepInclude((yield* mail.state).sends[0], { status: "denied", error: CARD_WITHDRAWN });
+
+    const calls = ops.length;
+    const refused = yield* Effect.flip(mail.requestSend(scope, "home@example.com", "r-2"));
+    assert.match(refused.message, /stopped this run/);
+    assert.lengthOf((yield* mail.state).sends, 1);
+    assert.lengthOf(ops, calls);
   }).pipe(Effect.provide(layer));
 });

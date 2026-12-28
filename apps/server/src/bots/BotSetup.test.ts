@@ -10,6 +10,7 @@ import {
   DEFAULT_BOT_DAILY_TOKEN_CAP,
   botTemplate,
   EnvironmentId,
+  CARD_WITHDRAWN,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -29,6 +30,7 @@ import * as BotService from "./BotService.ts";
 import * as BotSetup from "./BotSetup.ts";
 import * as BotStore from "./BotStore.ts";
 import { BotSwitch } from "./BotSwitch.ts";
+import { makeTestRuns } from "./RunCards.testkit.ts";
 import { STEWARD_THREAD_ID } from "./steward.ts";
 
 const model = { instanceId: ProviderInstanceId.make("deepseek"), model: "deepseek-v4.1-flash" };
@@ -115,9 +117,15 @@ const setup = ({
     onboarding: BotStore.Onboarding;
   } = { main: main?.threadId ?? undefined, preferences: {}, onboarding };
   const bots = new Map([...others, ...(main ? [main] : [])].map((bot) => [bot.threadId, bot]));
+  const onboardings = {
+    onboarding: Effect.sync(() => state.onboarding),
+    updateOnboarding: (change) => Effect.sync(() => (state.onboarding = change(state.onboarding))),
+  } satisfies Partial<BotStore.BotStore["Service"]>;
+  const runs = makeTestRuns(onboardings);
   const layer = BotSetup.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        runs.layer,
         Layer.mock(BotStore.BotStore)({
           mainBot: Effect.sync(() => state.main),
           list: Effect.sync(() =>
@@ -139,9 +147,7 @@ const setup = ({
             }),
           setPreferences: (change) =>
             Effect.sync(() => (state.preferences = { ...state.preferences, ...change })),
-          onboarding: Effect.sync(() => state.onboarding),
-          updateOnboarding: (change) =>
-            Effect.sync(() => (state.onboarding = change(state.onboarding))),
+          ...onboardings,
         }),
         Layer.mock(BotService.BotService)({
           create: (input) =>
@@ -176,7 +182,7 @@ const setup = ({
     ),
     Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
   );
-  return { layer, created, launched, state, chats };
+  return { layer, created, launched, state, chats, runs: runs.world };
 };
 
 const tap = (setupBots: BotSetup.BotSetup["Service"], proposalId: string) =>
@@ -524,4 +530,33 @@ it.effect("a first run with a choice puts Main and Steward on the preset it make
       ),
     ),
   );
+});
+
+it.effect("a stop withdraws the bots its run proposed: Create is refused", () => {
+  const { layer, state, runs } = setup();
+  return Effect.gen(function* () {
+    const setupBots = yield* BotSetup.BotSetup;
+    runs.start(MAIN.threadId, "r1");
+    const { proposalId } = yield* setupBots.propose(scope(MAIN.threadId), ["mail"]);
+    const { nonce } = (yield* setupBots.proposal)!;
+    runs.stop("r1");
+    const press = Effect.flip(setupBots.approve(proposalId, nonce, MessageId.make("create")));
+    runs.broken = true;
+    assert.match((yield* press).message, /Try again/);
+    runs.broken = false;
+    assert.equal((yield* press).message, CARD_WITHDRAWN);
+    assert.isNull(yield* setupBots.proposal);
+    assert.isUndefined(state.onboarding.proposal?.approved);
+    const [told] = yield* runs.cards.withdrawnFrom([RunId.make("r1")]);
+    assert.equal(told?.count, 1);
+    assert.match(
+      (yield* Effect.flip(setupBots.propose(scope(MAIN.threadId), ["mail"]))).message,
+      /stopped this run/,
+    );
+    // A stop while the call still saves its card.
+    runs.start(MAIN.threadId, "r2");
+    runs.afterLook = Effect.sync(() => runs.stop("r2"));
+    yield* setupBots.propose(scope(MAIN.threadId), ["mail"]);
+    assert.isTrue(state.onboarding.proposal?.withdrawn);
+  }).pipe(Effect.provide(layer));
 });

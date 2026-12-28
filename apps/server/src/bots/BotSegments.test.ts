@@ -4,15 +4,19 @@ import {
   type BotRecord,
   EventId,
   MessageId,
+  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   ThreadId,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
+  type OrchestrationV2RunAttempt,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
@@ -38,6 +42,7 @@ import * as Store from "./BotStore.ts";
 import { wakeMessage } from "./instructions.ts";
 import { setDefaultChatLanguage } from "./language.ts";
 import { legacyNote } from "./memory.ts";
+import { RunCards, type Withdrawn } from "./RunCards.ts";
 
 const at = DateTime.makeUnsafe("2026-11-05T12:00:00Z");
 const chat = ThreadId.make("homelab");
@@ -222,6 +227,7 @@ const endWake = (
         Layer.provide(
           Layer.mergeAll(
             Layer.succeed(Store.BotStore, bots),
+            Layer.mock(RunCards)({ settle: Effect.void }),
             Layer.mock(Lifecycle.ServerLifecycleEvents)({ awaitReady: Effect.void }),
             Layer.mock(Threads.ThreadManagementService)({
               streamDomainEvents: Stream.make(ended(wakeRun)).pipe(
@@ -268,6 +274,8 @@ const botTurns = (
   broken: Partial<Context.Service.Shape<typeof Memory.BotMemoryStore>> = {},
   bot: BotRecord = homelab,
   others: ReadonlyArray<BotRecord> = [],
+  stored: Partial<OrchestrationV2ThreadProjection> = {},
+  withdrawn: ReadonlyArray<Withdrawn> = [],
 ) =>
   Effect.gen(function* () {
     const memory = yield* Memory.BotMemoryStore;
@@ -277,6 +285,7 @@ const botTurns = (
           Layer.provide(
             Layer.mergeAll(
               Layer.succeed(Memory.BotMemoryStore, { ...memory, ...broken }),
+              Layer.mock(RunCards)({ withdrawnFrom: () => Effect.succeed(withdrawn) }),
               Layer.mock(Store.BotStore)({
                 botFor: () => Effect.succeed(bot),
                 list: Effect.succeed(
@@ -292,9 +301,17 @@ const botTurns = (
                 timeZone: Effect.succeed("Europe/Kyiv"),
               }),
               Layer.mock(Projections.ProjectionStoreV2)({
-                getThreadRecords: (id) =>
+                getThreadRecords: (id, _fields, filter) =>
                   Effect.succeed(
-                    projection(id, { messages: id === chat ? messages : [] }) as never,
+                    projection(id, {
+                      ...stored,
+                      messages: id === chat ? messages : [],
+                      turnItems: (stored.turnItems ?? []).filter(
+                        (item) =>
+                          filter?.turnItemTypes?.includes(item.type) !== false &&
+                          filter?.turnItemRunIds?.includes(item.runId) !== false,
+                      ),
+                    }) as never,
                   ),
               }),
             ),
@@ -563,6 +580,7 @@ it.effect.each([
           Layer.provide(
             Layer.mergeAll(
               Layer.succeed(Store.BotStore, bots),
+              Layer.mock(RunCards)({ settle: Effect.void }),
               Layer.mock(Lifecycle.ServerLifecycleEvents)({ awaitReady: Effect.void }),
               Layer.mock(Threads.ThreadManagementService)({
                 streamDomainEvents: Stream.never,
@@ -641,5 +659,277 @@ it.effect("a capped bot's failed wake names the cap and its resume time in the c
       /^watch: сбой: дневной лимит токенов исчерпан, работа возобновится в \d{2}:\d{2}\.$/u,
     );
     assert.equal((yield* bots.get(chat))?.lastNotification, text);
+  }).pipe(Effect.provide(base)),
+);
+
+/** A run and what it stored: `stop` is the reason on its interrupt request, `tools` what began. */
+interface Past {
+  readonly status: OrchestrationV2Run["status"];
+  readonly stop?: string;
+  readonly tools?: ReadonlyArray<string>;
+  readonly message?: string;
+  readonly neverStarted?: true;
+}
+const USER = "Stopped by user";
+const SECRET = "made-up-argument";
+const pastRun = (past: Past, index: number): OrchestrationV2Run => ({
+  ...run(chat, index + 1, past.message),
+  status: past.status,
+  ...(past.neverStarted ? { startedAt: null } : {}),
+});
+const pastItems = (past: Past, index: number): ReadonlyArray<OrchestrationV2TurnItem> => {
+  const r = pastRun(past, index);
+  const item = (key: string, ordinal: number) => ({
+    id: TurnItemId.make(`${r.id}:${key}`),
+    threadId: chat,
+    runId: r.id,
+    nodeId: null,
+    providerThreadId: context,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal,
+    status: "interrupted" as const,
+    title: SECRET,
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
+  });
+  return [
+    ...(past.tools ?? []).map((name, n): OrchestrationV2TurnItem =>
+      name === "Bash"
+        ? { ...item(`tool:${n}`, n), type: "command_execution", input: SECRET, output: SECRET }
+        : {
+            ...item(`tool:${n}`, n),
+            type: "dynamic_tool",
+            toolName: name,
+            input: { to: SECRET },
+            output: SECRET,
+          },
+    ),
+    ...(past.stop === undefined
+      ? []
+      : [{ ...item("stop", 99), type: "run_interrupt_request" as const, message: past.stop }]),
+  ];
+};
+const superseded = (r: OrchestrationV2Run): OrchestrationV2RunAttempt => ({
+  id: RunAttemptId.make(`${r.id}:attempt:1`),
+  runId: r.id,
+  attemptOrdinal: 1,
+  rootNodeId: NodeId.make(`${r.id}:node:1`),
+  providerInstanceId: instance,
+  providerThreadId: context,
+  providerTurnId: ProviderTurnId.make(`${r.id}:turn:1`),
+  reason: "initial",
+  status: "superseded",
+  startedAt: at,
+  completedAt: at,
+});
+const stopLines = (context: string | undefined) =>
+  (context ?? "").split("\n").filter((line) => line.startsWith("The user stopped your last"));
+const ONE =
+  "The user stopped your last run before it finished, so your last answer may be cut off.";
+const began = (tools: string) =>
+  ` Tools that had begun: ${tools}. Each may have run in part or in full: look at what it did before you do it again.`;
+
+const EMAIL: Withdrawn = { what: "an email", tool: "gmail_send", count: 1, others: false };
+const withdrew = (named: string) =>
+  `The user's stop also withdrew what still waited for their approval, so it did not happen: ${named}. Do not bring it up or ask again unless the user does.`;
+
+it.effect.each<{
+  readonly after: string;
+  readonly past: ReadonlyArray<Past>;
+  readonly line?: string;
+  readonly withdrawn?: ReadonlyArray<Withdrawn>;
+  readonly withdrew?: string;
+  readonly bot?: Partial<BotRecord>;
+  readonly restarted?: true;
+}>([
+  {
+    after: "a stop before the first word",
+    past: [{ status: "interrupted", stop: USER, neverStarted: true }],
+    line: ONE,
+  },
+  {
+    after: "a stop in the middle of a tool",
+    past: [
+      { status: "completed", tools: ["web_open"] },
+      {
+        status: "interrupted",
+        stop: USER,
+        tools: ["mcp__rejects__gmail_send", "Bash", "Bash", `Read /home/${SECRET}`],
+      },
+    ],
+    line: ONE + began("gmail_send, shell command, another tool"),
+  },
+  {
+    after: "a stop a server restart cut short",
+    past: [{ status: "cancelled", stop: USER, tools: ["gmail_send"] }],
+    line: ONE + began("gmail_send"),
+  },
+  {
+    after: "two stops in a row",
+    past: [
+      { status: "interrupted", stop: USER, tools: ["gmail_send"] },
+      { status: "interrupted", stop: USER, tools: ["gmail_draft", "gmail_send"] },
+    ],
+    line:
+      "The user stopped your last 2 runs before they finished, so your last answers may be cut off." +
+      began("gmail_send, gmail_draft"),
+  },
+  {
+    after: "a stop, then a queued message the user took back",
+    past: [
+      { status: "interrupted", stop: USER, tools: ["gmail_send"] },
+      { status: "cancelled", neverStarted: true },
+    ],
+    line: ONE + began("gmail_send"),
+  },
+  {
+    after: "a stop, with a queued message still held",
+    past: [
+      { status: "interrupted", stop: USER },
+      { status: "queued", neverStarted: true },
+    ],
+    line: ONE,
+  },
+  {
+    after: "a stop, then an upkeep turn",
+    past: [
+      { status: "interrupted", stop: USER },
+      { status: "completed", message: "bots:keepwarm:run:1:1" },
+    ],
+    line: ONE,
+  },
+  {
+    after: "a stop, then a run the user rolled back",
+    past: [{ status: "interrupted", stop: USER }, { status: "rolled_back" }],
+    line: ONE,
+  },
+  {
+    after: "a stop, then a run that had the line",
+    past: [{ status: "interrupted", stop: USER, tools: ["gmail_send"] }, { status: "completed" }],
+  },
+  {
+    after: "a stop, then a run a server restart ended",
+    past: [{ status: "interrupted", stop: USER }, { status: "cancelled" }],
+  },
+  {
+    after: "a stop, then a run a new message replaced",
+    past: [
+      { status: "interrupted", stop: USER },
+      { status: "interrupted", stop: "Stopped to send a new message" },
+    ],
+  },
+  { after: "a finished run", past: [{ status: "completed", tools: ["gmail_send"] }] },
+  { after: "a stop that came after the run's end", past: [{ status: "completed", stop: USER }] },
+  { after: "a run that failed by itself", past: [{ status: "failed", tools: ["gmail_send"] }] },
+  {
+    after: "a run a new message replaced",
+    past: [{ status: "interrupted", stop: "Stopped to send a new message", tools: ["Bash"] }],
+  },
+  {
+    after: "a run a server restart ended",
+    past: [{ status: "cancelled", tools: ["gmail_send"] }],
+  },
+  {
+    after: "a stop and then a cleared chat",
+    past: [{ status: "interrupted", stop: USER, tools: ["gmail_send"] }],
+    bot: { historyFrom: "2026-11-05T12:00:01Z" },
+  },
+  {
+    after: "a stop, for a run restarted with a new message",
+    past: [{ status: "interrupted", stop: USER, tools: ["gmail_send"] }],
+    withdrawn: [EMAIL],
+    restarted: true,
+  },
+  {
+    after: "a stop that withdrew an email",
+    past: [{ status: "interrupted", stop: USER, tools: ["Bash", "gmail_send"] }],
+    withdrawn: [EMAIL],
+    line: ONE + began("shell command"),
+    withdrew: withdrew("an email (gmail_send)"),
+  },
+  {
+    after: "a stop that withdrew all its run had begun",
+    past: [{ status: "interrupted", stop: USER, tools: ["gmail_send", "tg_draft"] }],
+    withdrawn: [
+      { ...EMAIL, count: 2 },
+      { what: "a Telegram reply", tool: "tg_draft", count: 1, others: false },
+    ],
+    line: ONE,
+    withdrew: withdrew("an email (gmail_send, 2 of them), a Telegram reply (tg_draft)"),
+  },
+  {
+    after: "a stop that withdrew one email of two, the other one confirmed before",
+    past: [{ status: "interrupted", stop: USER, tools: ["gmail_send"] }],
+    withdrawn: [{ ...EMAIL, others: true }],
+    line: ONE + began("gmail_send"),
+    withdrew: withdrew("an email (gmail_send; not the other one, which was already decided)"),
+  },
+  {
+    after: "a stop too late to cut the last run off",
+    past: [{ status: "completed", stop: USER, tools: ["gmail_send"] }],
+    withdrawn: [EMAIL],
+    withdrew: withdrew("an email (gmail_send)"),
+  },
+])("the chat turn after $after names what the user stopped once", (row) =>
+  Effect.gen(function* () {
+    const next = run(chat, row.past.length + 1);
+    const turns = yield* botTurns(
+      [typed("and now?")],
+      {},
+      { ...homelab, ...row.bot },
+      [],
+      {
+        runs: [...row.past.map(pastRun), next],
+        turnItems: row.past.flatMap(pastItems),
+        attempts: row.restarted ? [superseded(next)] : [],
+      },
+      row.withdrawn,
+    );
+    const turnContext = yield* turns.forTurn({
+      run: next,
+      providerThreadId: context,
+      message: "and now?",
+    });
+    assert.include(turnContext, "Now: ");
+    assert.deepEqual(stopLines(turnContext), row.line === undefined ? [] : [row.line]);
+    assert.deepEqual(
+      (turnContext ?? "").split("\n").filter((line) => line.startsWith("The user's stop")),
+      row.withdrew === undefined ? [] : [row.withdrew],
+    );
+    assert.notInclude(turnContext, SECRET);
+  }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("open cards are settled once at server start and again at each stop", () =>
+  Effect.gen(function* () {
+    const bots = yield* Store.BotStore;
+    const settled = yield* Queue.unbounded<void>();
+    const events = yield* Queue.unbounded<never>();
+    const ready = yield* Deferred.make<void>();
+    yield* Layer.build(
+      Segments.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(Store.BotStore, bots),
+            Layer.mock(RunCards)({ settle: Effect.asVoid(Queue.offer(settled, undefined)) }),
+            Layer.mock(Lifecycle.ServerLifecycleEvents)({ awaitReady: Deferred.await(ready) }),
+            Layer.mock(Threads.ThreadManagementService)({
+              streamDomainEvents: Stream.fromQueue(events),
+            }),
+          ),
+        ),
+      ),
+    );
+    assert.isTrue(Option.isNone(yield* Queue.poll(settled)));
+    yield* Deferred.succeed(ready, undefined);
+    yield* Queue.take(settled);
+    const [tool, stop] = pastItems({ status: "running", stop: USER, tools: ["Bash"] }, 0);
+    for (const payload of [tool, stop])
+      yield* Queue.offer(events, { type: "turn-item.updated", threadId: chat, payload } as never);
+    yield* Queue.take(settled);
+    assert.isTrue(Option.isNone(yield* Queue.poll(settled)));
   }).pipe(Effect.provide(base)),
 );

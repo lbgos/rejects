@@ -6,6 +6,8 @@ import {
 } from "@t3tools/contracts";
 import { BOT_ACTIVE_TASKS_MAX, botToolNames } from "../mcp/BotTools.ts";
 import { type ChatLanguage, languageName } from "./language.ts";
+import type { Withdrawn } from "./RunCards.ts";
+import type { StoppedRuns } from "./segments.ts";
 import { skillIndex, skillsFor } from "./skills.ts";
 import { STEWARD_THREAD_ID } from "./steward.ts";
 
@@ -393,6 +395,26 @@ const clockLine = (now: number, timeZone: string) => {
   return `Now: ${part.weekday}, ${part.year}-${part.month}-${part.day} ${part.hour}:${part.minute} ${timeZone} (${part.timeZoneName}).`;
 };
 
+const stoppedLine = ({ runs, tools }: StoppedRuns) =>
+  [
+    runs === 1
+      ? "The user stopped your last run before it finished, so your last answer may be cut off."
+      : `The user stopped your last ${runs} runs before they finished, so your last answers may be cut off.`,
+    ...(tools.length === 0
+      ? []
+      : [
+          `Tools that had begun: ${tools.join(", ")}. Each may have run in part or in full: look at what it did before you do it again.`,
+        ]),
+  ].join(" ");
+
+const withdrawnLine = (cards: ReadonlyArray<Withdrawn>) => {
+  const named = cards.map(
+    ({ what, tool, count, others }) =>
+      `${what} (${tool}${count > 1 ? `, ${count} of them` : ""}${others ? "; not the other one, which was already decided" : ""})`,
+  );
+  return `The user's stop also withdrew what still waited for their approval, so it did not happen: ${named.join(", ")}. Do not bring it up or ask again unless the user does.`;
+};
+
 export const turnContext = (input: {
   readonly language: ChatLanguage;
   readonly now: number;
@@ -406,6 +428,8 @@ export const turnContext = (input: {
   readonly group?: { readonly with: ReadonlyArray<string>; readonly notes: string } | undefined;
   readonly recalled?: ReadonlyArray<string> | undefined;
   readonly previousWake?: { readonly at: string; readonly result: string } | undefined;
+  readonly stopped?: StoppedRuns | undefined;
+  readonly withdrawn?: ReadonlyArray<Withdrawn> | undefined;
   readonly unseen?: ReadonlyArray<{
     readonly role: "user" | "you";
     readonly at: string;
@@ -416,6 +440,8 @@ export const turnContext = (input: {
   [
     `Chat language: ${languageName[input.language]}. Write every line in it.`,
     clockLine(input.now, input.timeZone),
+    input.stopped === undefined ? undefined : stoppedLine(input.stopped),
+    input.withdrawn?.length ? withdrawnLine(input.withdrawn) : undefined,
     input.telegram
       ? "This message came from Telegram, where reply buttons do not show: write choices out instead of offer_replies. Another bot's chat is opened in the app, not in Telegram. A chart goes as send_telegram with html (a PNG photo, key figures in its caption), not html_render."
       : undefined,

@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { EnvironmentId, ProjectId, RunId, ThreadId } from "./baseSchemas.ts";
+import { CardRun, EnvironmentId, ProjectId, RunId, ThreadId } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
 
@@ -43,6 +43,7 @@ export const BotBridgeRequest = Schema.Struct({
   proposal: BotBridgeProposal,
   status: BotBridgeRequestStatus,
   targetTitle: Schema.optional(Schema.String),
+  openedBy: Schema.optionalKey(CardRun),
   createdAt: Schema.String,
   decidedAt: Schema.NullOr(Schema.String),
   threadId: Schema.NullOr(ThreadId),

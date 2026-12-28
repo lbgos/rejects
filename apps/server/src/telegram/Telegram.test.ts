@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import {
   type BotSummary,
   EventId,
+  CARD_WITHDRAWN,
   MessageId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2RunStatus,
@@ -26,6 +27,7 @@ import type * as NodeNet from "node:net";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { BotSwitch } from "../bots/BotSwitch.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import { makeTestRuns } from "../bots/RunCards.testkit.ts";
 import { storeAttachment } from "../bots/attachments.ts";
 import * as ServerConfig from "../config.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
@@ -310,22 +312,32 @@ const withTelegram = <A, E>(
     ),
   );
 
-const makeWorld = () => ({
-  secrets: new Map<string, Uint8Array>(),
-  mainBot: MAIN as ThreadId | undefined,
-  bots: [bot(MAIN, "Main"), bot(RESEARCH, "Research")],
-  sent: [] as Array<Threads.ThreadManagementSendInput>,
-  answer: "" as string | ReadonlyArray<string>,
-  failSends: 0,
-  speech: [] as Array<ReturnType<Speech.SpeechToText["Service"]["transcribe"]>>,
-  speechInputs: [] as Array<Speech.SpeechInput>,
-  telegramTurns: [] as ThreadId[],
-  onboarding: {} as BotStore.Onboarding,
-});
+const makeWorld = () => {
+  const world = {
+    secrets: new Map<string, Uint8Array>(),
+    mainBot: MAIN as ThreadId | undefined,
+    bots: [bot(MAIN, "Main"), bot(RESEARCH, "Research")],
+    sent: [] as Array<Threads.ThreadManagementSendInput>,
+    answer: "" as string | ReadonlyArray<string>,
+    failSends: 0,
+    speech: [] as Array<ReturnType<Speech.SpeechToText["Service"]["transcribe"]>>,
+    speechInputs: [] as Array<Speech.SpeechInput>,
+    telegramTurns: [] as ThreadId[],
+    onboarding: {} as BotStore.Onboarding,
+  };
+  return Object.assign(world, { runs: makeTestRuns(onboardings(world)) });
+};
+
+const onboardings = (world: { onboarding: BotStore.Onboarding }) =>
+  ({
+    onboarding: Effect.sync(() => world.onboarding),
+    updateOnboarding: (change) => Effect.sync(() => (world.onboarding = change(world.onboarding))),
+  }) satisfies Partial<BotStore.BotStore["Service"]>;
 
 const mocks = (world: ReturnType<typeof makeWorld>) =>
   Layer.mergeAll(
     FetchHttpClient.layer,
+    world.runs.layer,
     Layer.mock(ServerSecretStore.ServerSecretStore)({
       get: (name) => Effect.sync(() => Option.fromNullishOr(world.secrets.get(name))),
       set: (name, value) => Effect.sync(() => void world.secrets.set(name, value)),
@@ -336,9 +348,7 @@ const mocks = (world: ReturnType<typeof makeWorld>) =>
       get: (id) => Effect.sync(() => world.bots.find((b) => b.threadId === id)),
       list: Effect.sync(() => world.bots),
       sentToTelegram: (id) => Effect.sync(() => void world.telegramTurns.push(id)),
-      onboarding: Effect.sync(() => world.onboarding),
-      updateOnboarding: (change) =>
-        Effect.sync(() => (world.onboarding = change(world.onboarding))),
+      ...onboardings(world),
     }),
     Layer.mock(Threads.ThreadManagementService)({
       sendToThread: (input) =>
@@ -921,3 +931,39 @@ it("splits long text at line breaks within Telegram's limit", () => {
     [4096, 904],
   );
 });
+
+it.live.each([
+  { runs: "were read", broken: false, says: CARD_WITHDRAWN },
+  {
+    runs: "cannot be read",
+    broken: true,
+    says: "Could not check whether this card still counts. Try again.",
+  },
+])("Create after a stop approves nothing when the runs $runs", ({ broken, says }) =>
+  withTelegram({}, ({ telegram, fake, world }) =>
+    Effect.gen(function* () {
+      const { world: runs } = world.runs;
+      runs.start(MAIN, "r1");
+      runs.stop("r1");
+      runs.broken = broken;
+      world.onboarding = {
+        proposal: {
+          id: "p-1",
+          nonce: "n-1",
+          botThreadId: MAIN,
+          bots: [{ template: "mail", name: "Mail" }],
+          openedBy: { threadId: MAIN, runId: RunId.make("r1") },
+        },
+      };
+      fake.updates.push(tap(30, OWNER, "approve:n-1", 500));
+      yield* telegram.poll(0);
+      assert.deepEqual(fake.sent(), [
+        { method: "answerCallbackQuery", callback_query_id: "query-30", text: says },
+      ]);
+      assert.isUndefined(world.onboarding.proposal?.approved);
+      assert.deepEqual(world.sent, []);
+      const told = yield* world.runs.world.cards.withdrawnFrom([RunId.make("r1")]);
+      assert.equal(told[0]?.count, broken ? undefined : 1);
+    }),
+  ),
+);

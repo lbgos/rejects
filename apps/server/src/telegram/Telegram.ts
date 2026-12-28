@@ -38,6 +38,7 @@ import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { BotSwitch } from "../bots/BotSwitch.ts";
+import * as RunCards from "../bots/RunCards.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import { readAttachment, safeFileName, storeAttachment } from "../bots/attachments.ts";
 import { chatLanguageOf, type ChatLanguage } from "../bots/language.ts";
@@ -343,6 +344,7 @@ const make = Effect.gen(function* () {
   const http = yield* HttpClient.HttpClient;
   const bots = yield* BotStore.BotStore;
   const botSwitch = yield* BotSwitch;
+  const runCards = yield* RunCards.RunCards;
   const threads = yield* Threads.ThreadManagementService;
   const speech = yield* Speech.SpeechToText;
   const file = path.join(config.stateDir, "telegram.json");
@@ -691,7 +693,11 @@ const make = Effect.gen(function* () {
     if (!nonce || !main || !query.message || query.message.chat.id !== stored.owner.chatId)
       return yield* answer();
     const lang = yield* language(main);
+    const asked = (yield* bots.onboarding).proposal?.id ?? "";
+    const checked = yield* Effect.result(runCards.proposal(asked));
+    if (checked._tag === "Failure") return yield* answer(checked.failure.message);
     const proposal = (yield* bots.onboarding).proposal;
+    if (proposal?.withdrawn === true) return yield* answer(RunCards.WITHDRAWN[lang]);
     // The same id `toMain` sends, so only that message can use the approval.
     const messageId = telegramMessageId(query.message.chat.id, query.message.message_id);
     if (

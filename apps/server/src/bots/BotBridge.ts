@@ -48,6 +48,7 @@ import * as Store from "./BotStore.ts";
 import { forkParked } from "../serverActivation.ts";
 import { wakeMessage } from "./instructions.ts";
 import { chatLanguageOf } from "./language.ts";
+import * as RunCards from "./RunCards.ts";
 import { CallPolicy } from "../policy/CallPolicy.ts";
 
 /** A forwarded wait stays under T3 Connect's 100 s idle cut. */
@@ -723,6 +724,19 @@ const make = Effect.gen(function* () {
         entry.threadId === threadId,
     );
 
+  const runCards = yield* RunCards.RunCards;
+  const withdrawStopped = yield* runCards.attach(
+    RunCards.requestStore<BotBridgeRequest>({
+      kind: ({ proposal: { kind } }) => ({
+        what: "work on a linked machine",
+        tool: `bridge_${kind}`,
+      }),
+      rows: Effect.sync(() => state.requests),
+      update: (change) =>
+        mutate((current) => ({ ...current, requests: current.requests.map(change) })),
+    }),
+  );
+
   return BotBridge.of({
     access: (botThreadId) =>
       Effect.sync(() => {
@@ -874,6 +888,7 @@ const make = Effect.gen(function* () {
 
     propose: Effect.fn("BotBridge.propose")(function* (scope, proposal) {
       const bot = yield* callingBot(scope);
+      const openedBy = yield* runCards.openedBy(scope);
       const target = proposal.kind === "start" ? proposal.projectId : proposal.threadId;
       const op = `propose_${proposal.kind}`;
       yield* operable(bot.threadId, proposal.environmentId, op, target);
@@ -933,6 +948,7 @@ const make = Effect.gen(function* () {
         botThreadId: bot.threadId,
         proposal,
         ...(targetTitle === undefined ? {} : { targetTitle }),
+        ...(openedBy === undefined ? {} : { openedBy }),
         status: "pending",
         createdAt: yield* now,
         decidedAt: null,
@@ -978,7 +994,7 @@ const make = Effect.gen(function* () {
         status: "pending",
         next: "End your turn. The user approves or denies it in rejects. An approved run is watched for you.",
       });
-    }),
+    }, Effect.ensuring(runCards.settle)),
 
     cancel: Effect.fn("BotBridge.cancel")(function* (scope, input) {
       const bot = yield* callingBot(scope);
@@ -1076,7 +1092,7 @@ const make = Effect.gen(function* () {
               return yield* new BotBridgeError({ message: "That proposal is gone." });
             if (request.status !== "pending")
               return yield* new BotBridgeError({
-                message: `That proposal was already ${request.status}.`,
+                message: RunCards.answered(request, `That proposal was already ${request.status}.`),
               });
             const { proposal } = request;
             const target = proposal.kind === "start" ? proposal.projectId : proposal.threadId;
@@ -1185,6 +1201,9 @@ const make = Effect.gen(function* () {
               });
               return yield* settle({ status: "failed", error: refused.value });
             }
+            // Once the call is out, nobody can say that the work did not start. The card stays
+            // pending, so that a press after a cut-off repeats the call under the same id.
+            yield* settle({});
             // The exact payload the user read; the run there cannot exceed approval-required.
             const ran = yield* (
               proposal.kind === "start"
@@ -1255,6 +1274,14 @@ const make = Effect.gen(function* () {
           }),
         )
         .pipe(
+          // Before the lock, which the withdrawal takes itself.
+          (decision) =>
+            input.approve
+              ? withdrawStopped(input.requestId).pipe(
+                  Effect.mapError((error) => new BotBridgeError({ message: error.message })),
+                  Effect.andThen(decision),
+                )
+              : decision,
           // Watching reads over the link, outside the lock; a failed watch leaves the run running.
           Effect.tap((settled) =>
             settled.status === "approved" &&

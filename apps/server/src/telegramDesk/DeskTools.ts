@@ -12,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Memory from "../bots/BotMemoryStore.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import * as Records from "../bots/Records.ts";
+import { RunCards } from "../bots/RunCards.ts";
 import { ConnectionStore } from "../connections/ConnectionStore.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import { checkDraft } from "./extract.ts";
@@ -66,6 +67,7 @@ const make = Effect.gen(function* () {
   const store = yield* TelegramDeskStore;
   const records = yield* Records.Records;
   const replies = yield* Replies;
+  const runCards = yield* RunCards;
   const memory = yield* Effect.serviceOption(Memory.BotMemoryStore);
   const unavailable = Effect.mapError(
     () =>
@@ -167,6 +169,7 @@ const make = Effect.gen(function* () {
     }),
     draft: Effect.fn("DeskTools.draft")(function* (scope, input) {
       const bot = yield* callingBot(scope);
+      const openedBy = yield* runCards.openedBy(scope);
       const chat = (yield* boundChats(bot.threadId)).find((row) => row.chatId === input.chatId);
       if (chat === undefined)
         return yield* refuse("That chat is not bound to you. tg_chats lists yours.");
@@ -203,6 +206,7 @@ const make = Effect.gen(function* () {
           topic: "",
           why: input.why ?? "",
           at: answered.at,
+          openedBy,
         })
         .pipe(
           Effect.mapError(
@@ -216,7 +220,7 @@ const make = Effect.gen(function* () {
         chat: chat.title,
         status: "waiting for the user to send, edit or skip it",
       });
-    }),
+    }, Effect.ensuring(runCards.settle)),
     listRecords: Effect.fn("DeskTools.listRecords")(function* (scope, input) {
       const bot = yield* callingBot(scope);
       const { day } = yield* today;

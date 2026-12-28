@@ -25,6 +25,7 @@ import * as Semaphore from "effect/Semaphore";
 import { ChildProcessSpawner } from "effect/process";
 import * as BotNotifications from "../bots/BotNotifications.ts";
 import { chatLanguageOf } from "../bots/language.ts";
+import * as RunCards from "../bots/RunCards.ts";
 import * as ServerConfig from "../config.ts";
 import { ConnectionsError } from "../connections/ConnectionsError.ts";
 import { makeContinuations } from "../connections/continuation.ts";
@@ -336,6 +337,15 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const runCards = yield* RunCards.RunCards;
+  const withdrawStopped = yield* runCards.attach(
+    RunCards.requestStore<LabChangeRequest>({
+      kind: () => ({ what: "a change on a lab host", tool: "lab_shell" }),
+      rows: Effect.map(readRequests, (file) => file.requests),
+      update: (change) => mutate((file) => ({ requests: file.requests.map(change) })),
+    }),
+  );
+
   return LabShell.of({
     read: Effect.fn("LabShell.read")(function* (scope, host, input) {
       const { lab, bot } = yield* callerSettings(scope);
@@ -373,6 +383,7 @@ const make = Effect.gen(function* () {
 
     propose: Effect.fn("LabShell.propose")(function* (scope, host, script, why) {
       const { lab, bot } = yield* callerSettings(scope);
+      const openedBy = yield* runCards.openedBy(scope);
       yield* addressOf(lab, host);
       if (script.trim() === "") return yield* refuse("The script is empty.");
       if (script.length > LAB_SCRIPT_MAX)
@@ -388,6 +399,7 @@ const make = Effect.gen(function* () {
         host,
         script,
         why,
+        ...(openedBy === undefined ? {} : { openedBy }),
         status: "pending",
         createdAt: yield* now,
         decidedAt: null,
@@ -425,23 +437,26 @@ const make = Effect.gen(function* () {
         status: "waiting for the user",
         next: "End your turn. A card in this chat shows the user this exact script. It runs once as root only if they approve; you are woken with its output.",
       });
-    }),
+    }, Effect.ensuring(runCards.settle)),
 
     state: readRequests,
 
     decide: Effect.fn("LabShell.decide")(function* (id, approve) {
+      if (approve) yield* withdrawStopped(id).pipe(Effect.mapError((e) => fail(e.message)));
       const decidedAt = yield* now;
       // Taken out of pending under the lock, so a second tap or a replay finds it decided.
-      const taken: { request?: LabChangeRequest } = {};
+      const taken: { request?: LabChangeRequest; closed?: LabChangeRequest } = {};
       yield* mutate((file) => ({
         requests: file.requests.map((r) => {
-          if (r.id !== id || r.status !== "pending") return r;
+          if (r.id !== id) return r;
+          if (r.status !== "pending") return (taken.closed = r);
           taken.request = r;
           return { ...r, status: approve ? "running" : "denied", decidedAt };
         }),
       }));
       const request = taken.request;
-      if (request === undefined) return yield* fail("This change was already answered.");
+      if (request === undefined)
+        return yield* fail(RunCards.answered(taken.closed, "This change was already answered."));
       const decided: LabChangeRequest = {
         ...request,
         status: approve ? "running" : "denied",

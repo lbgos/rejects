@@ -36,14 +36,20 @@ import {
 } from "./memory.ts";
 import { chatLanguage, chatLanguageOf, type ChatLanguage } from "./language.ts";
 import {
+  endedEarly,
   nextContextStep,
   reactedMessages,
+  runsBefore,
+  STOP_ITEM_TYPES,
+  stoppedByUser,
   unseenMessages,
   wakeAnswer,
   wakeResultMessage,
   wakeSummary,
 } from "./segments.ts";
+import * as RunCards from "./RunCards.ts";
 import * as Projections from "../orchestration-v2/ProjectionStore.ts";
+import { USER_STOP_REASON } from "../orchestration-v2/RunExecutionService.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Lifecycle from "../serverLifecycleEvents.ts";
 
@@ -103,6 +109,7 @@ export const turnsLayer = Layer.effect(
     const bots = yield* Store.BotStore;
     const memory = yield* Memory.BotMemoryStore;
     const projections = yield* Projections.ProjectionStoreV2;
+    const runCards = yield* RunCards.RunCards;
     // Lives in memory: after a restart a thread may see a note recalled once more.
     const seenBy = new Map<string, Seen>();
     const seenIn = (providerThreadId: string) => {
@@ -201,6 +208,37 @@ export const turnsLayer = Layer.effect(
         ),
       );
 
+    const stoppedBefore = Effect.fn("BotTurns.stoppedBefore")(function* (
+      runs: ReadonlyArray<OrchestrationV2Run>,
+      run: OrchestrationV2Run,
+      historyFromMs: number | undefined,
+    ) {
+      const earlier = runsBefore({ runs, run, historyFromMs });
+      const ended = endedEarly(earlier);
+      // A stop can come too late to cut the last run off and still end its cards.
+      const asked = ended.length === 0 ? earlier.slice(0, 1) : ended;
+      if (asked.length === 0) return {};
+      const { attempts, turnItems } = yield* projections.getThreadRecords(
+        run.threadId,
+        ["attempts", "turnItems"],
+        { turnItemRunIds: asked.map((r) => r.id), turnItemTypes: STOP_ITEM_TYPES },
+      );
+      // A new message can restart a run; the attempt it replaced already carried the line.
+      const told = attempts.some(
+        (attempt) =>
+          attempt.runId === run.id &&
+          attempt.status === "superseded" &&
+          attempt.providerTurnId !== null,
+      );
+      if (told) return {};
+      const withdrawn = yield* runCards.withdrawnFrom(asked.map((r) => r.id));
+      const cut = stoppedByUser({ ended, items: turnItems, userReason: USER_STOP_REASON });
+      // A tool that only opened a card did nothing else: it is named once, with the withdrawn ones.
+      const undone = withdrawn.filter((card) => !card.others).map((card) => card.tool);
+      const stopped = cut && { ...cut, tools: cut.tools.filter((tool) => !undone.includes(tool)) };
+      return { stopped, withdrawn };
+    });
+
     // A standalone bot gets no notes, in its chat or its wakes: the shared ones come from the
     // other bots' chats.
     return BotTurns.of({
@@ -252,6 +290,7 @@ export const turnsLayer = Layer.effect(
           language: chatLanguage(records.messages),
           ...clock,
           telegram: isTelegramMessage(run.userMessageId),
+          ...(yield* stoppedBefore(records.runs, run, historyFromMs)),
           ...(bot.standalone
             ? {}
             : yield* notes({
@@ -286,6 +325,7 @@ export const layer = Layer.effectDiscard(
     const lifecycle = yield* Lifecycle.ServerLifecycleEvents;
     const timers = yield* FiberMap.make<ThreadId>();
     const botSwitch = yield* BotSwitch;
+    const runCards = yield* RunCards.RunCards;
 
     // A nudge reads the whole context at a tenth of its price; it never takes a bot to its cap.
     const nudgeFits = Effect.fn("BotSegments.nudgeFits")(function* (threadId: ThreadId) {
@@ -450,9 +490,14 @@ export const layer = Layer.effectDiscard(
         ),
     );
 
+    const scope = yield* Effect.scope;
+    // For a stop that a restart cut off from its cards.
+    yield* lifecycle.awaitReady.pipe(Effect.andThen(runCards.settle), Effect.forkScoped);
     yield* threads.streamDomainEvents.pipe(
       Stream.runForEach((event) =>
         Effect.gen(function* () {
+          if (event.type === "turn-item.updated" && event.payload.type === "run_interrupt_request")
+            yield* Effect.forkIn(runCards.settle, scope);
           if (event.type !== "run.updated") return;
           const run = event.payload;
           if (

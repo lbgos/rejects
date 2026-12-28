@@ -2,6 +2,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  CARD_WITHDRAWN,
+  type LabChangeRequest,
   type BotRecord,
   EnvironmentId,
   ProjectId,
@@ -18,6 +20,7 @@ import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import { makeTestRuns } from "../bots/RunCards.testkit.ts";
 import * as ServerConfig from "../config.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -127,9 +130,11 @@ const setup = (woken: Deferred.Deferred<string>, child: FakeProcess = printed("D
       }),
     );
   });
+  const runs = makeTestRuns();
   const layer = LabShell.layer.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
+        runs.layer,
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-lab-" }),
         Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Layer.mock(BotStore.BotStore)({
@@ -185,7 +190,7 @@ const setup = (woken: Deferred.Deferred<string>, child: FakeProcess = printed("D
       ),
     };
   });
-  return { layer, spawned, configure };
+  return { layer, spawned, configure, runs: runs.world };
 };
 
 it.effect("a read runs at once as homelab-ro on a listed host, and is audited", () =>
@@ -429,5 +434,40 @@ it.effect("a run a restart interrupted is failed and its bot told, never run aga
       );
       assert.lengthOf(spawned, 0);
     }).pipe(Effect.scoped, Effect.provide(layer));
+  }),
+);
+
+it.effect("a stop withdraws the change its run proposed: approving it runs nothing", () =>
+  Effect.gen(function* () {
+    const { layer, spawned, configure, runs } = setup(yield* Deferred.make<string>());
+    yield* Effect.gen(function* () {
+      yield* configure;
+      const lab = yield* LabShell.LabShell;
+      runs.start("homelab", "r1");
+      yield* lab.propose(chat, "media1", "systemctl restart navidrome", "Restart");
+      yield* lab.propose(chat, "media1", "id", "Look");
+      const [{ id }, other] = (yield* lab.state).requests as [LabChangeRequest, LabChangeRequest];
+      // A Deny asks nothing of the run.
+      runs.broken = true;
+      assert.match((yield* Effect.flip(lab.decide(other.id, true))).message, /Try again/);
+      assert.strictEqual((yield* lab.decide(other.id, false)).status, "denied");
+      runs.broken = false;
+      runs.stop("r1");
+      assert.strictEqual((yield* Effect.flip(lab.decide(id, true))).message, CARD_WITHDRAWN);
+      assert.deepInclude((yield* lab.state).requests[0], {
+        status: "denied",
+        error: CARD_WITHDRAWN,
+      });
+      assert.match(
+        (yield* Effect.flip(lab.propose(chat, "media1", "id", "Look"))).message,
+        /stopped this run/,
+      );
+      // A stop while the call still saves its card.
+      runs.start("homelab", "r2");
+      runs.afterLook = Effect.sync(() => runs.stop("r2"));
+      yield* lab.propose(chat, "media1", "id", "Look");
+      assert.strictEqual((yield* lab.state).requests[2]?.error, CARD_WITHDRAWN);
+      assert.lengthOf(spawned, 0);
+    }).pipe(Effect.provide(layer));
   }),
 );

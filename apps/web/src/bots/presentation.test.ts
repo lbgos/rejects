@@ -455,6 +455,7 @@ describe("botTurnOffers", () => {
       proposal: null,
       handOff: { bot: "Music", draft: "something calm" },
       expiresAt: now + BOT_OFFER_TTL_MS,
+      stopped: false,
     });
     const proposed = call(
       "propose",
@@ -470,6 +471,17 @@ describe("botTurnOffers", () => {
       proposal: "p1",
       handOff: { bot: "Music", draft: "something calm" },
       expiresAt: now + BOT_OFFER_TTL_MS,
+      stopped: false,
+    });
+    const stop = {
+      id: "stop",
+      kind: "event",
+      createdAt: at,
+      projectedItem: { item: { type: "run_interrupt_request", runId: null } },
+    } as unknown as TimelineEntry;
+    expect(botTurnOffers([...entries, proposed, stop], now)).toMatchObject({
+      proposal: "p1",
+      stopped: true,
     });
   });
 
@@ -553,7 +565,7 @@ describe("botTurnOffers", () => {
   });
 
   it("offers nothing once the user writes, or for failed and malformed calls", () => {
-    const none = { replies: [], proposal: null, handOff: null, expiresAt: null };
+    const none = { replies: [], proposal: null, handOff: null, expiresAt: null, stopped: false };
     expect(
       botTurnOffers([call("r", "mcp__t3-code__offer_replies", { replies: ["A"] }), user("u")], now),
     ).toEqual(none);

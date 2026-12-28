@@ -1,10 +1,12 @@
 import { assert, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Memory from "../bots/BotMemoryStore.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import * as Records from "../bots/Records.ts";
+import { RunCards } from "../bots/RunCards.ts";
+import { makeTestRuns } from "../bots/RunCards.testkit.ts";
 import { ConnectionStore } from "../connections/ConnectionStore.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
 import * as DeskTools from "./DeskTools.ts";
@@ -69,7 +71,9 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const cards: Array<NewReply> = [];
-      const tools = yield* DeskTools.DeskTools.pipe(
+      const runs = makeTestRuns();
+      runs.world.start(BOT, "r1");
+      const [tools, cardsOfRuns] = yield* Effect.all([DeskTools.DeskTools, RunCards]).pipe(
         Effect.provide(
           DeskTools.layer.pipe(
             Layer.provide(
@@ -110,6 +114,7 @@ it.effect(
                 }),
               ),
             ),
+            Layer.provideMerge(runs.layer),
           ),
         ),
       );
@@ -133,5 +138,20 @@ it.effect(
           [-100, "b", 1, "Оплата тут: https://pay.example/staff"],
         ],
       );
+      assert.deepStrictEqual(cards[0]?.openedBy, { threadId: BOT, runId: RunId.make("r1") });
+      runs.world.stop("r1");
+      assert.match(yield* draft(-100, "До 18:00"), /stopped this run/);
+      // A stop while the call still saves its card.
+      let settled = 0;
+      yield* cardsOfRuns.attach({
+        cards: Effect.sync(() => {
+          settled += 1;
+          return [];
+        }),
+        withdraw: () => Effect.void,
+      });
+      runs.world.start(BOT, "r2");
+      yield* draft(-100, "До 18:00");
+      assert.strictEqual(settled, 1);
     }),
 );

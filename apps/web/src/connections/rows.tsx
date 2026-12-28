@@ -1,3 +1,4 @@
+import { CARD_WITHDRAWN } from "@t3tools/contracts";
 import { ChevronRightIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { SECTION_TITLE, SHEET_LIST } from "../bots/panelStyles";
@@ -14,6 +15,30 @@ export const clock = (at: string) =>
     minute: "2-digit",
     hour12: false,
   });
+
+/** Open, or withdrawn by a stop since the chat's newest run began: it stays until the chat goes on. */
+export const cardShown = (
+  card: {
+    readonly status: string;
+    readonly error: string | null;
+    readonly decidedAt: string | null;
+  },
+  since: string | null,
+) =>
+  card.status === "pending" ||
+  (card.error === CARD_WITHDRAWN &&
+    since !== null &&
+    card.decidedAt !== null &&
+    Date.parse(card.decidedAt) >= Date.parse(since));
+
+/** In place of a withdrawn card's buttons. */
+export function CardWithdrawn() {
+  return (
+    <p className="mt-1.5 text-xs text-muted-foreground max-md:text-bot-footnote">
+      {t(CARD_WITHDRAWN)}
+    </p>
+  );
+}
 
 export const failed = (error: unknown) =>
   toastManager.add({

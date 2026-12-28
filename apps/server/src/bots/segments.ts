@@ -240,6 +240,102 @@ export const wakeSummary = (reply: string) =>
     WAKE_SUMMARY_CHARS,
   );
 
+const TOOL_ITEM_NAMES: Partial<Record<OrchestrationV2TurnItem["type"], string>> = {
+  command_execution: "shell command",
+  file_change: "file edit",
+  file_search: "file search",
+  web_search: "web search",
+  subagent: "subagent",
+};
+/** Some providers put a call's title, arguments included, where its name belongs. */
+const PLAIN_TOOL_NAME = /^[\w.-]{1,64}$/;
+
+/** The turn items `stoppedByUser` reads. */
+export const STOP_ITEM_TYPES: ReadonlyArray<OrchestrationV2TurnItem["type"]> = [
+  "run_interrupt_request",
+  "dynamic_tool",
+  "command_execution",
+  "file_change",
+  "file_search",
+  "web_search",
+  "subagent",
+];
+
+/** The runs before `run` that the model still knows of, newest first. */
+export function runsBefore(input: {
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly run: Pick<OrchestrationV2Run, "ordinal">;
+  readonly historyFromMs?: number | undefined;
+}): ReadonlyArray<OrchestrationV2Run> {
+  return input.runs
+    .filter(
+      (r) =>
+        r.ordinal < input.run.ordinal &&
+        r.status !== "queued" &&
+        // The provider's conversation went back to before it, so whatever it was told is gone.
+        r.status !== "rolled_back" &&
+        !isBotUpkeepMessage(r.userMessageId) &&
+        DateTime.toEpochMillis(r.requestedAt) >= (input.historyFromMs ?? 0),
+    )
+    .toSorted((left, right) => right.ordinal - left.ordinal);
+}
+
+/** Those right before it that ended early; who ended them is in their turn items. */
+export function endedEarly(earlier: ReadonlyArray<OrchestrationV2Run>) {
+  const end = earlier.findIndex((r) => r.status !== "interrupted" && r.status !== "cancelled");
+  return end === -1 ? earlier : earlier.slice(0, end);
+}
+
+/** A stop on a chat whose run had ended by itself, or by a restart, cut nothing off. */
+export const endedBefore = (
+  run: Pick<OrchestrationV2Run, "status" | "completedAt">,
+  stop: Pick<OrchestrationV2TurnItem, "startedAt">,
+) =>
+  (run.status === "completed" || run.status === "failed" || run.status === "cancelled") &&
+  run.completedAt !== null &&
+  stop.startedAt !== null &&
+  DateTime.toEpochMillis(stop.startedAt) > DateTime.toEpochMillis(run.completedAt);
+
+export interface StoppedRuns {
+  readonly runs: number;
+  /** Names only, in the order they began. */
+  readonly tools: ReadonlyArray<string>;
+}
+
+/** What the user stopped since the last run that ended any other way. */
+export function stoppedByUser(input: {
+  readonly ended: ReturnType<typeof endedEarly>;
+  readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly userReason: string;
+}): StoppedRuns | undefined {
+  const stopped: OrchestrationV2Run[] = [];
+  for (const run of input.ended) {
+    const request = input.items.find(
+      (item) => item.runId === run.id && item.type === "run_interrupt_request",
+    );
+    if (
+      request?.type === "run_interrupt_request" &&
+      request.message === input.userReason &&
+      !endedBefore(run, request)
+    )
+      stopped.unshift(run);
+    // A message taken back from the queue never ran.
+    else if (request !== undefined || run.startedAt !== null) break;
+  }
+  if (stopped.length === 0) return undefined;
+  const names = stopped.flatMap((run) =>
+    input.items
+      .filter((item) => item.runId === run.id)
+      .toSorted((left, right) => left.ordinal - right.ordinal)
+      .flatMap((item) => {
+        if (item.type !== "dynamic_tool") return TOOL_ITEM_NAMES[item.type] ?? [];
+        const name = (item.toolName ?? "").replace(/^.*__/, "");
+        return PLAIN_TOOL_NAME.test(name) ? name : "another tool";
+      }),
+  );
+  return { runs: stopped.length, tools: [...new Set(names)] };
+}
+
 type Message = Pick<
   OrchestrationV2ConversationMessage,
   "id" | "runId" | "role" | "text" | "streaming" | "createdAt"
