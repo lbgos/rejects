@@ -60,7 +60,6 @@ const BOT_TOOL_NAMES = [
   "notify_user",
   "update_memory",
   "memory_search",
-  "hand_off",
   "offer_replies",
   "react",
   "status",
@@ -184,7 +183,6 @@ const BRIDGED_BOT_TOOL_NAMES = [
   "notify_user",
   "update_memory",
   "memory_search",
-  "hand_off",
   "offer_replies",
   "react",
   "status",
@@ -424,7 +422,6 @@ export const botScope = Effect.fn("BotTools.botScope")(function* (
 const BOT_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "update_memory",
   "memory_search",
-  "hand_off",
   "offer_replies",
   "react",
   "status",

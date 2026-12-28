@@ -470,7 +470,10 @@ const make = Effect.gen(function* () {
       ? Effect.fail(new BotStoreError({ operation: "duplicate" }))
       : save({
           ...state,
-          bots: [...state.bots.filter((b) => b.threadId !== bot.threadId), bot],
+          // Its place stays: the order is part of every other bot's instructions and so of their caches.
+          bots: state.bots.some((b) => b.threadId === bot.threadId)
+            ? state.bots.map((b) => (b.threadId === bot.threadId ? bot : b))
+            : [...state.bots, bot],
           ...(addedBot(bot) ? { localSignInClosed: true } : {}),
         });
   const assertBudget = Effect.fn("BotStore.assertBudget")(function* (id: ThreadId) {

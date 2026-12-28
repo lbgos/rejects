@@ -18,11 +18,13 @@ import {
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as BotNotifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import { type BotsOffError, BotSwitch } from "../bots/BotSwitch.ts";
 import { chatLanguageOf } from "../bots/language.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
@@ -39,8 +41,17 @@ const RESULT_CHARS = 20_000;
  * owner's, and the owner reaches it through Main.
  */
 export const connectNotSetUp = (service: OAuthService, mainName: string) =>
-  `Connecting a ${OAUTH_SERVICE_LABEL[service]} account is not set up on this server yet, and setting it up is not for you or this chat. Call hand_off to ${mainName} with the user's request and say in one line that ${mainName} will take it from here.`;
+  `Connecting a ${OAUTH_SERVICE_LABEL[service]} account is not set up on this server yet, and setting it up is not for you or this chat. Say in one line to open ${mainName}'s chat and what to write there.`;
 const MAX_PENDING_SENDS = 5;
+const MAYBE_SENT = "The email may have been sent: look in Sent before sending it again.";
+/** On the card from the press until the result is saved, so also when the server stops in between. */
+const NO_RESULT = `The send was started and has no result yet. ${MAYBE_SENT}`;
+/** Whether Gmail may have taken the send all the same. The vault's other refusals come before it. */
+const maybeSent = (e: Vault.VaultCallError) =>
+  e.unavailable ||
+  /^(The vault|Gmail did not answer|Gmail answered 5|Gmail's response was unexpected)/.test(
+    e.message,
+  );
 
 const VaultAccounts = Schema.Struct({ oauthAccounts: Schema.Array(MailAccount) });
 const Link = Schema.Struct({ handle: Schema.String, origin: Schema.String });
@@ -120,11 +131,14 @@ export class MailAccounts extends Context.Service<
       address: string,
       draftId: string,
     ) => Effect.Effect<string, OrchestratorMcpFailure>;
-    /** The user's answer on the card. Confirm sends that draft once, as the user saw it. */
+    /**
+     * The user's answer on the card. Confirm sends that draft once, as the user saw it. It is
+     * refused while bots are off, and switching them off waits for a send under way.
+     */
     readonly decideSend: (
       id: string,
       approve: boolean,
-    ) => Effect.Effect<MailSendRequest, ConnectionsError>;
+    ) => Effect.Effect<MailSendRequest, ConnectionsError | BotsOffError>;
     readonly disconnect: (id: string) => Effect.Effect<void, ConnectionsError>;
   }
 >()("t3/connections/MailAccounts") {}
@@ -137,6 +151,8 @@ const make = Effect.gen(function* () {
   const threads = yield* Threads.ThreadManagementService;
   const crypto = yield* SecureRandom.SecureRandom;
   const { startedByUser, continueTask } = yield* makeContinuations;
+  const botSwitch = yield* BotSwitch;
+  const decisions = yield* Effect.scope;
 
   const fail = (message: string) => new ConnectionsError({ message });
   const refuse = (message: string) =>
@@ -381,57 +397,72 @@ const make = Effect.gen(function* () {
       });
     }),
 
-    decideSend: Effect.fn("MailAccounts.decideSend")(function* (id, approve) {
-      const decidedAt = yield* now;
-      // Taken out of pending under the store lock, so a second tap or a replay finds it decided.
-      const taken: { request?: MailSendRequest } = {};
-      yield* store
-        .mutate((file) => ({
-          ...file,
-          sends: file.sends.map((s) => {
-            if (s.id !== id || s.status !== "pending") return s;
-            taken.request = s;
-            return withoutCard({ ...s, status: approve ? "sent" : "denied", decidedAt });
-          }),
-        }))
-        .pipe(Effect.mapError((e) => fail(e.message)));
-      const request = taken.request;
-      if (request === undefined) return yield* fail("This email was already answered.");
-      if (!approve) return withoutCard({ ...request, status: "denied", decidedAt });
-      const account = (yield* accounts.pipe(Effect.mapError((e) => fail(e.message)))).find(
-        (a) => a.id === request.accountId,
-      );
-      const sent =
-        account === undefined
-          ? Effect.fail(fail(`${request.address} is no longer connected.`))
-          : op(
-              account,
-              "send",
-              { draftId: request.draftId, messageId: request.messageId },
-              "user",
-            ).pipe(Effect.mapError((e) => fail(e.message)));
-      const outcome = yield* Effect.result(sent);
-      if (outcome._tag === "Failure") {
-        const error = outcome.failure.message;
-        yield* settle(id, { status: "failed", error });
+    decideSend: Effect.fn("MailAccounts.decideSend")(
+      function* (id, approve) {
+        const decidedAt = yield* now;
+        // Taken out of pending under the store lock, so a second tap or a replay finds it decided.
+        const taken: { request?: MailSendRequest } = {};
+        yield* store
+          .mutate((file) => ({
+            ...file,
+            sends: file.sends.map((s) => {
+              if (s.id !== id || s.status !== "pending") return s;
+              taken.request = s;
+              return withoutCard({
+                ...s,
+                status: approve ? "failed" : "denied",
+                error: approve ? NO_RESULT : null,
+                decidedAt,
+              });
+            }),
+          }))
+          .pipe(Effect.mapError((e) => fail(e.message)));
+        const request = taken.request;
+        if (request === undefined) return yield* fail("This email was already answered.");
+        if (!approve) return withoutCard({ ...request, status: "denied", decidedAt });
+        const notSent = (message: string) => ({ message, unknown: false });
+        const outcome = yield* Effect.gen(function* () {
+          const account = (yield* accounts.pipe(Effect.mapError((e) => notSent(e.message)))).find(
+            (a) => a.id === request.accountId,
+          );
+          if (account === undefined)
+            return yield* Effect.fail(notSent(`${request.address} is no longer connected.`));
+          yield* op(
+            account,
+            "send",
+            { draftId: request.draftId, messageId: request.messageId },
+            "user",
+          ).pipe(Effect.mapError((e) => ({ message: e.message, unknown: maybeSent(e) })));
+        }).pipe(Effect.result);
+        if (outcome._tag === "Failure") {
+          const { message, unknown } = outcome.failure;
+          const error = unknown ? `${message} ${MAYBE_SENT}` : message;
+          yield* settle(id, { status: "failed", error }).pipe(Effect.ignore({ log: true }));
+          yield* continueTask({
+            id: `mail:send:${id}`,
+            botThreadId: request.botThreadId,
+            writes: true,
+            title: `Email to ${recipients(request)} ${unknown ? "not confirmed" : "not sent"}`,
+            line: `The user confirmed the email to ${recipients(request)}, but ${unknown ? "whether it was sent is unknown" : "it was not sent"}: ${message}${unknown ? " Do not draft or send it again. Tell the user to look in Sent." : ""}`,
+            ended: unknown,
+          });
+          return yield* fail(error);
+        }
+        yield* settle(id, { status: "sent", error: null }).pipe(Effect.ignore({ log: true }));
         yield* continueTask({
           id: `mail:send:${id}`,
           botThreadId: request.botThreadId,
           writes: true,
-          title: `Email to ${recipients(request)} not sent`,
-          line: `The user confirmed the email to ${recipients(request)}, but it was not sent: ${error}`,
+          title: `Sent to ${recipients(request)}`,
+          line: `The user confirmed and the email "${request.subject}" to ${recipients(request)} was sent from ${request.address}.`,
         });
-        return yield* fail(error);
-      }
-      yield* continueTask({
-        id: `mail:send:${id}`,
-        botThreadId: request.botThreadId,
-        writes: true,
-        title: `Sent to ${recipients(request)}`,
-        line: `The user confirmed and the email "${request.subject}" to ${recipients(request)} was sent from ${request.address}.`,
-      });
-      return withoutCard({ ...request, status: "sent", decidedAt });
-    }),
+        return withoutCard({ ...request, status: "sent", decidedAt });
+      },
+      // Held here, not by the request: the send outlives a closed page, and Off must wait for it.
+      (decision, _id, approve) => (approve ? botSwitch.hold(decision) : decision),
+      Effect.forkIn(decisions),
+      Effect.flatMap(Fiber.join),
+    ),
 
     disconnect: Effect.fn("MailAccounts.disconnect")(function* (id) {
       yield* vault

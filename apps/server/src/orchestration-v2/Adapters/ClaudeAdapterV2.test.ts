@@ -661,6 +661,16 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     assert.notInclude(append.append, "pull_request_linking");
     assert.notInclude(append.append, "T3 Code orchestration");
     assert.equal(bot.title, "Bot chat");
+    // A resume sends the recorded prompt unless told not to, and the job would stay the old one.
+    assert.deepInclude(
+      ClaudeAdapterV2.makeClaudeQueryOptions({
+        ...base,
+        resume: true,
+        standingInstructions: "You are Ada.",
+      }).systemPrompt,
+      { snapshot: false },
+    );
+    assert.notProperty(ClaudeAdapterV2.makeClaudeQueryOptions(base).systemPrompt, "snapshot");
     // A bot loads no project or local settings from its workspace; a coding thread keeps them.
     assert.deepEqual(bot.settingSources, ["user"]);
     assert.isUndefined(ClaudeAdapterV2.makeClaudeQueryOptions(base).settingSources);

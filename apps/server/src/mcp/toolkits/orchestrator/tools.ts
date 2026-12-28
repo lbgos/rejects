@@ -155,21 +155,6 @@ const MemorySearchTool = Tool.make("memory_search", {
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
 
-const HandOffTool = Tool.make("hand_off", {
-  description:
-    "Show the user a button that opens another bot's chat with `draft` in its composer, for a request that is that bot's job. The user sends it; nothing reaches the other bot until then.",
-  parameters: Schema.Struct({
-    bot: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(60)),
-    draft: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2000)),
-  }),
-  success: Schema.Struct({ bot: Schema.String, next: Schema.String }),
-  failure: OrchestratorMcpFailure,
-  failureMode: "return",
-  dependencies,
-})
-  .annotate(Tool.Title, "Hand off to a bot")
-  .annotate(Tool.Destructive, false);
-
 const OfferRepliesTool = Tool.make("offer_replies", {
   description:
     "Show up to 4 short answers as buttons under your reply. A tap sends that text as the user's message. They disappear once the user writes.",
@@ -501,7 +486,6 @@ export const OrchestratorToolkit = Toolkit.make(
   NotifyUserTool,
   UpdateMemoryTool,
   MemorySearchTool,
-  HandOffTool,
   OfferRepliesTool,
   ReactTool,
   StatusTool,

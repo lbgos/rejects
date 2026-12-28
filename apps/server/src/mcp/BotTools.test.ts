@@ -47,7 +47,6 @@ const tools = [
   "offer_replies",
   "react",
   "status",
-  "hand_off",
   "bridge_read",
   "bridge_watch",
   "bridge_start",
@@ -118,7 +117,6 @@ it.effect.each([
       "offer_replies",
       "react",
       "status",
-      "hand_off",
       "t3_thread_send",
       "delegate_task",
       "cortex_search",
@@ -147,7 +145,6 @@ it.effect.each([
       "offer_replies",
       "react",
       "status",
-      "hand_off",
       "t3_thread_send",
       "delegate_task",
       "cortex_search",
@@ -162,15 +159,7 @@ it.effect.each([
   {
     who: "a bot with bridge read",
     allowed: botToolNames({ bridge: "read" }),
-    sees: [
-      "notify_user",
-      "offer_replies",
-      "react",
-      "status",
-      "hand_off",
-      "bridge_read",
-      "bridge_watch",
-    ],
+    sees: ["notify_user", "offer_replies", "react", "status", "bridge_read", "bridge_watch"],
   },
   {
     who: "a bot with bridge operate",
@@ -180,7 +169,6 @@ it.effect.each([
       "offer_replies",
       "react",
       "status",
-      "hand_off",
       "bridge_read",
       "bridge_watch",
       "bridge_start",
@@ -196,7 +184,6 @@ it.effect.each([
       "offer_replies",
       "react",
       "status",
-      "hand_off",
       "cortex_search",
       "mail_search",
       "mail_read",
@@ -214,7 +201,6 @@ it.effect.each([
       "offer_replies",
       "react",
       "status",
-      "hand_off",
       "cortex_search",
       "mail_search",
       "mail_read",
@@ -246,7 +232,6 @@ it.effect.each([
       "offer_replies",
       "react",
       "status",
-      "hand_off",
       "t3_thread_send",
       "delegate_task",
       "cortex_search",
@@ -284,7 +269,6 @@ it.effect.each([
       "offer_replies",
       "react",
       "status",
-      "hand_off",
       "cortex_search",
       "mail_search",
       "mail_read",
@@ -365,7 +349,6 @@ it.effect.each([
       "offer_replies",
       "react",
       "status",
-      "hand_off",
       "cortex_search",
       "mail_search",
       "mail_read",
@@ -384,7 +367,6 @@ it.effect.each([
       "offer_replies",
       "react",
       "status",
-      "hand_off",
       "bridge_read",
       "bridge_watch",
       "read_skill",
@@ -514,8 +496,6 @@ it.effect("wakes and workers act as their bot, with its tools", () =>
     const threadTools = ["t3_thread_send", "t3_thread_read", "t3_thread_wait"];
     const reaches = function* () {
       const tools = (yield* scope("main-wake"))!.allowedToolNames;
-      // Main also hands off, for sealed bots and when the user wants that bot's own chat.
-      assert.isTrue(tools.has("hand_off"));
       return threadTools.filter((tool) => tools.has(tool));
     };
     assert.deepEqual(yield* reaches(), threadTools);

@@ -33,6 +33,12 @@ export class VaultClient extends Context.Service<
 
 const post = (socketPath: string, path: string, body: string, timeoutMs: number) =>
   Effect.callback<{ status: number; text: string }, VaultCallError>((resume) => {
+    const lost = () =>
+      resume(
+        Effect.fail(
+          new VaultCallError({ message: "The vault is not answering.", unavailable: true }),
+        ),
+      );
     const request = NodeHttp.request(
       {
         socketPath,
@@ -43,6 +49,8 @@ const post = (socketPath: string, path: string, body: string, timeoutMs: number)
       },
       (response) => {
         const chunks: Array<Buffer> = [];
+        // A vault that dies inside its answer ends the response, not the request.
+        response.on("error", lost);
         response.on("data", (chunk: Buffer) => chunks.push(chunk));
         response.on("end", () =>
           resume(
@@ -55,13 +63,7 @@ const post = (socketPath: string, path: string, body: string, timeoutMs: number)
       },
     );
     request.on("timeout", () => request.destroy(new Error("timeout")));
-    request.on("error", () =>
-      resume(
-        Effect.fail(
-          new VaultCallError({ message: "The vault is not answering.", unavailable: true }),
-        ),
-      ),
-    );
+    request.on("error", lost);
     request.end(body);
     return Effect.sync(() => request.destroy());
   });

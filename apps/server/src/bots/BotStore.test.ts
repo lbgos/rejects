@@ -126,9 +126,10 @@ it.effect("adds the music rules to a bot the owner gives the skill", () =>
     assert.notInclude(unskilled, "use skill music");
     assert.notInclude(unskilled, "[Wake: music]");
     const news = (yield* store.persona(ThreadId.make("news")))!;
-    // A web bot asks its peers itself; hand_off is left for work the user wants from that bot.
+    // A web bot asks its peers itself; the user opens the other chat for work they want there.
     assert.include(news, "t3_thread_send the question to its chat");
-    assert.include(news, "Use hand_off instead, never as well");
+    assert.include(news, "say in one line to open its chat and what to write there");
+    assert.notInclude(news, "hand_off");
     assert.notInclude(news, "reaches other bots");
     const music = (yield* store.persona(ThreadId.make("tunes")))!;
     assert.include(music, "You only download albums");
@@ -204,7 +205,7 @@ it.effect("keeps notification unread until that version is opened and injects th
       "Report ops",
       "update_memory",
       "memory_search",
-      "hand_off",
+      "open its chat",
     ])
       assert.notInclude(alone, other);
     yield* store.markUnread(news.threadId);
@@ -424,7 +425,7 @@ it.effect("a bot stored with a renamed tool loads holding the tool's new name", 
     yield* fs.writeFileString(
       `${config.stateDir}/bots.json`,
       JSON.stringify({
-        bots: [{ ...bot("news"), tools: ["web_search", "youtube_transcript"] }],
+        bots: [{ ...bot("news"), tools: ["web_search", "youtube_transcript", "hand_off"] }],
         owners: {},
         usage: {},
         messages: {},
@@ -433,7 +434,9 @@ it.effect("a bot stored with a renamed tool loads holding the tool's new name", 
     yield* Effect.gen(function* () {
       const store = yield* Store.BotStore;
       const [loaded] = yield* store.list;
-      assert.deepEqual(loaded?.tools, ["web_search", "video_transcript"]);
+      // hand_off is gone: a list that still names it loads and gives the bot no such tool.
+      assert.deepEqual(loaded?.tools, ["web_search", "video_transcript", "hand_off"]);
+      assert.notInclude(yield* store.persona(ThreadId.make("news")), "hand_off");
     }).pipe(Effect.provide(Store.layer));
   }).pipe(
     Effect.provide(
@@ -716,4 +719,16 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect("an edit of one bot leaves the instructions of the others alone", () =>
+  Effect.gen(function* () {
+    const store = yield* Store.BotStore;
+    for (const name of ["ada", "ben", "cleo", "dan"]) yield* store.put(bot(name));
+    const cleo = ThreadId.make("cleo");
+    const before = yield* store.persona(cleo);
+    yield* store.edit(ThreadId.make("ada"), (current) => ({ ...current, muted: true }));
+    yield* store.edit(ThreadId.make("ben"), (current) => current);
+    assert.equal(yield* store.persona(cleo), before);
+  }).pipe(Effect.provide(layer)),
 );

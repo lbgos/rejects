@@ -160,17 +160,20 @@ const setup = (woken: Deferred.Deferred<string>, child: FakeProcess = printed("D
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const { stateDir } = yield* ServerConfig.ServerConfig;
-    yield* fs.writeFileString(
-      path.join(stateDir, "lab.json"),
-      JSON.stringify({
-        bot: "homelab",
-        readKey: "/keys/id_ed25519_lab_ro",
-        changeKey: "/keys/id_ed25519_lab_root",
-        knownHosts: "/keys/lab_known_hosts",
-        hosts: { media1: "192.0.2.20" },
-      }),
-    );
+    const giveLabTo = (bot: string) =>
+      fs.writeFileString(
+        path.join(stateDir, "lab.json"),
+        JSON.stringify({
+          bot,
+          readKey: "/keys/id_ed25519_lab_ro",
+          changeKey: "/keys/id_ed25519_lab_root",
+          knownHosts: "/keys/lab_known_hosts",
+          hosts: { media1: "192.0.2.20" },
+        }),
+      );
+    yield* giveLabTo("homelab");
     return {
+      giveLabTo,
       requestsFile: path.join(stateDir, "lab-requests.json"),
       audit: fs.readFileString(path.join(stateDir, "lab-audit.jsonl")).pipe(
         Effect.map((text) =>
@@ -311,6 +314,30 @@ it.effect("a declined change and one proposed on a wake run nothing", () =>
         botThreadId: homelab.threadId,
         script: "systemctl restart navidrome",
       });
+      assert.lengthOf(spawned, 0);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("a change approved after the bot lost the lab runs nothing, and the bot is told", () =>
+  Effect.gen(function* () {
+    const woken = yield* Deferred.make<string>();
+    const { layer, spawned, configure } = setup(woken);
+    yield* Effect.gen(function* () {
+      const { giveLabTo } = yield* configure;
+      const lab = yield* LabShell.LabShell;
+      yield* lab.propose(chat, "media1", "systemctl restart navidrome", "Restart Navidrome");
+      const [request] = (yield* lab.state).requests;
+      yield* giveLabTo("music");
+      yield* lab.decide(request!.id, true);
+      assert.match(yield* Deferred.await(woken), /could not run: The lab no longer belongs/);
+      assert.lengthOf(spawned, 0);
+      assert.deepInclude((yield* lab.state).requests[0], {
+        status: "failed",
+        exitCode: null,
+        error: "The lab no longer belongs to this bot.",
+      });
+      assert.match((yield* Effect.flip(lab.decide(request!.id, true))).message, /already answered/);
       assert.lengthOf(spawned, 0);
     }).pipe(Effect.provide(layer));
   }),

@@ -3402,7 +3402,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     );
 
     it.effect(
-      "a bot hands off only to another bot, writes shared notes only from the user's own words, only the main bot reads other bots' notes, and only a group's bots reach its notes",
+      "a bot writes shared notes only from the user's own words, only the main bot reads other bots' notes, and only a group's bots reach its notes",
       () =>
         Effect.gen(function* () {
           const shell = liveThreadShell(boundThreadId);
@@ -3420,7 +3420,6 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           const self = record(boundThreadId, "Ops");
           const music = record(ThreadId.make("music"), "Music");
-          const fable = { ...record(ThreadId.make("fable"), "Fable"), standalone: true as const };
           const caller = yield* Ref.make<BotRecord>(self);
           const main = yield* Ref.make<ThreadId | undefined>(undefined);
           const said = (id: string, text: string, createdBy: "user" | "agent") => ({
@@ -3461,14 +3460,8 @@ describe("OrchestratorMcpService provider resolution", () => {
                         Effect.map(Ref.get(caller), (bot) =>
                           id === boundThreadId ? bot : undefined,
                         ),
-                      named: (name) =>
-                        Effect.succeed(
-                          [self, music, fable].find(
-                            (bot) => bot.name.toLowerCase() === name.toLowerCase(),
-                          ),
-                        ),
                       list: Effect.succeed(
-                        [self, music, fable].map((bot) => ({
+                        [self, music].map((bot) => ({
                           ...bot,
                           tokensToday: 0,
                           usage: [],
@@ -3511,10 +3504,6 @@ describe("OrchestratorMcpService provider resolution", () => {
               providerInstanceId: shell.providerInstanceId,
             },
           };
-          assert.equal(
-            (yield* mcp.handOff(scope, { bot: "music", draft: "Play Low" })).bot,
-            "Music",
-          );
           for (const [emoji, refused] of [
             ["👀", false],
             ["👀", true],
@@ -3525,12 +3514,6 @@ describe("OrchestratorMcpService provider resolution", () => {
             assert.equal(result._tag, refused ? "Failure" : "Success", emoji);
           }
           assert.equal((yield* mcp.react(scope, "ok").pipe(Effect.flip)).code, "invalid_request");
-          // A standalone bot is neither a hand-off target nor named to other bots.
-          for (const bot of ["ops", "nobody", "fable"]) {
-            const error = yield* mcp.handOff(scope, { bot, draft: "Play Low" }).pipe(Effect.flip);
-            assert.equal(error.code, "invalid_request");
-            assert.include(error.message, "Bots: Music.");
-          }
           for (const quote of [
             undefined,
             "Remember: the user lives in Riga",

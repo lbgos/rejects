@@ -107,7 +107,6 @@ const CHAT_TOOLS = [
   "notify_user",
   "update_memory",
   "memory_search",
-  "hand_off",
   "offer_replies",
   "react",
   "status",

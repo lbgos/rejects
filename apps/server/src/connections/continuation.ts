@@ -18,8 +18,13 @@ const CONTINUES_SERVER = "accounts:server:";
 export const continuesUser = (wake: BotStore.Wake) => wake.taskId.startsWith(CONTINUES_USER);
 
 /** @public */
-export const continuationText = (title: string, line: string, language: ChatLanguage) =>
-  `[${title}] ${line}\nContinue that task now. Reply with the result for the user and send its gist with notify_user.\n${wakeLanguageLine(language)}`;
+export const continuationText = (
+  title: string,
+  line: string,
+  language: ChatLanguage,
+  ended = false,
+) =>
+  `[${title}] ${line}\n${ended ? "" : "Continue that task now. "}Reply with the result for the user and send its gist with notify_user.\n${wakeLanguageLine(language)}`;
 
 /** Whether the user's own message started the run that is active in this chat; unknown counts as no. */
 const askedInChat = Effect.fn("Continuations.askedInChat")(
@@ -80,6 +85,7 @@ export const makeContinuations = Effect.gen(function* () {
           input.title,
           input.line,
           yield* chatLanguageOf(threads, bot.threadId),
+          input.ended,
         ),
         attachments: [],
       },

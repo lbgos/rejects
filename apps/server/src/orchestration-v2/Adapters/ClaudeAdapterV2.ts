@@ -2323,6 +2323,9 @@ export function makeClaudeQueryOptions(input: {
     systemPrompt: {
       type: "preset" as const,
       preset: "claude_code" as const,
+      // Claude Code otherwise records a session's first prompt and every resume sends that one, so
+      // an edited bot job would not count. Unchanged text still renders alike and stays cached.
+      ...(input.standingInstructions === undefined ? {} : { snapshot: false }),
       append: [
         ...(input.standingInstructions === undefined
           ? [

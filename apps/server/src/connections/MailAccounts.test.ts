@@ -10,11 +10,15 @@ import {
   ThreadId,
   oauthClientMissing,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import * as BotSwitch from "../bots/BotSwitch.ts";
 import * as ServerConfig from "../config.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -70,14 +74,20 @@ const scope: McpInvocationContext.McpInvocationScope = {
 
 /**
  * MailAccounts with Inbox granted Gmail and two accounts in the faked vault; calls are recorded.
- * Without an OAuth client the vault refuses connect links.
+ * Without an OAuth client the vault refuses connect links. A path or op in `failing` fails.
  */
 const setup = (
   options: {
     readonly oauthClient?: boolean;
     readonly draft?: Readonly<Record<string, unknown>>;
+    /** Runs in the vault's send, before it answers. */
+    readonly sending?: Effect.Effect<void>;
+    /** Runs when the vault is asked for the accounts, before it answers. */
+    readonly looking?: Effect.Effect<void>;
+    readonly woken?: Deferred.Deferred<string>;
   } = {},
 ) => {
+  const failing = new Map<unknown, Vault.VaultCallError>();
   const ops: Array<{ op: unknown; accountId: unknown; args: unknown }> = [];
   const launched: Array<string> = [];
   const accounts = [account("a-home", "home@example.com"), account("a-work", "work@example.org")];
@@ -96,7 +106,7 @@ const setup = (
     if (value === undefined) delete draft[key];
     else draft[key] = value;
   const layer = MailAccounts.layer.pipe(
-    Layer.provideMerge(Store.layer),
+    Layer.provideMerge(Layer.merge(Store.layer, BotSwitch.layer)),
     Layer.provideMerge(
       Layer.mergeAll(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-mail-" }),
@@ -109,8 +119,10 @@ const setup = (
         }),
         Layer.mock(ThreadLaunch.ThreadLaunchService)({
           launch: (input) =>
-            Effect.sync(() => {
-              launched.push(input.initialMessage?.text ?? "");
+            Effect.gen(function* () {
+              const text = input.initialMessage?.text ?? "";
+              launched.push(text);
+              if (options.woken) yield* Deferred.succeed(options.woken, text);
               return { threadId: input.threadId } as never;
             }),
         }),
@@ -130,9 +142,14 @@ const setup = (
                     unavailable: false,
                   }),
                 )
-              : Effect.sync(() => {
+              : Effect.gen(function* () {
                   const fields = body as Record<string, unknown>;
-                  if (path === "/state") return { oauthAccounts: accounts } as never;
+                  const failure = failing.get(path) ?? failing.get(fields.op);
+                  if (failure !== undefined && fields.op === undefined) return yield* failure;
+                  if (path === "/state") {
+                    if (options.looking) yield* options.looking;
+                    return { oauthAccounts: accounts } as never;
+                  }
                   if (path === "/oauth/disconnect") {
                     accounts.splice(
                       accounts.findIndex((a) => a.id === fields.accountId),
@@ -142,6 +159,8 @@ const setup = (
                   }
                   if (path !== "/oauth/op") return {} as never;
                   ops.push({ op: fields.op, accountId: fields.accountId, args: fields.args });
+                  if (fields.op === "send" && options.sending) yield* options.sending;
+                  if (failure !== undefined) return yield* failure;
                   return (fields.op === "draft_get" ? draft : { id: "sent" }) as never;
                 }),
         }),
@@ -160,7 +179,7 @@ const setup = (
       },
     }));
   });
-  return { layer, ops, launched, grantGmail };
+  return { layer, ops, launched, failing, grantGmail };
 };
 
 it.effect("a send waits for the user's confirm, and a confirm sends that draft once", () => {
@@ -221,6 +240,178 @@ it.effect("a send waits for the user's confirm, and a confirm sends that draft o
       /already answered/,
     );
     assert.lengthOf(ops, 2);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each([
+  {
+    why: "the vault is gone before the send",
+    at: "/state",
+    unavailable: true,
+    message: "The vault is not answering.",
+    maybeSent: false,
+  },
+  {
+    why: "Gmail refuses the send",
+    at: "send",
+    unavailable: false,
+    message: "Gmail refused the token. Reconnect.",
+    maybeSent: false,
+  },
+  {
+    why: "the vault's answer to the send is lost",
+    at: "send",
+    unavailable: true,
+    message: "The vault is not answering.",
+    maybeSent: true,
+  },
+  {
+    why: "Gmail's answer to the send is lost",
+    at: "send",
+    unavailable: false,
+    message: "Gmail did not answer.",
+    maybeSent: true,
+  },
+])(
+  "a confirmed send is failed and its bot told when $why",
+  ({ at, unavailable, message, maybeSent }) => {
+    const { layer, ops, launched, failing, grantGmail } = setup();
+    return Effect.gen(function* () {
+      yield* grantGmail;
+      const mail = yield* MailAccounts.MailAccounts;
+      yield* mail.requestSend(scope, "home@example.com", "r-1");
+      const [request] = (yield* mail.state).sends;
+      failing.set(at, new Vault.VaultCallError({ message, unavailable }));
+      const error = (yield* Effect.flip(mail.decideSend(request!.id, true))).message;
+      assert.include(error, message);
+      assert.strictEqual(/may have been sent: look in Sent/.test(error), maybeSent);
+      assert.deepInclude((yield* mail.state).sends[0], { status: "failed", error });
+      assert.lengthOf(launched, 1);
+      assert.include(launched[0], message);
+      assert.strictEqual(/it was not sent/.test(launched[0]!), !maybeSent);
+      assert.strictEqual(
+        /Do not draft or send it again\. Tell the user to look in Sent\.\n/.test(launched[0]!),
+        maybeSent,
+      );
+      assert.strictEqual(/Continue that task/.test(launched[0]!), !maybeSent);
+
+      failing.clear();
+      const calls = ops.length;
+      assert.match(
+        (yield* Effect.flip(mail.decideSend(request!.id, true))).message,
+        /already answered/,
+      );
+      assert.lengthOf(ops, calls);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect("a send under way is not called sent, and a closed page does not cut it short", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const answer = yield* Deferred.make<void>();
+    const woken = yield* Deferred.make<string>();
+    const { layer, ops, grantGmail } = setup({
+      sending: Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(answer))),
+      woken,
+    });
+    yield* Effect.gen(function* () {
+      yield* grantGmail;
+      const mail = yield* MailAccounts.MailAccounts;
+      yield* mail.requestSend(scope, "home@example.com", "r-1");
+      const [request] = (yield* mail.state).sends;
+      const page = yield* Effect.forkChild(mail.decideSend(request!.id, true));
+      yield* Deferred.await(started);
+      // What a server stop at this moment leaves: the store saves a change before it shows it.
+      const [underWay] = (yield* mail.state).sends;
+      assert.strictEqual(underWay?.status, "failed");
+      assert.match(underWay?.error ?? "", /may have been sent: look in Sent/);
+      assert.match(
+        (yield* Effect.flip(mail.decideSend(request!.id, true))).message,
+        /already answered/,
+      );
+
+      yield* Fiber.interrupt(page);
+      yield* Deferred.succeed(answer, undefined);
+      assert.match(yield* Deferred.await(woken), /Sent to anna@example.com/);
+      assert.deepInclude((yield* mail.state).sends[0], { status: "sent", error: null });
+      assert.lengthOf(
+        ops.filter((o) => o.op === "send"),
+        1,
+      );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+const off = { enabled: false, revision: 1, changedAt: "2026-12-27T00:00:00Z" };
+
+it.effect.each([{ during: "the account lookup" }, { during: "the send" }])(
+  "Off waits for a confirmed send whose page closed during $during",
+  ({ during }) =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const goOn = yield* Deferred.make<void>();
+      const stopping = yield* Deferred.make<void>();
+      const told = yield* Deferred.make<string>();
+      let confirmed = false;
+      const pause = Effect.suspend(() =>
+        confirmed
+          ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(goOn)))
+          : Effect.void,
+      );
+      const { layer, launched, grantGmail } = setup(
+        during === "the send" ? { sending: pause } : { looking: pause },
+      );
+      yield* Effect.gen(function* () {
+        yield* grantGmail;
+        const mail = yield* MailAccounts.MailAccounts;
+        const botSwitch = yield* BotSwitch.BotSwitch;
+        yield* mail.requestSend(scope, "home@example.com", "r-1");
+        const [request] = (yield* mail.state).sends;
+        confirmed = true;
+        const page = yield* Effect.forkChild(mail.decideSend(request!.id, true));
+        yield* Deferred.await(reached);
+        yield* Fiber.interrupt(page);
+        const stop = Deferred.succeed(stopping, undefined);
+        const first = yield* Effect.forkChild(botSwitch.set(off, stop), {
+          startImmediately: true,
+        });
+        yield* Deferred.await(stopping);
+        yield* TestClock.adjust("25 seconds");
+        assert.isFalse((yield* Fiber.join(first)).applied);
+        yield* Deferred.succeed(goOn, undefined);
+        assert.isTrue((yield* botSwitch.set(off, stop)).applied);
+        confirmed = false;
+        assert.strictEqual((yield* mail.state).sends[0]?.status, "sent");
+
+        // The bot is told once bots are on again.
+        assert.lengthOf(launched, 0);
+        yield* botSwitch.set({ ...off, enabled: true, revision: 2 }, Effect.void);
+        yield* Effect.forkChild(
+          botSwitch.startKept((task) => Effect.asVoid(Deferred.succeed(told, task.title))),
+        );
+        assert.match(yield* Deferred.await(told), /Sent to anna@example.com/);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect("while bots are off, Send is refused and the card stays; Don't send still works", () => {
+  const { layer, ops, grantGmail } = setup();
+  return Effect.gen(function* () {
+    yield* grantGmail;
+    const mail = yield* MailAccounts.MailAccounts;
+    const botSwitch = yield* BotSwitch.BotSwitch;
+    yield* mail.requestSend(scope, "home@example.com", "r-1");
+    const before = (yield* mail.state).sends;
+    yield* botSwitch.set(off, Effect.void);
+    const refused = yield* Effect.flip(mail.decideSend(before[0]!.id, true));
+    assert.strictEqual(refused._tag, "BotsOffError");
+    assert.deepEqual((yield* mail.state).sends, before);
+    assert.strictEqual((yield* mail.decideSend(before[0]!.id, false)).status, "denied");
+    assert.deepEqual(
+      ops.map((o) => o.op),
+      ["draft_get"],
+    );
   }).pipe(Effect.provide(layer));
 });
 
