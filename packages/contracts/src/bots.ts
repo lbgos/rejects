@@ -615,7 +615,9 @@ export const BOTS_ENDPOINTS = {
   proposal: {
     path: "/api/bots/proposal",
     payload: Schema.Struct({}),
-    success: Schema.NullOr(Schema.Struct({ id: Schema.String, nonce: Schema.String })),
+    success: Schema.NullOr(
+      Schema.Struct({ id: Schema.String, nonce: Schema.String, bots: Schema.Array(Schema.String) }),
+    ),
     scope: AuthOrchestrationReadScope,
   },
   /**

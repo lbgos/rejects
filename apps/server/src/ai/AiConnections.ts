@@ -71,10 +71,12 @@ import { KeyServers } from "./KeyServers.ts";
 import {
   answer,
   describeModels,
+  findModel,
   familiesOf,
   isNewerIn,
   listModels,
   type ModelServer,
+  onceEach,
   offeredJobs,
   provesKey,
   readsPictures,
@@ -898,10 +900,14 @@ const make = Effect.gen(function* () {
 
   const servers = Effect.map(view(), serversOf);
 
-  const planModels = Effect.fnUntraced(function* (source: AiSource) {
+  const planModels = Effect.fnUntraced(function* (
+    source: AiSource,
+    isWanted: (model: ServerProvider["models"][number]) => boolean = () => true,
+  ) {
     const snapshot = snapshotOf(yield* providers.getProviders, source.id);
     const catalog = yield* catalogOf(driverOf(source, snapshot));
-    const models = (snapshot?.models ?? []).slice(0, 500).map((model) => {
+    const wanted = (snapshot?.models ?? []).filter(isWanted);
+    const models = wanted.slice(0, 500).map((model) => {
       const effort = model.capabilities?.optionDescriptors?.find(({ id }) =>
         ["effort", "reasoningEffort"].includes(id),
       );
@@ -931,9 +937,9 @@ const make = Effect.gen(function* () {
       (yield* nowMs) - known.at < MODELS_KEPT_MS
         ? known.models
         : yield* check(source);
-    return listed.models.length === 0 && source.backing === "claude"
-      ? yield* planModels(source)
-      : listed;
+    if (listed.models.length === 0 && source.backing === "claude") return yield* planModels(source);
+    const own = yield* planModels(source, (model) => model.isCustom);
+    return { ...listed, models: onceEach(listed.models, own.models) };
   });
 
   const models: AiConnections["Service"]["models"] = Effect.fn("AiConnections.models")(function* ({
@@ -1565,11 +1571,11 @@ const make = Effect.gen(function* () {
             statementOf(record, server.address.server) !== true)
         )
           return yield* new AiError({ code: "not_local" });
-        const list = yield* modelsOf(file, source);
+        const list: AiModels = yield* modelsOf(file, source);
         const { family, model } = request.choice;
         const chosen =
           model !== undefined
-            ? (list.models.find(({ id }) => id === model) ??
+            ? (findModel(list.models, model) ??
               // A server that lists nothing still answers for a model it has.
               (list.models.length === 0 ? { id: model, name: model.slice(0, 120) } : undefined))
             : list.families

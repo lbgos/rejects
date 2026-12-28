@@ -99,9 +99,11 @@ try {
   try {
     const page = await browser.newPage();
     await page.goto(pair, { waitUntil: "domcontentloaded" });
-    // A fresh home redirects to the built-in Steward thread, which proves the client reached the server.
-    await page.waitForURL(/\/[0-9a-f-]{36}\//, { timeout: 120_000 });
-    const environmentId = new URL(page.url()).pathname.split("/")[1] ?? "";
+    // A fresh home shows the bots setup only once the server's bot list is in.
+    await page.locator("[data-bots-setup]").waitFor({ timeout: 120_000 });
+    const { environmentId } = await (
+      await page.request.get(new URL("/.well-known/t3/environment", page.url()).toString())
+    ).json();
 
     await runCli(["project", "add", "."]);
     const threadId = (

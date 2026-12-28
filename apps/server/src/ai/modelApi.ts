@@ -190,7 +190,8 @@ export const readsPictures = Effect.fn("modelApi.readsPictures")(function* (
   id: string,
 ) {
   const { listed } = yield* listModels(server);
-  const model = listed.find((entry) => entry.id === id);
+  const model =
+    listed.find((entry) => entry.id === id) ?? listed.find((entry) => isModel(entry.id, id));
   if (model === undefined) return false;
   for (const said of [
     model.input_modalities,
@@ -209,6 +210,61 @@ export const readsPictures = Effect.fn("modelApi.readsPictures")(function* (
   );
   return status === 200 && takesImages(field(body, "modalities")) === true;
 });
+
+/** A gateway that lists models under other names writes the real one backwards after this. */
+const BACKWARDS = "claude-fable-5-dd-";
+const realOf = (id: string) =>
+  id.startsWith(BACKWARDS) ? Array.from(id.slice(BACKWARDS.length)).reverse().join("") : undefined;
+const lastPart = (id: string) => id.slice(id.lastIndexOf("/") + 1);
+const spelled = (name: string) =>
+  name
+    .toLowerCase()
+    .replaceAll(" ", "-")
+    .replace(/\.0(?!\d)/g, "");
+
+/** Whether `other` is the model `id`, maybe under its other name. */
+export const isModel = (other: string, id: string) => {
+  const real = realOf(other);
+  return other === id || (real !== undefined && (real === id || lastPart(real) === id));
+};
+
+export const findModel = <Model extends { readonly id: string }>(
+  models: ReadonlyArray<Model>,
+  id: string,
+) => models.find((model) => model.id === id) ?? models.find((model) => isModel(id, model.id));
+
+/**
+ * Each model once, under its real id where another entry or its name shows which that is. `own`
+ * are the models the connection was set up with: they add what the server does not list.
+ */
+export const onceEach = <Model extends { readonly id: string; readonly name: string }>(
+  listed: ReadonlyArray<Model>,
+  own: ReadonlyArray<Model> = [],
+): ReadonlyArray<Model> => {
+  const known = new Set(
+    [...listed, ...own].flatMap(({ id, name }) => {
+      const real = realOf(id);
+      if (real === undefined) return [id];
+      return spelled(name) === spelled(real) ? [real] : [];
+    }),
+  );
+  const idOf = ({ id, name }: Model) => {
+    const real = realOf(id);
+    if (real === undefined) return id;
+    const named = [real, lastPart(real)].find((candidate) => known.has(candidate));
+    return named ?? (spelled(name) === spelled(lastPart(real)) ? real : id);
+  };
+  const once = new Map<string, Model>();
+  for (const model of listed) {
+    const id = idOf(model);
+    if (!once.has(id) || model.id === id) once.set(id, { ...model, id });
+  }
+  for (const model of own) {
+    const id = idOf(model);
+    if (!once.has(id)) once.set(id, { ...model, id });
+  }
+  return [...once.values()].slice(0, MAX_MODELS);
+};
 
 type Named = Pick<ProviderCatalogModel, "slug" | "aliases">;
 const catalogEntry = <Entry extends Named>(catalog: ReadonlyArray<Entry>, id: string) => {
@@ -238,8 +294,8 @@ export const shortModelName = (name: string) => name.replace(/^Claude (?=\S)/, "
 export const describeModels = (
   listed: ReadonlyArray<ListedModel>,
   catalog: ReadonlyArray<ProviderCatalogModel>,
-): ReadonlyArray<AiModel> =>
-  listed.flatMap((model) => {
+): ReadonlyArray<AiModel> => {
+  const described = listed.flatMap((model) => {
     const id = model.id.trim();
     if (!id || id.length > 200) return [];
     const known = catalogEntry(catalog, id);
@@ -254,6 +310,8 @@ export const describeModels = (
     const name = known?.name ?? model.display_name?.trim() ?? model.name?.trim();
     return [{ id, name: shortModelName(name || id), efforts: efforts.slice(0, 10) }];
   });
+  return onceEach(described);
+};
 
 /** A family is a catalog alias without a number, such as `opus`. The catalog lists the newest first. */
 export const familiesOf = (

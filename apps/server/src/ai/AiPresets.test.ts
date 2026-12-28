@@ -584,7 +584,31 @@ describe("AiPresets", () => {
       world.servers.set("anthropic-key", "https://gate.example:443");
       assert.deepStrictEqual(yield* save({}), [false, undefined]);
       assert.deepStrictEqual(yield* save({ unattended: true }), [true, "https://gate.example:443"]);
+      // The choice it has is taken whatever the list says now.
+      world.offers["anthropic-key"] = { models: [opus("5.5")], families: [] };
       assert.deepStrictEqual(yield* save({}), [true, "https://gate.example:443"]);
+    }).pipe(Effect.scoped, Effect.provide(layerFiles())),
+  );
+
+  it.effect("a new preset takes a model a preset or a bot already has, listed or not", () =>
+    Effect.gen(function* () {
+      yield* seedFixture;
+      const world = yield* makeWorld;
+      world.offers.openrouter = { models: [], families: [] };
+      const { presets, bots, file } = yield* start(world);
+      yield* bots.put(bot("bot-big", run("openrouter", "oak-70b", "high")));
+      const save = Effect.fn("save")(function* (name: string, model: string, effort: string) {
+        const { revision } = yield* file;
+        const choice = { connectionId: "openrouter", model, effort };
+        yield* presets.save({ revision, name, choice, fallbackId: null });
+        return (yield* file).presets.at(-1)!.choice.effort;
+      });
+      // A preset has the first, a bot the second; a level nobody uses there is left out.
+      assert.strictEqual(yield* save("Quick", "claude-haiku-5-5", "low"), "low");
+      assert.strictEqual(yield* save("Big", "oak-70b", "high"), "high");
+      assert.strictEqual(yield* save("Bare", "oak-70b", "max"), undefined);
+      const refused = yield* Effect.flip(save("Fir", "fir-3", "low"));
+      assert.strictEqual(refused.message, "fir-3 is not available on OpenRouter.");
     }).pipe(Effect.scoped, Effect.provide(layerFiles())),
   );
 

@@ -1,7 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { parseAddress } from "./address.ts";
-import { readsPictures } from "./modelApi.ts";
+import { findModel, onceEach, readsPictures } from "./modelApi.ts";
 import { fakeServer } from "./testing.ts";
 
 describe("pictures", () => {
@@ -40,4 +40,33 @@ describe("pictures", () => {
       assert.strictEqual(yield* read([{ id: "elm-3b" }]), expected && props === undefined);
     }).pipe(Effect.scoped),
   );
+});
+
+describe("models listed under other names", () => {
+  // The real id written backwards: `oak-2.1`.
+  const other = "claude-fable-5-dd-1.2-kao";
+  const entry = (id: string, name = id) => ({ id, name });
+  it.each([
+    ["a double of an entry", [entry(other, "Oak"), entry("oak-2.1", "Oak")], [], ["oak-2.1"]],
+    // `via/oak-2.1`
+    ["a double by a route", [entry("oak-2.1"), entry(`${other}/aiv`, "Oak")], [], ["oak-2.1"]],
+    ["only so, named after itself", [entry(other, "oak-2.1")], [], ["oak-2.1"]],
+    ["twice so", [entry(`${other}/aiv`, "oak-2.1"), entry(other, "oak-2.1")], [], ["oak-2.1"]],
+    [
+      "a name written out",
+      [entry("claude-fable-5-dd-los-6-mle", "Elm 6.0 Sol")],
+      [],
+      ["elm-6-sol"],
+    ],
+    ["the other name of an own one", [entry(other, "Big Oak")], [entry("oak-2.1")], ["oak-2.1"]],
+    ["an own one under its other name", [], [entry(other, "oak-2.1")], ["oak-2.1"]],
+    ["own ones the list lacks", [entry("oak-2.1")], [entry("yew-1")], ["oak-2.1", "yew-1"]],
+    ["a model really called so", [entry(other, "Birch")], [], [other]],
+  ] as const)("%s", (_, listed, own, expected) => {
+    const ids = onceEach(listed, own).map(({ id }) => id);
+    assert.deepStrictEqual(ids, [...expected]);
+    // A choice saved under the other name still finds its model.
+    if (ids[0] === "oak-2.1")
+      assert.strictEqual(findModel(onceEach(listed, own), other)?.id, ids[0]);
+  });
 });

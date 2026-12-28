@@ -25,12 +25,15 @@ const TokenResponse = Schema.Struct({
 const Header = Schema.Struct({ name: Schema.String, value: Schema.String });
 interface Part {
   readonly mimeType?: string | undefined;
+  /** Gmail decodes it, and leaves it empty for a part that is no file. */
+  readonly filename?: string | undefined;
   readonly body?: { readonly data?: string | undefined } | undefined;
   readonly parts?: ReadonlyArray<Part> | undefined;
   readonly headers?: ReadonlyArray<typeof Header.Type> | undefined;
 }
 const Part: Schema.Codec<Part> = Schema.Struct({
   mimeType: Schema.optional(Schema.String),
+  filename: Schema.optional(Schema.String),
   body: Schema.optional(Schema.Struct({ data: Schema.optional(Schema.String) })),
   parts: Schema.optional(Schema.Array(Schema.suspend((): Schema.Codec<Part> => Part))),
   headers: Schema.optional(Schema.Array(Header)),
@@ -128,6 +131,66 @@ const header = (part: Part | undefined, name: string) =>
 const decodeBody = (data: string) =>
   Buffer.from(data.replaceAll("-", "+").replaceAll("_", "/"), "base64").toString("utf8");
 
+const MAX_DRAFT_TEXT = 20_000;
+
+const charsetOf = (part: Part) => {
+  const match = /charset\s*=\s*(?:"([^"]+)"|([^;\s]+))/i.exec(header(part, "Content-Type"));
+  return (match?.[1] ?? match?.[2] ?? "utf-8").trim();
+};
+
+const decodePart = (part: Part) => {
+  const bytes = Buffer.from(
+    (part.body?.data ?? "").replaceAll("-", "+").replaceAll("_", "/"),
+    "base64",
+  );
+  const charset = charsetOf(part);
+  try {
+    return new TextDecoder(charset).decode(bytes);
+  } catch {
+    return new TextDecoder().decode(bytes);
+  }
+};
+
+const findPart = (part: Part | undefined, pick: (part: Part) => boolean): Part | undefined => {
+  if (part === undefined) return undefined;
+  if (pick(part)) return part;
+  for (const child of part.parts ?? []) {
+    const found = findPart(child, pick);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+};
+
+const isContainer = (part: Part) =>
+  (part.parts?.length ?? 0) > 0 || (part.mimeType?.toLowerCase().startsWith("multipart/") ?? false);
+
+const draftText = (payload: Part | undefined) => {
+  const plain = findPart(
+    payload,
+    (part) => part.mimeType?.toLowerCase() === "text/plain" && !part.filename,
+  );
+  const html = findPart(payload, (part) => part.mimeType?.toLowerCase() === "text/html");
+  const attachments: Array<string> = [];
+  const visit = (part: Part) => {
+    if (part.filename) attachments.push(part.filename);
+    else if (
+      part !== plain &&
+      part.mimeType?.toLowerCase() !== "text/html" &&
+      !isContainer(part) &&
+      (part.mimeType !== undefined || part.body !== undefined)
+    )
+      attachments.push("unnamed file");
+    for (const child of part.parts ?? []) visit(child);
+  };
+  if (payload !== undefined) visit(payload);
+  if (html !== undefined) return { attachments, problem: "html" as const };
+  if (plain === undefined) return { attachments, problem: "no-text" as const };
+  const text = decodePart(plain).replaceAll("\r\n", "\n");
+  if (text.length === 0) return { attachments, problem: "no-text" as const };
+  if (text.length > MAX_DRAFT_TEXT) return { attachments, problem: "too-long" as const };
+  return { attachments, text };
+};
+
 const bodyText = (part: Part | undefined): string => {
   const find = (p: Part | undefined, type: string): string | undefined => {
     if (!p) return undefined;
@@ -153,14 +216,22 @@ const bodyText = (part: Part | undefined): string => {
 };
 
 /** The draft's current message and every recipient header, as the confirm card shows them. */
-export const draftSummary = (draft: typeof Draft.Type) => ({
-  draftId: draft.id,
-  messageId: draft.message.id,
-  to: header(draft.message.payload, "To"),
-  cc: header(draft.message.payload, "Cc"),
-  bcc: header(draft.message.payload, "Bcc"),
-  subject: header(draft.message.payload, "Subject"),
-});
+export const draftSummary = (draft: typeof Draft.Type) => {
+  const payload = draft.message.payload;
+  const { attachments, text, problem } = draftText(payload);
+  return {
+    draftId: draft.id,
+    messageId: draft.message.id,
+    to: header(payload, "To"),
+    cc: header(payload, "Cc"),
+    bcc: header(payload, "Bcc"),
+    subject: header(payload, "Subject"),
+    replyTo: header(payload, "Reply-To"),
+    attachments,
+    ...(text === undefined ? {} : { text }),
+    ...(problem === undefined ? {} : { cardProblem: problem }),
+  };
+};
 
 const isoAt = (millis: number) => DateTime.formatIso(DateTime.makeUnsafe(millis));
 const decodeTokenResponse = Schema.decodeUnknownEffect(TokenResponse);
@@ -367,7 +438,7 @@ export const makeGmail = Effect.gen(function* () {
       return { draftId: draft.id, messageId: draft.message.id };
     }),
     draft: (accessToken: string, draftId: string) =>
-      get(accessToken, `/drafts/${encodeURIComponent(draftId)}?format=metadata`, Draft).pipe(
+      get(accessToken, `/drafts/${encodeURIComponent(draftId)}?format=full`, Draft).pipe(
         Effect.map(draftSummary),
       ),
     sendDraft: (accessToken: string, draftId: string) =>

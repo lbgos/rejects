@@ -19,6 +19,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { AiPresets } from "../ai/AiPresets.ts";
+import { isModel } from "../ai/modelApi.ts";
 import * as Config from "../config.ts";
 import * as Memory from "./BotMemoryStore.ts";
 import { BotSwitch } from "./BotSwitch.ts";
@@ -157,7 +158,7 @@ const make = Effect.gen(function* () {
           provider !== undefined &&
           (provider.supportedRuntimeModes === undefined ||
             provider.supportedRuntimeModes.includes("full-access")) &&
-          provider.models.some((m) => m.slug === selection.model)
+          provider.models.some((m) => isModel(m.slug, selection.model))
         );
       };
       if (!available(input.modelSelection))

@@ -184,7 +184,9 @@ const otherModels = Effect.fnUntraced(function* (
   const models = decodeModels(yield* readBody(response));
   if (Option.isNone(models)) return yield* down;
   const names = new Set(models.value.data.map(({ id }) => id));
-  if (!names.delete(target.model)) return yield* wrongModel;
+  const chosen = [...names].filter(target.isChosen);
+  if (chosen.length === 0) return yield* wrongModel;
+  for (const name of chosen) names.delete(name);
   return names;
 }, Effect.scoped);
 

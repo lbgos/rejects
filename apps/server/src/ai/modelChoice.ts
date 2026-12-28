@@ -6,7 +6,7 @@ import {
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { shortModelName } from "./modelApi.ts";
+import { findModel, shortModelName } from "./modelApi.ts";
 
 /** Each driver names its reasoning control its own way. */
 const EFFORT_OPTION_IDS: ReadonlySet<string> = new Set([
@@ -98,12 +98,16 @@ export const resolveChoice = (
   providers: ReadonlyArray<ServerProvider>,
 ): ResolvedChoice | undefined => {
   const id = rest.model ?? offer.families.find((family) => family.family === rest.family)?.modelId;
-  const model = offer.models.find((candidate) => candidate.id === id);
+  const model = id === undefined ? undefined : findModel(offer.models, id);
   if (model === undefined) return undefined;
   const effort = wanted === undefined ? undefined : nearestEffort(wanted, model.efforts);
   const runs = { instanceId: ProviderInstanceId.make(rest.connectionId), model: model.id };
   return {
-    choice: { ...rest, ...(effort === undefined ? {} : { effort }) },
+    choice: {
+      ...rest,
+      ...(rest.model === undefined ? {} : { model: model.id }),
+      ...(effort === undefined ? {} : { effort }),
+    },
     modelId: model.id,
     modelName: model.name,
     selection: {

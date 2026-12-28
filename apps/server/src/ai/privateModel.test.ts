@@ -65,6 +65,8 @@ it.effect("private chat gets the preset chosen for it, or why it can't have it",
       local: true,
       reasoningEffort: "high",
     });
+    // A server may list it written backwards.
+    assert.isTrue(found!.isChosen("claude-fable-5-dd-b72-kao"));
     // A log line would tell when somebody wrote.
     const capture = Logger.layer([Logger.make(({ message }) => void lines.push(message))]);
     assert.strictEqual(yield* found!.stillHolds.pipe(Effect.provide(capture)), false);
