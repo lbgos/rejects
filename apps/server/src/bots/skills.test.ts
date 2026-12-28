@@ -160,7 +160,10 @@ describe("bot skills", () => {
         sealed,
       });
     expect(main(false)).toContain("t3_thread_send the task in the user's words");
-    expect(main(false)).toContain("call hand_off with that bot and the request");
+    for (const sealed of [false, true]) {
+      expect(main(sealed)).toContain("open its chat and what to write there");
+      expect(main(sealed)).not.toContain("hand_off");
+    }
     expect(main(true)).not.toContain("t3_thread_");
     // Another unsealed bot reads its peers' chats, whatever its tool list; a sealed one cannot.
     const peer = (sealed: boolean, tools = ["notify_user", "web_search"]) =>
@@ -175,7 +178,11 @@ describe("bot skills", () => {
     expect(peer(false)).toContain("t3_thread_send the question to its chat");
     // A run that read another bot cannot send, so the line says to ask first.
     expect(peer(false)).toContain("before you read any bot's chat");
-    expect(peer(false)).not.toContain("the user taps the button to open that chat");
+    for (const sealed of [false, true]) {
+      expect(peer(sealed)).toContain("open its chat and what to write there");
+      expect(peer(sealed)).not.toContain("hand_off");
+    }
+    expect(peer(true)).toContain("naming the main bot");
     expect(peer(false)).toContain("- Research (thread research)");
     expect(peer(true)).not.toContain("t3_thread_");
     expect(peer(false, ["notify_user", "computer_shell"])).not.toContain("t3_thread_");

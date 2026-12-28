@@ -8,7 +8,6 @@ import * as BotNotifications from "../bots/BotNotifications.ts";
 import * as ConnectionStore from "../connections/ConnectionStore.ts";
 import { stripLinks } from "../connections/rules.ts";
 import {
-  HANDED_OFF_NEXT,
   REACT_REPEATED_NEXT,
   REACTED_NEXT,
   stripSenderMarkers,
@@ -287,10 +286,6 @@ export interface OrchestratorMcpServiceShape {
     },
     OrchestratorMcpFailure
   >;
-  readonly handOff: (
-    scope: McpInvocationScope,
-    input: { readonly bot: string; readonly draft: string },
-  ) => Effect.Effect<{ bot: string; next: string }, OrchestratorMcpFailure>;
   readonly offerReplies: (
     scope: McpInvocationScope,
     replies: ReadonlyArray<string>,
@@ -2582,23 +2577,6 @@ const make = Effect.gen(function* () {
           },
         })),
       );
-    }),
-    handOff: Effect.fn("OrchestratorMcpService.handOff")(function* (scope, input) {
-      const { parent } = yield* loadThreadCaller(scope, "hand_off");
-      const bot = Option.isSome(bots) ? yield* bots.value.botFor(parent.thread.id) : undefined;
-      if (!bot || Option.isNone(bots))
-        return yield* failure("invalid_request", "Only a bot can hand off to another bot.");
-      const target = yield* bots.value.named(input.bot);
-      if (!target || target.threadId === bot.threadId || target.standalone) {
-        const others = (yield* bots.value.list.pipe(Effect.orElseSucceed(() => [])))
-          .filter((other) => other.threadId !== bot.threadId && !other.standalone)
-          .map((other) => other.name);
-        return yield* failure(
-          "invalid_request",
-          `No other bot is named "${input.bot}". Bots: ${others.join(", ") || "none"}.`,
-        );
-      }
-      return { bot: target.name, next: HANDED_OFF_NEXT };
     }),
     offerReplies: Effect.fn("OrchestratorMcpService.offerReplies")(function* (scope, replies) {
       const { parent } = yield* loadThreadCaller(scope, "offer_replies");

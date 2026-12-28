@@ -34,13 +34,6 @@ const handlers = {
       return yield* service.searchMemory(scope, input);
     }),
   ),
-  hand_off: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.handOff(scope, input);
-    }),
-  ),
   offer_replies: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;

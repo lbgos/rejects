@@ -106,7 +106,7 @@ export const layer = Layer.unwrap(
         mail.disconnect(id).pipe(Effect.map(ok)),
       ),
       route(CONNECTIONS_ENDPOINTS.mailSendDecide, ({ id, approve }) =>
-        approve ? botSwitch.hold(mail.decideSend(id, approve)) : mail.decideSend(id, approve),
+        mail.decideSend(id, approve),
       ),
       // A bot's connect link, opened in any browser without rejects' cookie. GET only shows what
       // it connects, so a link preview cannot use it up; the button's POST does.

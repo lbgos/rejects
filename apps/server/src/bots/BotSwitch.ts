@@ -63,6 +63,8 @@ const KeptTask = Schema.Struct({
   title: Schema.String,
   line: Schema.String,
   writes: Schema.Boolean,
+  /** Nothing is left to do: the bot only tells the user. */
+  ended: Schema.optionalKey(Schema.Boolean),
 });
 export type KeptTask = typeof KeptTask.Type;
 const KeptTasks = Schema.Array(KeptTask);

@@ -11,7 +11,7 @@ Bots read the web, and the web can carry instructions. rejects assumes any bot c
 - **Sandboxed shells.** On Linux with `bwrap` and the network rule set up (or `"network": "open"`), every bot run goes through bubblewrap; without the sandbox a bot has no shell of its own, only T3's MCP tools, and runs only on Claude or OpenCode. A sandboxed bot sees the system read-only plus its own workspace and home. Server state, the vault and other bots' files do not exist inside the sandbox. An nftables table limits each bot's network to public addresses and the endpoints you list; per-bot local network grants change only from your settings session, never from a bot or a tool. See [docs/operations/bot-sandbox.md](docs/operations/bot-sandbox.md).
 - **A vault the model cannot read.** Passwords, browser profiles and OAuth tokens live in a separate vault process under its own user. You sign in on your phone; the bot then acts as that account without seeing the credential. Every action is in the vault's audit log. See [docs/operations/vault.md](docs/operations/vault.md).
 - **Sealed bots.** A bot with account access, a bridge grant or the music tools runs sealed: its provider's own tools are off, and no other bot reads or messages its chat, so what it reads has no way out.
-- **Changes by one-tap cards.** A bot proposes; you approve. Runs in a linked environment, `lab_shell` changes and hand-offs to another bot each wait for your tap, and a change runs once, exactly as shown on its card.
+- **Changes by one-tap cards.** A bot proposes; you approve. Runs in a linked environment and `lab_shell` changes each wait for your tap, and a change runs once, exactly as shown on its card.
 
 ## Use it from your phone
 
@@ -83,7 +83,7 @@ Accounts are connected by you, on your phone. The bot asks for a login, you sign
 
 ## Bots working together
 
-A bot does its own job and names the bot that does the rest. `hand_off` shows a button under the reply that opens the other bot's chat with a draft in the composer. Nothing reaches that bot until you send it. The main bot hands another bot work the way any T3 thread does: `give_files` for your files, then `t3_thread_send`, `t3_thread_wait` and `t3_thread_read`, and it answers you with that bot's reply and a link to its chat. Main reaches only bots that are not sealed (no account, bridge or music access). `delegate_task` runs a worker in its own thread and counts toward the bot's cap.
+A bot does its own job and names the bot that does the rest, with what to write in its chat. The main bot hands another bot work the way any T3 thread does: `give_files` for your files, then `t3_thread_send`, `t3_thread_wait` and `t3_thread_read`, and it answers you with that bot's reply and a link to its chat. Main reaches only bots that are not sealed (no account, bridge or music access). `delegate_task` runs a worker in its own thread and counts toward the bot's cap.
 
 ## Music
 

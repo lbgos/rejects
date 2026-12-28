@@ -299,6 +299,9 @@ const make = Effect.gen(function* () {
 
   const execute = Effect.fn("LabShell.execute")(function* (request: LabChangeRequest) {
     const lab = yield* settings.pipe(Effect.mapError((e) => e.message));
+    // The owner may have moved the lab to another bot after this one proposed the change.
+    if (lab.bot !== request.botThreadId)
+      return yield* Effect.fail("The lab no longer belongs to this bot.");
     const address = yield* addressOf(lab, request.host).pipe(Effect.mapError((e) => e.message));
     return yield* run(lab, address, CHANGE_USER, request.script, CHANGE_TIMEOUT_MS, CHANGE_CAP);
   });
