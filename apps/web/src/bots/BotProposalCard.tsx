@@ -2,6 +2,7 @@ import type { BotBridgeRequest } from "@t3tools/contracts";
 import { ChevronRightIcon } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { CardWithdrawn } from "../connections/rows";
 import { t } from "../i18n";
 import { runModel } from "./BotBridgePanel";
 
@@ -44,25 +45,29 @@ export function BotProposalCard({
       <p className="mt-0.5 truncate text-xs text-muted-foreground max-md:text-bot-footnote">
         {facts.join(" · ")}
       </p>
-      <div className="mt-3.5 flex gap-2 md:mt-2.5">
-        <Button
-          size={phone ? "pill" : "sm"}
-          className="max-md:flex-1"
-          disabled={deciding !== null}
-          onClick={() => onDecide(true)}
-        >
-          {deciding === "approve" ? t("Approving…") : t("Approve")}
-        </Button>
-        <Button
-          size={phone ? "pill" : "sm"}
-          variant="secondary"
-          className="max-md:flex-1"
-          disabled={deciding !== null}
-          onClick={() => onDecide(false)}
-        >
-          {deciding === "deny" ? t("Denying…") : t("Deny")}
-        </Button>
-      </div>
+      {request.status === "pending" ? (
+        <div className="mt-3.5 flex gap-2 md:mt-2.5">
+          <Button
+            size={phone ? "pill" : "sm"}
+            className="max-md:flex-1"
+            disabled={deciding !== null}
+            onClick={() => onDecide(true)}
+          >
+            {deciding === "approve" ? t("Approving…") : t("Approve")}
+          </Button>
+          <Button
+            size={phone ? "pill" : "sm"}
+            variant="secondary"
+            className="max-md:flex-1"
+            disabled={deciding !== null}
+            onClick={() => onDecide(false)}
+          >
+            {deciding === "deny" ? t("Denying…") : t("Deny")}
+          </Button>
+        </div>
+      ) : (
+        <CardWithdrawn />
+      )}
     </div>
   );
 }

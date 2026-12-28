@@ -2,6 +2,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   BOTS_ENDPOINTS,
   BOTS_OFF_MESSAGE,
+  CARD_WITHDRAWN,
   type EnvironmentId,
   type MessageId,
 } from "@t3tools/contracts";
@@ -14,6 +15,7 @@ import { newMessageId } from "../lib/utils";
 import { toastManager } from "../components/ui/toast";
 import { t } from "../i18n";
 import { useComposerDraftStore } from "../composerDraftStore";
+import { CardWithdrawn } from "../connections/rows";
 import { BotAvatar } from "./BotAvatar";
 import { botRequest } from "./http";
 import { botTurnOffers } from "./presentation";
@@ -31,7 +33,7 @@ export function BotTurnOffers({
 }) {
   const navigate = useNavigate();
   const [now, setNow] = useState(() => Date.now());
-  const { replies, proposal, handOff, expiresAt } = botTurnOffers(entries, now);
+  const { replies, proposal, handOff, expiresAt, stopped } = botTurnOffers(entries, now);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a timer is outside React; it re-renders once the buttons expire
   useEffect(() => {
     if (expiresAt === null) return;
@@ -39,6 +41,17 @@ export function BotTurnOffers({
     return () => clearTimeout(timer);
   }, [expiresAt]);
   const [approving, setApproving] = useState(false);
+  const [withdrawn, setWithdrawn] = useState<string | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the server whether the stop closed the proposal
+  useEffect(() => {
+    if (proposal === null || !stopped) return;
+    const controller = new AbortController();
+    botRequest(environmentId, BOTS_ENDPOINTS.proposal, {}, controller.signal).then(
+      (open) => setWithdrawn(open?.id === proposal ? null : proposal),
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [environmentId, proposal, stopped]);
   const target = handOff
     ? readBots(environmentId).find(
         (bot) => bot.name.toLowerCase() === handOff.bot.trim().toLowerCase(),
@@ -70,7 +83,9 @@ export function BotTurnOffers({
         type: "error",
         title: off
           ? t("Bots are off. Turn them on in Superlab.")
-          : t("This proposal is out of date. Ask the bot again."),
+          : stopped
+            ? t(CARD_WITHDRAWN)
+            : t("This proposal is out of date. Ask the bot again."),
       });
       return;
     }
@@ -95,6 +110,7 @@ export function BotTurnOffers({
           { label: t("Not now"), tap: () => onSend?.(t("Not now")) },
         ];
   if (!target && buttons.length === 0) return null;
+  const closed = proposal !== null && withdrawn === proposal;
   return (
     <div className="flex flex-col items-start gap-2 pt-1 pb-2">
       {handOff && target ? (
@@ -124,7 +140,8 @@ export function BotTurnOffers({
           <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
         </button>
       ) : null}
-      {buttons.length > 0 && onSend ? (
+      {closed ? <CardWithdrawn /> : null}
+      {!closed && buttons.length > 0 && onSend ? (
         <div data-bot-replies className="flex flex-wrap gap-2">
           {buttons.map(({ label, tap }) => (
             <Button

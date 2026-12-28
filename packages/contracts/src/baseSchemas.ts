@@ -263,6 +263,11 @@ export const TurnId = makeEntityId("TurnId");
 export type TurnId = typeof TurnId.Type;
 export const RunId = makeEntityId("RunId");
 export type RunId = typeof RunId.Type;
+/** The run whose tool call opened a card. The user stopping that run withdraws the card. */
+export const CardRun = Schema.Struct({ threadId: ThreadId, runId: RunId });
+export type CardRun = typeof CardRun.Type;
+/** The error of a card that its run's stop withdrew. */
+export const CARD_WITHDRAWN = "Withdrawn: you stopped the run that asked for this.";
 export const RunAttemptId = makeEntityId("RunAttemptId");
 export type RunAttemptId = typeof RunAttemptId.Type;
 export const NodeId = makeEntityId("NodeId");

@@ -1,6 +1,6 @@
 /** No endpoint here returns a secret. */
 import * as Schema from "effect/Schema";
-import { ThreadId } from "./baseSchemas.ts";
+import { CardRun, ThreadId } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
 
@@ -85,6 +85,7 @@ export const MailSendRequest = Schema.Struct({
   text: Schema.optionalKey(Schema.String),
   replyTo: Schema.optionalKey(Schema.String),
   attachments: Schema.optionalKey(Schema.Array(Schema.String)),
+  openedBy: Schema.optionalKey(CardRun),
   status: Schema.Literals(["pending", "sent", "denied", "failed"]),
   createdAt: Schema.String,
   decidedAt: Schema.NullOr(Schema.String),

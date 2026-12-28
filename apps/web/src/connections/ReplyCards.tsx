@@ -1,4 +1,5 @@
 import {
+  CARD_WITHDRAWN,
   type EnvironmentId,
   TELEGRAM_DESK_ENDPOINTS as TG,
   TG_REPLY_MAX_LENGTH,
@@ -84,7 +85,9 @@ const outcome = (reply: TgReply): string | null => {
     case "skipped":
       return t("Skipped");
     case "superseded":
-      return t("Closed: a newer message, your own answer or a move replaced it");
+      return reply.error === CARD_WITHDRAWN
+        ? t(CARD_WITHDRAWN)
+        : t("Closed: a newer message, your own answer or a move replaced it");
     case "lapsed":
       return t("Closed: the parent’s message is too old to answer");
     case "failed":

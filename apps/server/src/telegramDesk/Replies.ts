@@ -4,11 +4,14 @@
  * wrote. A move, her own answer in the chat or a newer burst closes a card.
  */
 import {
+  CARD_WITHDRAWN,
+  type CardRun,
+  RunId,
   TG_REPLY_MAX_LENGTH,
   type TgHeldReason,
   type TgReply,
   type TgReplyStatus,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -21,6 +24,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Notifications from "../bots/BotNotifications.ts";
 import { BotSwitch } from "../bots/BotSwitch.ts";
 import { type ChatLanguage, chatLanguageOf } from "../bots/language.ts";
+import * as RunCards from "../bots/RunCards.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import { type CardButton, Telegram, type TelegramError } from "../telegram/Telegram.ts";
 import { VaultClient } from "../connections/VaultClient.ts";
@@ -73,6 +77,8 @@ export interface NewReply {
   readonly held?: TgHeldReason | undefined;
   /** When the owner's holding reply goes to the parent if nobody decided by then. */
   readonly fallbackAt?: string | undefined;
+  /** Unset on the cards the desk drafts itself. */
+  readonly openedBy?: CardRun | undefined;
 }
 
 /** Autopilot on one desk account as the vault reports it. */
@@ -198,6 +204,8 @@ interface ReplyRow {
   readonly held: TgHeldReason | null;
   readonly fallbackAt: string | null;
   readonly holdingAt: string | null;
+  readonly openedByThread: string | null;
+  readonly openedByRun: string | null;
 }
 
 const view = (row: ReplyRow): TgReply => ({
@@ -325,7 +333,9 @@ const cardText = (reply: TgReply, language: ChatLanguage): string => {
         ? `${CARD.failed[language]}: ${reply.error ?? ""}`
         : reply.status === "sent" && reply.error !== null
           ? `${CARD.sent[language]}. ${reply.error}`
-          : CARD[reply.status][language];
+          : reply.error === CARD_WITHDRAWN
+            ? RunCards.WITHDRAWN[language]
+            : CARD[reply.status][language];
   const text = reply.status === "sent" ? (reply.sentText ?? reply.draft) : reply.draft;
   return clip(
     [
@@ -395,7 +405,8 @@ const make = Effect.gen(function* () {
     status, sent_text AS "sentText", edited, revised, nonce, card_message_id AS "cardMessageId",
     card_state AS "cardState", error, retry_at AS "retryAt",
     created_at AS "createdAt", decided_at AS "decidedAt", window_ends_at AS "windowEndsAt",
-    actor, held, fallback_at AS "fallbackAt", holding_at AS "holdingAt"
+    actor, held, fallback_at AS "fallbackAt", holding_at AS "holdingAt",
+    opened_by_thread AS "openedByThread", opened_by_run AS "openedByRun"
   `;
   const byId = (id: string) =>
     sql<ReplyRow>`SELECT ${columns} FROM bot_replies WHERE id = ${id}`.pipe(
@@ -626,12 +637,40 @@ const make = Effect.gen(function* () {
     yield* syncCards;
   });
 
+  const withdrawStopped = yield* (yield* RunCards.RunCards).attach({
+    cards: sql<ReplyRow>`SELECT ${columns} FROM bot_replies WHERE opened_by_run IS NOT NULL`.pipe(
+      Effect.map((rows) =>
+        rows.map((row) => ({
+          id: row.id,
+          kind: { what: "a Telegram reply", tool: "tg_draft" },
+          openedBy: {
+            threadId: ThreadId.make(row.openedByThread!),
+            runId: RunId.make(row.openedByRun!),
+          },
+          open: row.status === "pending",
+          withdrawn: row.error === CARD_WITHDRAWN,
+        })),
+      ),
+    ),
+    withdraw: Effect.fn("Replies.withdraw")(function* (ids) {
+      // Decided and open again means that a limit held a send she had already approved: it stays.
+      yield* sql`
+        UPDATE bot_replies SET status = 'superseded', error = ${CARD_WITHDRAWN},
+          decided_at = ${iso(yield* now)}
+        WHERE status = 'pending' AND decided_at IS NULL AND id IN ${sql.in([...ids])}
+      `;
+      yield* syncCards;
+    }),
+  });
+
   const decideOnce = Effect.fn("Replies.decideOnce")(function* (input: {
     readonly id: string;
     readonly action: "send" | "skip";
     readonly text?: string | undefined;
     readonly version?: string | undefined;
   }) {
+    if (input.action === "send")
+      yield* withdrawStopped(input.id).pipe(Effect.mapError((error) => fail(error.message)));
     const row = yield* byId(input.id);
     if (row === undefined) return yield* fail("That reply is gone.");
     const at = iso(yield* now);
@@ -639,7 +678,9 @@ const make = Effect.gen(function* () {
       status === "superseded"
         ? "This card is closed: a newer message, your own answer or a move replaced it."
         : "This reply was already decided.";
-    if (row.status !== "pending") return yield* fail(closed(row.status));
+    const refused = (now: { readonly status: TgReplyStatus; readonly error: string | null }) =>
+      fail(RunCards.answered(now, closed(now.status)));
+    if (row.status !== "pending") return yield* refused(row);
     if (input.version !== undefined && input.version !== row.nonce)
       return yield* fail("This reply changed in Telegram. Check the new text and send again.");
     if (input.action === "skip") {
@@ -648,7 +689,7 @@ const make = Effect.gen(function* () {
         WHERE id = ${row.id} AND status = 'pending'
         RETURNING id
       `.pipe(failed);
-      if (done.length === 0) return yield* fail("This reply was already decided.");
+      if (done.length === 0) return yield* refused(yield* reload(row.id));
       return yield* reload(row.id);
     }
     const text = (input.text ?? row.draft).trim();
@@ -675,7 +716,7 @@ const make = Effect.gen(function* () {
       WHERE id = ${row.id} AND status = 'pending'
       RETURNING id
     `.pipe(failed);
-    if (claimed.length === 0) return yield* fail("This reply was already decided.");
+    if (claimed.length === 0) return yield* refused(yield* reload(row.id));
     yield* deliver({ ...row, actor: "user" }, text).pipe(failed);
     return yield* reload(row.id);
   });
@@ -696,14 +737,16 @@ const make = Effect.gen(function* () {
           return yield* sql<{ readonly id: string }>`
             INSERT INTO bot_replies (id, bot_thread_id, account_key, chat_id, chat_title,
               chat_kind, reply_to, excerpt, draft, topic, why, status, nonce, created_at,
-              window_ends_at, actor, held, fallback_at, sent_text, decided_at)
+              window_ends_at, actor, held, fallback_at, sent_text, decided_at,
+              opened_by_thread, opened_by_run)
             VALUES ('r' || lower(hex(randomblob(8))), ${reply.botThreadId}, ${reply.accountKey},
               ${reply.chatId}, ${reply.chatTitle}, ${reply.chatKind}, ${reply.replyTo},
               ${clip(reply.excerpt, EXCERPT_CHARS)}, ${draft}, ${reply.topic},
               ${clip(plainWhy(reply.why), 200)}, ${actor === "auto" ? "sending" : "pending"},
               lower(hex(randomblob(4))), ${at}, ${ends}, ${actor}, ${reply.held ?? null},
               ${reply.fallbackAt ?? null}, ${actor === "auto" ? draft : null},
-              ${actor === "auto" ? at : null})
+              ${actor === "auto" ? at : null}, ${reply.openedBy?.threadId ?? null},
+              ${reply.openedBy?.runId ?? null})
             RETURNING id
           `;
         }),
@@ -932,7 +975,9 @@ const make = Effect.gen(function* () {
       }).pipe(
         Effect.ensuring(syncCards),
         Effect.as(undefined),
-        Effect.catch((error) => Effect.succeed(error.message)),
+        Effect.catch(({ message }) =>
+          Effect.succeed(message === CARD_WITHDRAWN ? RunCards.WITHDRAWN[language] : message),
+        ),
       );
     }),
     notice: Effect.fn("Replies.notice")(function* (text, buttons) {

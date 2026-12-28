@@ -21,6 +21,7 @@ import { HolidayWreath } from "../holiday/HolidayWreath";
 import { MailSendCards } from "../connections/MailCards";
 import { ReplyCards } from "../connections/ReplyCards";
 import { LabChangeCards } from "../connections/LabCards";
+import { cardShown } from "../connections/rows";
 import { useThreadShell } from "../state/entities";
 import { serverEnvironment } from "../state/server";
 import { botActions, reactToMessage, saveBotModel, useBotActions } from "./actions";
@@ -89,8 +90,9 @@ export function BotThread({ target, children }: { target: ScopedThreadRef; child
   // A saved login closes the bot's sign-in sheet card for that site on the server.
   const [secretsSaved, setSecretsSaved] = useState(0);
   const bridge = useBridgeState(environmentId, noticeKey);
+  const since = useThreadShell(target)?.latestRun?.requestedAt ?? null;
   const proposals =
-    bridge?.requests.filter((r) => r.botThreadId === threadId && r.status === "pending") ?? [];
+    bridge?.requests.filter((r) => r.botThreadId === threadId && cardShown(r, since)) ?? [];
   const decide = (request: (typeof proposals)[number], approve: boolean) => {
     setDeciding({ id: request.id, approve });
     void decideProposal(environmentId, request, approve).finally(() => setDeciding(null));
@@ -128,12 +130,14 @@ export function BotThread({ target, children }: { target: ScopedThreadRef; child
             environmentId={environmentId}
             botThreadId={threadId}
             refreshKey={noticeKey}
+            since={since}
           />
           <ReplyCards environmentId={environmentId} botThreadId={threadId} refreshKey={noticeKey} />
           <LabChangeCards
             environmentId={environmentId}
             botThreadId={threadId}
             refreshKey={noticeKey}
+            since={since}
           />
         </>
       ) : null}

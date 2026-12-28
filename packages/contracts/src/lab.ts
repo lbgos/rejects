@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
-import { ThreadId } from "./baseSchemas.ts";
+import { CardRun, ThreadId } from "./baseSchemas.ts";
 
 /** Longest script a lab change card may carry; the card shows all of it. */
 export const LAB_SCRIPT_MAX = 20_000;
@@ -15,6 +15,7 @@ export const LabChangeRequest = Schema.Struct({
   host: Schema.String,
   script: Schema.String,
   why: Schema.String,
+  openedBy: Schema.optionalKey(CardRun),
   status: Schema.Literals(["pending", "running", "done", "failed", "denied"]),
   createdAt: Schema.String,
   decidedAt: Schema.NullOr(Schema.String),

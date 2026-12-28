@@ -26,6 +26,7 @@ import * as BotNotifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
 import { type BotsOffError, BotSwitch } from "../bots/BotSwitch.ts";
 import { chatLanguageOf } from "../bots/language.ts";
+import * as RunCards from "../bots/RunCards.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import type { AccountOpArgs } from "../vault/Vault.ts";
@@ -152,6 +153,7 @@ const make = Effect.gen(function* () {
   const crypto = yield* SecureRandom.SecureRandom;
   const { startedByUser, continueTask } = yield* makeContinuations;
   const botSwitch = yield* BotSwitch;
+  const runCards = yield* RunCards.RunCards;
   const decisions = yield* Effect.scope;
 
   const fail = (message: string) => new ConnectionsError({ message });
@@ -228,6 +230,21 @@ const make = Effect.gen(function* () {
         }),
       }))
       .pipe(Effect.mapError((e) => fail(e.message)));
+
+  const withdrawStopped = yield* runCards.attach(
+    RunCards.requestStore<MailSendRequest>({
+      kind: () => ({ what: "an email", tool: "gmail_send" }),
+      rows: Effect.map(store.read, (file) => file.sends),
+      update: (change) =>
+        store.mutate((file) => ({
+          ...file,
+          sends: file.sends.map((s) => {
+            const next = change(s);
+            return next === s ? s : withoutCard(next);
+          }),
+        })),
+    }),
+  );
 
   return MailAccounts.of({
     state: Effect.gen(function* () {
@@ -327,6 +344,7 @@ const make = Effect.gen(function* () {
 
     requestSend: Effect.fn("MailAccounts.requestSend")(function* (scope, address, draftId) {
       const bot = yield* callingBot(scope, "gmail");
+      const openedBy = yield* runCards.openedBy(scope);
       const account = yield* accountOf(bot.threadId, address);
       const draft = yield* op(account, "draft_get", { draftId }, bot.name).pipe(
         Effect.flatMap(Schema.decodeUnknownEffect(DraftSummary)),
@@ -360,6 +378,7 @@ const make = Effect.gen(function* () {
         text: draft.text,
         replyTo: draft.replyTo,
         attachments: draft.attachments,
+        ...(openedBy === undefined ? {} : { openedBy }),
         status: "pending",
         createdAt: yield* now,
         decidedAt: null,
@@ -395,18 +414,20 @@ const make = Effect.gen(function* () {
         status: "waiting for the user",
         next: "End your turn. A card in this chat asks the user to confirm. Nothing is sent until they do; you are told when it is sent.",
       });
-    }),
+    }, Effect.ensuring(runCards.settle)),
 
     decideSend: Effect.fn("MailAccounts.decideSend")(
       function* (id, approve) {
+        if (approve) yield* withdrawStopped(id).pipe(Effect.mapError((e) => fail(e.message)));
         const decidedAt = yield* now;
         // Taken out of pending under the store lock, so a second tap or a replay finds it decided.
-        const taken: { request?: MailSendRequest } = {};
+        const taken: { request?: MailSendRequest; closed?: MailSendRequest } = {};
         yield* store
           .mutate((file) => ({
             ...file,
             sends: file.sends.map((s) => {
-              if (s.id !== id || s.status !== "pending") return s;
+              if (s.id !== id) return s;
+              if (s.status !== "pending") return (taken.closed = s);
               taken.request = s;
               return withoutCard({
                 ...s,
@@ -418,7 +439,8 @@ const make = Effect.gen(function* () {
           }))
           .pipe(Effect.mapError((e) => fail(e.message)));
         const request = taken.request;
-        if (request === undefined) return yield* fail("This email was already answered.");
+        if (request === undefined)
+          return yield* fail(RunCards.answered(taken.closed, "This email was already answered."));
         if (!approve) return withoutCard({ ...request, status: "denied", decidedAt });
         const notSent = (message: string) => ({ message, unknown: false });
         const outcome = yield* Effect.gen(function* () {

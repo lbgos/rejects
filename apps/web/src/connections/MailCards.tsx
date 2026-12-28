@@ -13,7 +13,7 @@ import { Button } from "../components/ui/button";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { t } from "../i18n";
 import { usePreparedConnection } from "../state/session";
-import { failed } from "./rows";
+import { cardShown, CardWithdrawn, failed } from "./rows";
 
 /** Every bot's mail accounts and send requests, read again whenever `key` changes. */
 function useMailState(environmentId: EnvironmentId, key: string | null) {
@@ -41,11 +41,14 @@ export function MailSendCards({
   environmentId,
   botThreadId,
   refreshKey,
+  since,
 }: {
   readonly environmentId: EnvironmentId;
   readonly botThreadId: ThreadId;
   /** Changes when the bot notifies, which `gmail_send` does. */
   readonly refreshKey: string | null;
+  /** When the chat's newest run was asked for; a card withdrawn since then still shows. */
+  readonly since: string | null;
 }) {
   const [handled, setHandled] = useState(0);
   const [deciding, setDeciding] = useState<{ id: string; approve: boolean } | null>(null);
@@ -55,7 +58,7 @@ export function MailSendCards({
   );
   const phone = useMediaQuery("max-md");
   const sends =
-    state?.sends.filter((s) => s.botThreadId === botThreadId && s.status === "pending") ?? [];
+    state?.sends.filter((s) => s.botThreadId === botThreadId && cardShown(s, since)) ?? [];
   if (sends.length === 0) return null;
   const decide = (request: MailSendRequest, approve: boolean) => {
     setDeciding({ id: request.id, approve });
@@ -90,25 +93,29 @@ export function MailSendCards({
               {request.bcc ? <p>{t("Bcc {bcc}", { bcc: request.bcc })}</p> : null}
               <p>{t("From {from}", { from: request.address })}</p>
             </div>
-            <div className="mt-3.5 flex gap-2 md:mt-2.5">
-              <Button
-                size={size}
-                className="max-md:flex-1"
-                disabled={deciding !== null}
-                onClick={() => decide(request, true)}
-              >
-                {busy?.approve ? t("Sending…") : t("Send")}
-              </Button>
-              <Button
-                size={size}
-                variant="secondary"
-                className="max-md:flex-1"
-                disabled={deciding !== null}
-                onClick={() => decide(request, false)}
-              >
-                {t("Don’t send")}
-              </Button>
-            </div>
+            {request.status === "pending" ? (
+              <div className="mt-3.5 flex gap-2 md:mt-2.5">
+                <Button
+                  size={size}
+                  className="max-md:flex-1"
+                  disabled={deciding !== null}
+                  onClick={() => decide(request, true)}
+                >
+                  {busy?.approve ? t("Sending…") : t("Send")}
+                </Button>
+                <Button
+                  size={size}
+                  variant="secondary"
+                  className="max-md:flex-1"
+                  disabled={deciding !== null}
+                  onClick={() => decide(request, false)}
+                >
+                  {t("Don’t send")}
+                </Button>
+              </div>
+            ) : (
+              <CardWithdrawn />
+            )}
           </div>
         );
       })}

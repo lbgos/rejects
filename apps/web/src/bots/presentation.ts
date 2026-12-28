@@ -457,15 +457,20 @@ export function botTurnOffers(
   readonly proposal: string | null;
   readonly handOff: { readonly bot: string; readonly draft: string } | null;
   readonly expiresAt: number | null;
+  /** The user stopped a run since they last wrote; the server knows whether that closed the proposal. */
+  readonly stopped: boolean;
 } {
   let replies: ReadonlyArray<string> = [];
   let proposal: string | null = null;
   let handOff: { bot: string; draft: string } | null = null;
   let expiresAt: number | null = null;
+  let stopped = false;
   const laterRuns: Array<ReturnType<typeof entryRunId>> = [];
   for (const entry of entries.toReversed()) {
     if (entry.kind === "message" && entry.message.role === "user") break;
     if (entry.kind === "message") laterRuns.push(entryRunId(entry));
+    if (entry.kind === "event" && entry.projectedItem.item.type === "run_interrupt_request")
+      stopped = true;
     if (replies.length === 0 && proposal === null) {
       const runId = entryRunId(entry);
       const offeredAt = Date.parse(entry.createdAt);
@@ -485,7 +490,7 @@ export function botTurnOffers(
     const handed = completedCall(entry, "hand_off");
     if (!handOff && isHandOff(handed)) handOff = { bot: handed.bot, draft: handed.draft };
   }
-  return { replies, proposal, handOff, expiresAt };
+  return { replies, proposal, handOff, expiresAt, stopped };
 }
 
 const isShowUi = Schema.is(ShowUiInput);

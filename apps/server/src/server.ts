@@ -276,6 +276,7 @@ import * as ConnectionsHttp from "./connections/http.ts";
 import * as VaultClient from "./connections/VaultClient.ts";
 import * as Scheduler from "./scheduling/Scheduler.ts";
 import * as Records from "./bots/Records.ts";
+import * as RunCards from "./bots/RunCards.ts";
 import * as DeskTools from "./telegramDesk/DeskTools.ts";
 import * as Inbound from "./telegramDesk/Inbound.ts";
 import * as NoteProposals from "./telegramDesk/NoteProposals.ts";
@@ -650,8 +651,15 @@ const layerBotMemory = BotMemoryStore.layer.pipe(
   Layer.provide(MemoryEmbedder.layer),
 );
 
+/** One instance by reference: a bot's turns read the cards that the routes' stores attach. */
+const layerRunCards = RunCards.layer.pipe(
+  Layer.provide(Layer.merge(ProjectionStoreV2.layer, layerBotMemory)),
+);
+
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
-  Layer.provideMerge(BotSegments.turnsLayer.pipe(Layer.provide(ProjectionStoreV2.layer))),
+  Layer.provideMerge(
+    BotSegments.turnsLayer.pipe(Layer.provide(Layer.merge(ProjectionStoreV2.layer, layerRunCards))),
+  ),
   Layer.provideMerge(layerBotMemory),
   Layer.provideMerge(ConnectionStore.layer),
   Layer.provide(UsageLimitSources.layerResetFallback),
@@ -855,7 +863,10 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   ),
 );
 
-const layerRuntimeDependencies = Layer.merge(BotReactor.layer, BotSegments.layer).pipe(
+const layerRuntimeDependencies = Layer.merge(
+  BotReactor.layer,
+  BotSegments.layer.pipe(Layer.provide(layerRunCards)),
+).pipe(
   Layer.provideMerge(BotService.layer),
   Layer.provideMerge(BotComputer.layer.pipe(Layer.provideMerge(BotSandbox.layer))),
   Layer.provideMerge(BotNotifications.layer),
@@ -1033,6 +1044,7 @@ const layerMakeRoutesWithBots = layerMakeRoutesBase.pipe(
   ),
   Layer.provide(BotNotifications.layer),
   Layer.provideMerge(WebPush.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+  Layer.provide(layerRunCards),
   Layer.provideMerge(layerBotMemory),
 );
 

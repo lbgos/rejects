@@ -7,6 +7,7 @@ import {
   BotRecord,
   BotSummary,
   BotUsageDay,
+  CardRun,
   DEFAULT_BOT_DAILY_TOKEN_CAP,
   isBotKickoffMessage,
   MemoryNote,
@@ -118,6 +119,8 @@ const Onboarding = Schema.Struct({
       approved: Schema.optional(Schema.Boolean),
       /** The main bot's run the approval belongs to; the approval dies with that run. */
       runId: Schema.optional(Schema.String),
+      openedBy: Schema.optional(CardRun),
+      withdrawn: Schema.optional(Schema.Boolean),
     }),
   ),
 });

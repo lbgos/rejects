@@ -30,7 +30,10 @@ import * as Stream from "effect/Stream";
 import * as EventStore from "./EventStore.ts";
 import * as TestClock from "effect/testing/TestClock";
 
+import { BotMemoryStore } from "../bots/BotMemoryStore.ts";
+import * as BotSegments from "../bots/BotSegments.ts";
 import * as BotStore from "../bots/BotStore.ts";
+import * as RunCards from "../bots/RunCards.ts";
 import { makeStopBotWork } from "../bots/stopBotWork.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -43,10 +46,12 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const instanceId = ProviderInstanceId.make("codex");
@@ -1772,6 +1777,248 @@ it.effect("an unanswered Stop is flagged until Force stop ends the run with its 
     });
     assert.lengthOf(late.storedEvents, 0);
   }).pipe(Effect.provide(layerTest)),
+);
+
+const layerRunCards = RunCards.layer.pipe(
+  Layer.provide(
+    Layer.mock(BotStore.BotStore)({
+      onboarding: Effect.succeed({}),
+      preview: () => Effect.succeed({} as BotRecord),
+    }),
+  ),
+);
+
+/** What the bot of `threadId` reads about a Stop when its newest run starts, built from the store alone. */
+const stopLine = (threadId: ThreadId, cards?: RunCards.RunCards["Service"]) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+    assert.equal(run.status, "starting");
+    const turns = yield* BotSegments.BotTurns.pipe(
+      Effect.provide(
+        BotSegments.turnsLayer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(ProjectionStore.ProjectionStoreV2, projections),
+              Layer.mock(BotMemoryStore)({}),
+              Layer.succeed(
+                RunCards.RunCards,
+                cards ?? (yield* RunCards.RunCards.pipe(Effect.provide(layerRunCards))),
+              ),
+              Layer.mock(BotStore.BotStore)({
+                botFor: () => Effect.succeed({ threadId, standalone: true } as BotRecord),
+                timeZone: Effect.succeed("UTC"),
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+    const context = yield* turns.forTurn({
+      run,
+      providerThreadId: run.providerThreadId!,
+      message: "",
+    });
+    return context?.split("\n").find((line) => line.startsWith("The user stopped"));
+  });
+
+const beginTool = (threadId: ThreadId, toolName: string) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    const now = yield* DateTime.now;
+    yield* projections.apply({
+      id: EventId.make(`event:${threadId}:tool`),
+      type: "turn-item.updated",
+      threadId,
+      runId: run.id,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make(`turn-item:${threadId}:tool`),
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId!,
+        providerThreadId: run.providerThreadId!,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 500,
+        status: "running",
+        title: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "dynamic_tool",
+        toolName,
+        input: {},
+      },
+    });
+  });
+const STOPPED_IN_TOOL =
+  "The user stopped your last run before it finished, so your last answer may be cut off. Tools that had begun: gmail_send. Each may have run in part or in full: look at what it did before you do it again.";
+
+it.effect(
+  "a message sent while a Stop is under way waits, and its run reads what was stopped",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:stop-note");
+      const { requestStop, providerThreadId, providerTurnId } = yield* startTurn(threadId);
+      yield* beginTool(threadId, "gmail_send");
+      yield* requestStop;
+      const message = (text: string, deliveryIntent: "auto" | "steer") =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`send:${text}`),
+          threadId,
+          messageId: MessageId.make(`message:${text}`),
+          text,
+          attachments: [],
+          deliveryIntent,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(message("steer", "steer"))));
+      yield* message("only after Friday", "auto");
+      assert.deepEqual((yield* threadState(threadId)).runs, ["running", "queued"]);
+
+      yield* orchestrator.dispatch({
+        type: "thread.background-work.settle",
+        commandId: CommandId.make("stop-note:settle"),
+        threadId,
+        providerThreadId,
+        providerTurnId,
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      assert.deepEqual((yield* threadState(threadId)).runs, ["interrupted", "starting"]);
+      assert.equal(yield* stopLine(threadId), STOPPED_IN_TOOL);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  { ended: "a Stop the restart cut short", stopped: true },
+  { ended: "the restart alone", stopped: false },
+  { ended: "the restart, and a Stop an hour later,", stopped: false, late: true },
+])("after a server restart the next run reads what $ended left", ({ stopped, late }) =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:stop-note-restart");
+    const { requestStop } = yield* startTurn(threadId);
+    yield* beginTool(threadId, "gmail_send");
+    if (stopped) yield* requestStop;
+    yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).recover;
+    assert.deepEqual((yield* threadState(threadId)).runs, ["cancelled"]);
+    if (late) {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* TestClock.adjust("1 hour");
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("stop-note-restart:late"),
+        threadId,
+      });
+      const { turnItems } = yield* orchestrator.getThreadProjection(threadId);
+      assert.isTrue(turnItems.some((item) => item.type === "run_interrupt_request"));
+    }
+    yield* send(threadId, "and now?", "start_immediately");
+    assert.equal(yield* stopLine(threadId), stopped ? STOPPED_IN_TOOL : undefined);
+  }).pipe(
+    Effect.provide(
+      ProviderRuntimeRecovery.layer.pipe(
+        Layer.provide(IdAllocator.layer),
+        Layer.provideMerge(layerTest),
+      ),
+    ),
+  ),
+);
+
+/** One email card that the newest run of `threadId` opened, in a store of its own. */
+const openCard = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const runCards = yield* RunCards.RunCards;
+    const openedBy = yield* runCards.openedBy({ thread: { threadId } } as never);
+    let state: "open" | "withdrawn" = "open";
+    const guard = yield* runCards.attach({
+      cards: Effect.sync(() => [
+        {
+          id: "card",
+          kind: { what: "an email", tool: "gmail_send" },
+          openedBy,
+          open: state === "open",
+          withdrawn: state === "withdrawn",
+        },
+      ]),
+      withdraw: () => Effect.sync(() => (state = "withdrawn")),
+    });
+    return Effect.map(guard("card"), () => state);
+  });
+
+it.effect.each([
+  { by: "the user's Stop", card: "withdrawn" },
+  { by: "a new message", reason: "Stopped to send a new message", card: "open" },
+  { by: "the bots' off switch", reason: "Bots were turned off", card: "open" },
+])("a run stopped by $by leaves its card $card", ({ reason, card }) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("thread:stop-card");
+    const { providerThreadId, providerTurnId } = yield* startTurn(threadId);
+    const settledCard = yield* openCard(threadId);
+    yield* beginTool(threadId, "gmail_send");
+    assert.equal(yield* settledCard, "open");
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("stop-card:stop"),
+      threadId,
+      ...(reason === undefined ? {} : { reason }),
+    });
+    assert.equal(yield* settledCard, card);
+    yield* orchestrator.dispatch({
+      type: "thread.background-work.settle",
+      commandId: CommandId.make("stop-card:settle"),
+      threadId,
+      providerThreadId,
+      providerTurnId,
+    });
+    assert.equal(yield* settledCard, card);
+    if (reason !== undefined) return;
+    yield* send(threadId, "only after Friday", "start_immediately");
+    const cards = yield* RunCards.RunCards;
+    assert.equal(
+      yield* stopLine(threadId, cards),
+      "The user stopped your last run before it finished, so your last answer may be cut off.",
+    );
+    assert.equal(yield* settledCard, "withdrawn");
+  }).pipe(Effect.provide(layerRunCards.pipe(Layer.provideMerge(layerTest)))),
+);
+
+it.effect("a Stop on a chat whose run finished by itself leaves its card open", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:late-stop-card");
+    yield* startTurn(threadId);
+    const settledCard = yield* openCard(threadId);
+    const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    const now = yield* DateTime.now;
+    yield* projections.apply({
+      id: EventId.make("event:late-stop-card:completed"),
+      type: "run.updated",
+      threadId,
+      runId: run.id,
+      occurredAt: now,
+      payload: { ...run, status: "completed", completedAt: now },
+    });
+    yield* TestClock.adjust("1 minute");
+    yield* orchestrator.dispatch({
+      type: "thread.stop",
+      commandId: CommandId.make("late-stop-card:stop"),
+      threadId,
+    });
+    const stopped = yield* orchestrator.getThreadProjection(threadId);
+    assert.isTrue(stopped.turnItems.some((item) => item.type === "run_interrupt_request"));
+    assert.equal(yield* settledCard, "open");
+  }).pipe(Effect.provide(layerRunCards.pipe(Layer.provideMerge(layerTest)))),
 );
 
 it.effect.each([

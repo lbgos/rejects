@@ -9,6 +9,7 @@ import {
   type BotRecord,
   type BotTemplate,
   type BotTextLanguage,
+  CARD_WITHDRAWN,
   CommandId,
   DEFAULT_BOT_DAILY_TOKEN_CAP,
   MessageId,
@@ -36,6 +37,7 @@ import * as BotStore from "./BotStore.ts";
 import { BotsOffError, BotSwitch } from "./BotSwitch.ts";
 import { userTaskPrefix, wakeLanguageLine } from "./instructions.ts";
 import { chatLanguageOf } from "./language.ts";
+import * as RunCards from "./RunCards.ts";
 import { STEWARD_MODEL, STEWARD_THREAD_ID } from "./steward.ts";
 
 const templateBot = (
@@ -152,10 +154,12 @@ export const CREATE_REFUSED =
 
 export class StaleProposalError extends Schema.TaggedError<StaleProposalError>()(
   "StaleProposalError",
-  {},
+  { withdrawn: Schema.Boolean },
 ) {
   override get message() {
-    return "This proposal is out of date. Ask the main bot again.";
+    return this.withdrawn
+      ? CARD_WITHDRAWN
+      : "This proposal is out of date. Ask the main bot again.";
   }
 }
 
@@ -188,7 +192,7 @@ export class BotSetup extends Context.Service<
       proposalId: string,
       nonce: string,
       messageId: string,
-    ) => Effect.Effect<void, StaleProposalError | BotStore.BotStoreError>;
+    ) => Effect.Effect<void, StaleProposalError | BotStore.BotStoreError | RunCards.RunCardsError>;
     readonly release: (proposalId: string) => Effect.Effect<void, BotStore.BotStoreError>;
     readonly create: (
       scope: McpInvocationContext.McpInvocationScope,
@@ -316,9 +320,12 @@ const make = Effect.gen(function* () {
     return main;
   });
 
+  const runCards = yield* RunCards.RunCards;
+
   return BotSetup.of({
     propose: Effect.fn("BotSetup.propose")(function* (scope, templates) {
       const main = yield* callerMain(scope);
+      const openedBy = yield* runCards.openedBy(scope);
       const language = yield* chatLanguageOf(threads, main.threadId);
       const proposed = [...new Set(templates)].map((template) => ({
         template,
@@ -328,12 +335,14 @@ const make = Effect.gen(function* () {
       const nonce = yield* crypto.uuidV4().pipe(Effect.orDie);
       yield* updateOnboarding((current) => ({
         ...current,
-        proposal: { id: proposalId, nonce, botThreadId: main.threadId, bots: proposed },
+        proposal: { id: proposalId, nonce, botThreadId: main.threadId, bots: proposed, openedBy },
       }));
       return { proposalId, bots: proposed.map((bot) => bot.name), next: PROPOSED_NEXT };
-    }),
+    }, Effect.ensuring(runCards.settle)),
 
     proposal: bots.onboarding.pipe(
+      Effect.tap(({ proposal }) => Effect.ignore(runCards.proposal(proposal?.id ?? ""))),
+      Effect.andThen(bots.onboarding),
       Effect.map(({ proposal }) =>
         proposal?.nonce === undefined
           ? null
@@ -342,8 +351,12 @@ const make = Effect.gen(function* () {
     ),
 
     approve: Effect.fn("BotSetup.approve")(function* (proposalId, nonce, messageId) {
-      if (!(yield* BotStore.approveProposal(bots, proposalId, nonce, messageId)))
-        return yield* new StaleProposalError();
+      yield* runCards.proposal(proposalId);
+      if (yield* BotStore.approveProposal(bots, proposalId, nonce, messageId)) return;
+      const { proposal } = yield* bots.onboarding;
+      return yield* new StaleProposalError({
+        withdrawn: proposal?.id === proposalId && proposal.withdrawn === true,
+      });
     }),
 
     release: Effect.fn("BotSetup.release")(function* (proposalId) {

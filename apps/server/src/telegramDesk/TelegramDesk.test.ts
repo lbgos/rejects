@@ -13,6 +13,8 @@ import * as Vault from "../connections/VaultClient.ts";
 import Migration093 from "../persistence/Migrations/093_TelegramDesk.ts";
 import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import Migration095 from "../persistence/Migrations/095_TelegramReplies.ts";
+import Migration098 from "../persistence/Migrations/098_TelegramReplyOpenedBy.ts";
+import { makeTestRuns } from "../bots/RunCards.testkit.ts";
 import type {
   TgEvent,
   TgHistoryPage,
@@ -152,7 +154,11 @@ const makeVault = () => {
 
 /** A desk over the test's database; a second one on the same database is a server restart. */
 const makeDesk = (vaultLayer: Layer.Layer<Vault.VaultClient | ConnectionStore>) =>
-  Desk.make.pipe(Effect.provide(Replies.layer.pipe(Layer.provideMerge(vaultLayer))));
+  Desk.make.pipe(
+    Effect.provide(
+      Replies.layer.pipe(Layer.provide(makeTestRuns().layer), Layer.provideMerge(vaultLayer)),
+    ),
+  );
 
 const setup = (vaultLayer: Layer.Layer<Vault.VaultClient | ConnectionStore>) =>
   Effect.gen(function* () {
@@ -160,6 +166,7 @@ const setup = (vaultLayer: Layer.Layer<Vault.VaultClient | ConnectionStore>) =>
     yield* Migration093;
     yield* Migration094;
     yield* Migration095;
+    yield* Migration098;
     return yield* makeDesk(vaultLayer);
   });
 

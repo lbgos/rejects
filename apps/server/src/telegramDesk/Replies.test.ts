@@ -1,17 +1,22 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ThreadId, type TgReply } from "@t3tools/contracts";
+import { CARD_WITHDRAWN, RunId, ThreadId, type TgReply } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import { makeTestRuns } from "../bots/RunCards.testkit.ts";
+import * as RunCards from "../bots/RunCards.ts";
 import * as Vault from "../connections/VaultClient.ts";
+import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import Migration093 from "../persistence/Migrations/093_TelegramDesk.ts";
 import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import Migration095 from "../persistence/Migrations/095_TelegramReplies.ts";
 import Migration096 from "../persistence/Migrations/096_TelegramAutopilot.ts";
+import Migration098 from "../persistence/Migrations/098_TelegramReplyOpenedBy.ts";
 import type { CardButton } from "../telegram/Telegram.ts";
 import { autopilotDigest, type NewReply, Replies, layer as RepliesLayer } from "./Replies.ts";
 import * as Store from "./TelegramDeskStore.ts";
@@ -94,6 +99,7 @@ const setup = Effect.gen(function* () {
   yield* Migration094;
   yield* Migration095;
   yield* Migration096;
+  yield* Migration098;
   for (const [chatId, kind] of [
     [PARENTS, "group"],
     [OKSANA, "dm"],
@@ -103,10 +109,11 @@ const setup = Effect.gen(function* () {
       VALUES (${BOT}, ${chatId}, 'b', ${kind}, 'chat', 'draft', ${iso(NOW - 86_400_000)})
     `;
   const vault = makeVault();
+  const runs = makeTestRuns();
   const replies = yield* Replies.pipe(
-    Effect.provide(RepliesLayer.pipe(Layer.provide(vault.layer))),
+    Effect.provide(RepliesLayer.pipe(Layer.provide(Layer.merge(vault.layer, runs.layer)))),
   );
-  return { sql, vault, replies };
+  return { sql, vault, replies, runs: runs.world };
 });
 
 const database = Store.layer.pipe(
@@ -207,6 +214,96 @@ describe("Replies", () => {
         ["superseded", "superseded", "superseded"],
       );
     }));
+
+  test("a stop withdraws the reply its run drafted, but not one a limit holds after her Send", () =>
+    Effect.gen(function* () {
+      const { vault, replies, runs } = yield* setup;
+      const edits: Array<string> = [];
+      const openedBy = { threadId: BOT, runId: RunId.make("r1") };
+      runs.start(BOT, "r1");
+      // Skip asks nothing of the run.
+      const skipped = yield* replies.create(card(PARENTS, { openedBy }));
+      runs.broken = true;
+      assert.strictEqual(
+        (yield* replies.decide({ id: skipped.id, action: "skip" })).status,
+        "skipped",
+      );
+      runs.broken = false;
+      yield* replies.attach({
+        send: () => Effect.succeed(500),
+        edit: (_id, text, buttons) =>
+          Effect.sync(
+            () => void edits.push(`${text}\n${buttons === undefined ? "closed" : "open"}`),
+          ),
+      });
+      const drafted = yield* replies.create(card(PARENTS, { openedBy }));
+      const held = yield* replies.create(card(OKSANA, { openedBy }));
+      vault.answers.push({ messageId: null, retryAfter: 20, peerFlood: false });
+      yield* replies.decide({ id: held.id, action: "send" });
+      runs.stop("r1");
+
+      const refused = yield* Effect.flip(replies.decide({ id: drafted.id, action: "send" }));
+      assert.strictEqual(refused.message, CARD_WITHDRAWN);
+      assert.match(edits.at(-1) ?? "", /Withdrawn: you stopped the run[^]*closed$/);
+      const byId = new Map((yield* replies.list(BOT)).map((reply) => [reply.id, reply]));
+      assert.deepInclude(byId.get(drafted.id), { status: "superseded", error: CARD_WITHDRAWN });
+      assert.strictEqual(byId.get(held.id)?.status, "pending");
+      assert.strictEqual(vault.sends.length, 1);
+      assert.strictEqual((yield* replies.decide({ id: held.id, action: "send" })).status, "sent");
+    }));
+
+  it.effect.each(["send", "skip", "Telegram's Send"] as const)(
+    "a stop that wins between the look and the taking of a press names itself: %s",
+    (press) =>
+      Effect.gen(function* () {
+        const { sql, vault, replies, runs } = yield* setup.pipe(
+          Effect.provide(
+            Layer.mock(Threads.ThreadManagementService)({
+              getThreadRecords: () =>
+                Effect.succeed({
+                  messages: [
+                    {
+                      role: "user",
+                      createdBy: "user",
+                      text: "Привіт, що нового?",
+                      createdAt: DateTime.makeUnsafe(NOW),
+                    },
+                  ],
+                } as never),
+            }),
+          ),
+        );
+        runs.start(BOT, "r1");
+        const { id } = yield* replies.create(
+          card(PARENTS, { openedBy: { threadId: BOT, runId: RunId.make("r1") } }),
+        );
+        const [stored] = yield* sql<{ readonly nonce: string }>`
+          SELECT nonce FROM bot_replies WHERE id = ${id}
+        `;
+        // A press reads the clock once, after its look at the card and before it takes it.
+        let stop: Effect.Effect<unknown> = Effect.suspend(() => {
+          stop = Effect.void;
+          runs.stop("r1");
+          return runs.cards.settle;
+        });
+        const clock = yield* Clock.Clock;
+        const said = yield* (
+          press === "Telegram's Send"
+            ? replies.tap(`rp:${id}:s:${stored!.nonce}`)
+            : Effect.map(Effect.flip(replies.decide({ id, action: press })), (e) => e.message)
+        ).pipe(
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            currentTimeMillis: Effect.suspend(() => Effect.andThen(stop, clock.currentTimeMillis)),
+          }),
+        );
+        assert.strictEqual(
+          said,
+          press === "Telegram's Send" ? RunCards.WITHDRAWN.uk : CARD_WITHDRAWN,
+        );
+        assert.deepStrictEqual(vault.sends, []);
+      }).pipe(Effect.provide(database)),
+  );
 
   test("a lost answer asks again with the same key; a ceiling reopens the card", () =>
     Effect.gen(function* () {
