@@ -54,6 +54,11 @@ export interface RunSshCommandOptions extends SshAuthOptions {
   /** Keep the end of long failed-command stdout, where the final cause usually is. */
   readonly keepErrorOutputTail?: boolean;
   readonly outputCap?: SshOutputCap;
+  /**
+   * Created here by ssh itself once it has connected and signed in, before it sends the remote
+   * command. While it is missing, the command has surely not started.
+   */
+  readonly connectedFile?: string;
 }
 
 export function parseSshResolveOutput(alias: string, stdout: string): DesktopSshEnvironmentTarget {
@@ -289,6 +294,15 @@ function stdinStream(input: string | undefined) {
   return input === undefined ? Stream.empty : Stream.make(encoder.encode(input));
 }
 
+/** On a connection of its own: a shared one is already open. ssh reads `%` in the command itself. */
+const connectedFileArgs = (file: string) =>
+  [
+    "ControlMaster=no",
+    "ControlPath=none",
+    "PermitLocalCommand=yes",
+    `LocalCommand=: > ${shellSingleQuote(file).replaceAll("%", "%%")}`,
+  ].flatMap((option) => ["-o", option]);
+
 const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(function* (
   target: DesktopSshEnvironmentTarget,
   input: RunSshCommandOptions,
@@ -325,6 +339,7 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
     "-o",
     "ServerAliveCountMax=3",
     ...(input.preHostArgs ?? []),
+    ...(input.connectedFile === undefined ? [] : connectedFileArgs(input.connectedFile)),
     "--",
     hostSpec,
     ...(input.remoteCommandArgs ?? []),
@@ -340,7 +355,8 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
   const child = yield* spawner
     .spawn(
       ChildProcess.make(sshCommand, args, {
-        env: environment,
+        // ssh runs LocalCommand in SHELL, which a service account may have set to nologin.
+        env: input.connectedFile === undefined ? environment : { ...environment, SHELL: "/bin/sh" },
         extendEnv: true,
         forceKillAfter: "1 second",
         stdin: {

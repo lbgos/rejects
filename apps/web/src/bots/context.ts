@@ -19,6 +19,8 @@ export interface BotChrome {
   readonly historyFrom: string | undefined;
   /** The bot's model provider reports an error; the composer's notice says so. */
   readonly providerDown: boolean;
+  /** The server's line for a silent run, in the chat's language. */
+  readonly doing?: string | undefined;
   readonly reactions: BotReactions | undefined;
   readonly react: (messageId: MessageId, emoji: BotReaction | null) => void;
 }

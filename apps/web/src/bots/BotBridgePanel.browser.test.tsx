@@ -8,24 +8,42 @@ import {
 import * as Option from "effect/Option";
 import { expect, it, vi } from "vite-plus/test";
 import { render } from "../../test/render";
-import { decideProposal, useBridgeState } from "./BotBridgePanel";
+import { BotBridgePanel, decideProposal, useBridgeState } from "./BotBridgePanel";
 
 const environmentId = EnvironmentId.make("env");
-const mocks = vi.hoisted(() => ({ connected: false, denied: false }));
+const mocks = vi.hoisted(() => ({
+  connected: false,
+  denied: false,
+  environments: [] as ReadonlyArray<unknown>,
+  /** The server's access: another device may change it without this screen. */
+  access: "operate" as string | null,
+  granted: [] as Array<unknown>,
+}));
 
 vi.mock("../state/session", () => ({
   usePreparedConnection: () => (mocks.connected ? Option.some({}) : Option.none()),
 }));
 vi.mock("./http", () => ({
-  botRequest: async (_environmentId: unknown, endpoint: { readonly path: string }) => {
+  botRequest: async (
+    _environmentId: unknown,
+    endpoint: { readonly path: string },
+    payload: unknown,
+  ) => {
     if (!mocks.connected) throw new Error("Not connected to the environment.");
+    if (endpoint.path.endsWith("/grant")) {
+      mocks.granted.push(payload);
+      throw new Error("changed elsewhere");
+    }
     if (endpoint.path.endsWith("/decide")) {
       mocks.denied = true;
       return { ...request, status: "denied" };
     }
     return {
-      environments: [],
-      grants: [],
+      environments: mocks.environments,
+      grants:
+        mocks.access === null
+          ? []
+          : [{ botThreadId: "agents", environmentId: "main", access: mocks.access }],
       requests: [{ ...request, status: mocks.denied ? "denied" : "pending" }],
       audit: [],
     };
@@ -57,6 +75,9 @@ const request: BotBridgeRequest = {
 function setup() {
   mocks.connected = false;
   mocks.denied = false;
+  mocks.environments = [];
+  mocks.access = "operate";
+  mocks.granted = [];
 }
 
 function Pending() {
@@ -80,4 +101,23 @@ it("refetches in every view after a decision made in another", async () => {
   await expect.element(screen.getByText("1 pending")).toBeVisible();
   await decideProposal(environmentId, request, false);
   await expect.element(screen.getByText("0 pending")).toBeVisible();
+});
+
+it("says which access it showed, and shows the real one after a refusal", async () => {
+  setup();
+  mocks.connected = true;
+  mocks.environments = [
+    { environmentId: "main", label: "Main", linkAccess: "read-only", writes: true },
+  ];
+  await using screen = await render(
+    <BotBridgePanel target={{ environmentId, threadId: ThreadId.make("agents") }} />,
+  );
+  const button = (name: string) => screen.getByRole("button", { name, exact: true });
+  await expect.element(button("Operate")).toHaveAttribute("aria-pressed", "true");
+  mocks.access = null;
+  await button("Read only").click();
+  await expect.element(button("None")).toHaveAttribute("aria-pressed", "true");
+  expect(mocks.granted).toEqual([
+    { botThreadId: "agents", environmentId: "main", access: "read", shown: "operate" },
+  ]);
 });

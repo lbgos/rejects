@@ -417,6 +417,8 @@ const withdrawnLine = (cards: ReadonlyArray<Withdrawn>) => {
 
 export const turnContext = (input: {
   readonly language: ChatLanguage;
+  /** The newest words may be Russian or Ukrainian: the model goes by them, else by `language`. */
+  readonly eitherCyrillic?: boolean;
   readonly now: number;
   readonly timeZone: string;
   /** The message came from Telegram: no buttons, and a chart only as a photo from send_telegram. */
@@ -438,7 +440,9 @@ export const turnContext = (input: {
   readonly reactions?: ReadonlyArray<{ readonly emoji: string; readonly text: string }>;
 }) =>
   [
-    `Chat language: ${languageName[input.language]}. Write every line in it.`,
+    input.eitherCyrillic
+      ? `Chat language: Russian or Ukrainian, the one the user's newest words are in; ${languageName[input.language]} where they fit both. Write every line in it.`
+      : `Chat language: ${languageName[input.language]}. Write every line in it.`,
     clockLine(input.now, input.timeZone),
     input.stopped === undefined ? undefined : stoppedLine(input.stopped),
     input.withdrawn?.length ? withdrawnLine(input.withdrawn) : undefined,

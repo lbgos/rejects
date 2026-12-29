@@ -106,12 +106,17 @@ export function BotBridgePanel({ target }: { target: ScopedThreadRef }) {
   const decided = requests.filter((request) => request.status !== "pending").toReversed();
   const audit = state.audit.filter((entry) => entry.botThreadId === target.threadId).toReversed();
 
-  const grant = (environmentId: EnvironmentId, value: string | undefined) =>
+  const accessOf = (value: string | undefined) =>
+    value === "read" || value === "operate" ? value : null;
+  const grant = (environmentId: EnvironmentId, shown: string, value: string | undefined) =>
     botRequest(target.environmentId, BOT_BRIDGE_ENDPOINTS.grant, {
       botThreadId: target.threadId,
       environmentId,
-      access: value === "read" || value === "operate" ? value : null,
-    }).then(bridgeWritten, failed);
+      access: accessOf(value),
+      shown: accessOf(shown),
+    })
+      .then(() => undefined, failed)
+      .finally(bridgeWritten);
   const decide = (request: BotBridgeRequest, approve: boolean) =>
     decideProposal(target.environmentId, request, approve);
 
@@ -142,7 +147,7 @@ export function BotBridgePanel({ target }: { target: ScopedThreadRef }) {
                 <ToggleGroup
                   aria-label={t("Bridge access to {environment}", { environment: env.label })}
                   value={[access]}
-                  onValueChange={(values) => void grant(env.environmentId, values[0])}
+                  onValueChange={(values) => void grant(env.environmentId, access, values[0])}
                 >
                   <Toggle value="none">{t("None")}</Toggle>
                   <Toggle value="read">{t("Read only")}</Toggle>

@@ -343,6 +343,25 @@ it.effect.each([
     }).pipe(Effect.provide(layerMemory)),
 );
 
+it.effect("a turn on words that fit Russian and Ukrainian goes by the words", () =>
+  Effect.gen(function* () {
+    const at = (text: string, minute: number) => ({
+      ...typed(text),
+      createdAt: DateTime.makeUnsafe(minute * 60_000),
+    });
+    const turns = yield* botTurns([at("що там з бекапами?", 1), at("Какая погода завтра?", 2)]);
+    const turnContext = yield* turns.forTurn({
+      run: run(chat, 2),
+      providerThreadId: context,
+      message: "Какая погода завтра?",
+    });
+    assert.include(
+      turnContext,
+      "Chat language: Russian or Ukrainian, the one the user's newest words are in; Ukrainian where they fit both. Write every line in it.",
+    );
+  }).pipe(Effect.provide(layerMemory)),
+);
+
 it.effect.each([
   { turn: "chat turn", threadId: chat },
   { turn: "wake", threadId: ThreadId.make("bot-wake:quiz") },

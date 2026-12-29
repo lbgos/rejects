@@ -193,6 +193,7 @@ export function BotThread({ target, children }: { target: ScopedThreadRef; child
         sendDisabledReason,
         historyFrom: bot?.historyFrom,
         providerDown,
+        doing: bot?.doing,
         reactions: bot?.reactions,
         react: (messageId: MessageId, emoji: BotReaction | null) => {
           if (bot) void reactToMessage(environmentId, bot, messageId, emoji);

@@ -2,7 +2,9 @@ import { assert, describe, it } from "@effect/vitest";
 import { type TgAccount, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -14,6 +16,7 @@ import Migration093 from "../persistence/Migrations/093_TelegramDesk.ts";
 import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import Migration095 from "../persistence/Migrations/095_TelegramReplies.ts";
 import Migration098 from "../persistence/Migrations/098_TelegramReplyOpenedBy.ts";
+import Migration099 from "../persistence/Migrations/099_TelegramReplyDoubt.ts";
 import { makeTestRuns } from "../bots/RunCards.testkit.ts";
 import type {
   TgEvent,
@@ -167,6 +170,7 @@ const setup = (vaultLayer: Layer.Layer<Vault.VaultClient | ConnectionStore>) =>
     yield* Migration094;
     yield* Migration095;
     yield* Migration098;
+    yield* Migration099;
     return yield* makeDesk(vaultLayer);
   });
 
@@ -505,10 +509,136 @@ describe("TelegramDesk bindings", () => {
 });
 
 describe("TelegramDesk autopilot cards", () => {
+  const LATER = NOW + 6 * 60 * MINUTE;
+  const pilot = { until: iso(LATER), paused: false, holding: "Thanks", fallbackMinutes: 60 };
+  const off = { ...pilot, until: null };
+  const typed = { until: iso(LATER + DAY), holding: "Thanks", fallbackMinutes: 60 };
+  it.effect.each<{
+    readonly when: string;
+    readonly stored: TgAccount["autopilot"];
+    readonly sent: Omit<Parameters<Desk.TelegramDesk["Service"]["autopilot"]>[0], "accountKey">;
+    readonly ends: { readonly until: number | null; readonly paused: boolean } | "ended";
+  }>([
+    {
+      when: "Pause while it runs",
+      stored: pilot,
+      sent: { paused: true },
+      ends: { until: LATER, paused: true },
+    },
+    {
+      when: "Resume while it is paused",
+      stored: { ...pilot, paused: true },
+      sent: { paused: false },
+      ends: { until: LATER, paused: false },
+    },
+    {
+      when: "Resume after it was ended elsewhere",
+      stored: off,
+      sent: { paused: false },
+      ends: "ended",
+    },
+    {
+      when: "Resume after its time ran out",
+      stored: { ...pilot, until: iso(NOW - MINUTE), paused: true },
+      sent: { paused: false },
+      ends: "ended",
+    },
+    {
+      when: "an older screen's Pause after it was ended elsewhere",
+      stored: off,
+      sent: { ...typed, paused: true },
+      ends: "ended",
+    },
+    {
+      when: "a new one",
+      stored: off,
+      sent: { ...typed, paused: false },
+      ends: { until: LATER + DAY, paused: false },
+    },
+    {
+      when: "an older screen's new one after a paused one ran out",
+      stored: { ...pilot, until: iso(NOW - MINUTE), paused: true },
+      sent: { ...typed, paused: true },
+      ends: { until: LATER + DAY, paused: true },
+    },
+    {
+      when: "End now",
+      stored: { ...pilot, paused: true },
+      sent: { ...typed, until: null, paused: false },
+      ends: { until: null, paused: false },
+    },
+  ])("autopilot: $when", ({ stored, sent, ends }) =>
+    Effect.gen(function* () {
+      const { vault, layer } = makeVault();
+      vault.accounts = [{ ...account("b", "Desk"), autopilot: stored }];
+      const desk = yield* setup(layer);
+      const pressed = yield* Effect.result(desk.autopilot({ accountKey: "b", ...sent }));
+      assert.strictEqual(
+        pressed._tag === "Failure" ? pressed.failure.message : null,
+        ends === "ended" ? "Autopilot has already ended. Open the screen again." : null,
+      );
+      assert.deepStrictEqual(
+        vault.requests.filter(({ path }) => path === "/tg/autopilot").map(({ body }) => body),
+        ends === "ended"
+          ? []
+          : [{ accountKey: "b", holding: "Thanks", fallbackMinutes: 60, ...ends }],
+      );
+    }).pipe(Effect.provide(database)),
+  );
+
+  it.effect("autopilot: Resume and an End now from another device do not cross", () =>
+    Effect.gen(function* () {
+      const { vault, layer } = makeVault();
+      vault.accounts = [{ ...account("b", "Desk"), autopilot: { ...pilot, paused: true } }];
+      const resumeRead = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      let holds = false;
+      // The vault keeps what it is told, and its answer to Resume's read is slow.
+      const slow = Layer.effect(
+        Vault.VaultClient,
+        Effect.map(Vault.VaultClient, (inner) =>
+          Vault.VaultClient.of({
+            call: (path, body, success, options) =>
+              Effect.gen(function* () {
+                const held = holds && path === "/tg/state";
+                if (held) holds = false;
+                const result = yield* inner.call(path, body, success, options);
+                if (path === "/tg/autopilot") {
+                  const { until, paused } = body as { until: number | null; paused: boolean };
+                  vault.accounts = vault.accounts.map((one) => ({
+                    ...one,
+                    autopilot: { ...pilot, paused, until: until === null ? null : iso(until) },
+                  }));
+                }
+                if (held) {
+                  yield* Deferred.succeed(resumeRead, undefined);
+                  yield* Deferred.await(answer);
+                }
+                return result;
+              }),
+          }),
+        ),
+      ).pipe(Layer.provideMerge(layer));
+      const desk = yield* setup(slow);
+      holds = true;
+      const resume = yield* Effect.forkChild(desk.autopilot({ accountKey: "b", paused: false }));
+      yield* Deferred.await(resumeRead);
+      const end = yield* Effect.forkChild(
+        desk.autopilot({ accountKey: "b", ...typed, until: null, paused: false }),
+      );
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.succeed(answer, undefined);
+      yield* Fiber.join(resume);
+      yield* Fiber.join(end);
+      assert.isNull(vault.accounts[0]?.autopilot?.until);
+    }).pipe(Effect.provide(database)),
+  );
+
   it.effect("the digest's Pause autopilot button pauses that account's autopilot", () =>
     Effect.gen(function* () {
       const handlers: Array<CardHandler> = [];
       const paused: Array<readonly [string, boolean]> = [];
+      let ended = false;
       yield* Layer.build(Desk.autopilotCards).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -517,8 +647,13 @@ describe("TelegramDesk autopilot cards", () => {
             }),
             Layer.mock(Desk.TelegramDesk)({
               state: Effect.succeed({ available: true, apiSetAt: null, accounts: [], chats: [] }),
-              pauseAutopilot: (accountKey, pause) =>
-                Effect.sync(() => void paused.push([accountKey, pause])),
+              autopilot: ({ accountKey, until, paused: pause }) =>
+                ended
+                  ? Effect.fail(new Desk.TelegramDeskError({ message: Desk.AUTOPILOT_ENDED }))
+                  : Effect.sync(() => {
+                      assert.isUndefined(until);
+                      paused.push([accountKey, pause]);
+                    }),
             }),
           ),
         ),
@@ -527,6 +662,8 @@ describe("TelegramDesk autopilot cards", () => {
       const tap = handlers.find((handler) => "ap:desk1".startsWith(handler.prefix))?.tap;
       assert.strictEqual(yield* tap!("ap:desk1"), "Autopilot paused. Replies wait for you.");
       assert.deepStrictEqual(paused, [["desk1", true]]);
+      ended = true;
+      assert.strictEqual(yield* tap!("ap:desk1"), "Autopilot has already ended.");
     }),
   );
 });

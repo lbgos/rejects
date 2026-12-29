@@ -34,7 +34,7 @@ import {
   recallQueries,
   recalledLine,
 } from "./memory.ts";
-import { chatLanguage, chatLanguageOf, type ChatLanguage } from "./language.ts";
+import { chatLanguage, chatLanguageOf, eitherCyrillic, type ChatLanguage } from "./language.ts";
 import {
   endedEarly,
   nextContextStep,
@@ -288,6 +288,7 @@ export const turnsLayer = Layer.effect(
           .at(-1)?.text;
         return turnContext({
           language: chatLanguage(records.messages),
+          eitherCyrillic: eitherCyrillic(records.messages),
           ...clock,
           telegram: isTelegramMessage(run.userMessageId),
           ...(yield* stoppedBefore(records.runs, run, historyFromMs)),

@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
-import { CardRun, ThreadId } from "./baseSchemas.ts";
+import { CardRun, EndUnknown, ThreadId } from "./baseSchemas.ts";
 
 /** Longest script a lab change card may carry; the card shows all of it. */
 export const LAB_SCRIPT_MAX = 20_000;
@@ -21,6 +21,7 @@ export const LabChangeRequest = Schema.Struct({
   decidedAt: Schema.NullOr(Schema.String),
   exitCode: Schema.NullOr(Schema.Number),
   error: Schema.NullOr(Schema.String),
+  endUnknown: EndUnknown,
 });
 export type LabChangeRequest = typeof LabChangeRequest.Type;
 

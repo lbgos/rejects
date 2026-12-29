@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 import * as Notifications from "../bots/BotNotifications.ts";
 import * as BotStore from "../bots/BotStore.ts";
@@ -89,6 +90,10 @@ interface FakeProcess {
   readonly stdout: Stream.Stream<Uint8Array>;
   readonly stderr?: Stream.Stream<Uint8Array>;
   readonly exitCode?: number;
+  /** ssh signed in, so it ran its LocalCommand here. */
+  readonly connects?: boolean;
+  /** Settled once ssh was started. */
+  readonly started?: Deferred.Deferred<void>;
 }
 const printed = (text: string): FakeProcess => ({ stdout: Stream.make(encoder.encode(text)) });
 const encoder = new TextEncoder();
@@ -114,7 +119,14 @@ const setup = (woken: Deferred.Deferred<string>, child: FakeProcess = printed("D
   const spawner = ChildProcessSpawner.make((command) => {
     if (command._tag === "StandardCommand")
       spawned.push([String(command.command), ...command.args.map(String)]);
-    return Effect.succeed(
+    const local = spawned.at(-1)?.find((arg) => arg.startsWith("LocalCommand="));
+    const start = Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      if (child.connects && local) yield* fs.writeFileString(/'(.+)'$/.exec(local)![1]!, "");
+      if (child.started) yield* Deferred.succeed(child.started, undefined);
+    });
+    return Effect.as(
+      start.pipe(Effect.provide(NodeServices.layer), Effect.orDie),
       ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
         stdout: child.stdout,
@@ -272,11 +284,21 @@ it.effect("a change runs only from the user's approve, byte for byte and once", 
       const started = yield* lab.decide(request!.id, true);
       assert.strictEqual(started.status, "running");
       const wake = yield* Deferred.await(woken);
+      const local = spawned[0]!.find((arg) => arg.startsWith("LocalCommand="));
+      assert.match(local ?? "", /^LocalCommand=: > '\/.+\/connected'$/);
       assert.deepEqual(spawned, [
         [
           "ssh",
           ...SSH_BASE,
           ...pinned("/keys/id_ed25519_lab_root"),
+          "-o",
+          "ControlMaster=no",
+          "-o",
+          "ControlPath=none",
+          "-o",
+          "PermitLocalCommand=yes",
+          "-o",
+          local!,
           "--",
           "root@192.0.2.20",
           script,
@@ -284,6 +306,7 @@ it.effect("a change runs only from the user's approve, byte for byte and once", 
       ]);
       assert.match(wake, /ran once as root/);
       assert.match(wake, /"stdout":"ok\\n"/);
+      assert.deepInclude((yield* lab.state).requests[0], { status: "done", endUnknown: false });
       assert.match((yield* Effect.flip(lab.decide(request!.id, true))).message, /already answered/);
       assert.lengthOf(spawned, 1);
       assert.deepEqual(
@@ -341,6 +364,7 @@ it.effect("a change approved after the bot lost the lab runs nothing, and the bo
         status: "failed",
         exitCode: null,
         error: "The lab no longer belongs to this bot.",
+        endUnknown: false,
       });
       assert.match((yield* Effect.flip(lab.decide(request!.id, true))).message, /already answered/);
       assert.lengthOf(spawned, 0);
@@ -405,6 +429,41 @@ it.effect("a failed connection hands the bot a short error, however long its std
   }),
 );
 
+it.effect.each([
+  { how: "ssh never signed in", connects: false, exitCode: 255, unknown: false },
+  { how: "the connection was lost in the middle", connects: true, exitCode: 255, unknown: true },
+  { how: "it was not done after 10 minutes", connects: true, unknown: true },
+  { how: "ssh hung for 10 minutes before signing in", connects: false, unknown: false },
+  { how: "the script itself failed", connects: true, exitCode: 3, unknown: false },
+])("an approved change whose end is unknown=$unknown when $how", (row) =>
+  Effect.gen(function* () {
+    const woken = yield* Deferred.make<string>();
+    const started = yield* Deferred.make<void>();
+    const { layer, configure } = setup(woken, {
+      stdout: row.exitCode === undefined ? Stream.never : Stream.empty,
+      stderr: Stream.make(encoder.encode("made up")),
+      ...(row.exitCode === undefined ? {} : { exitCode: row.exitCode }),
+      connects: row.connects,
+      started,
+    });
+    yield* Effect.gen(function* () {
+      yield* configure;
+      const lab = yield* LabShell.LabShell;
+      yield* lab.propose(chat, "media1", "systemctl restart navidrome", "Restart Navidrome");
+      yield* lab.decide((yield* lab.state).requests[0]!.id, true);
+      yield* Deferred.await(started);
+      if (row.exitCode === undefined) yield* TestClock.adjust("10 minutes");
+      const wake = yield* Deferred.await(woken);
+      assert.deepInclude((yield* lab.state).requests[0], {
+        status: "failed",
+        endUnknown: row.unknown,
+      });
+      assert.strictEqual(/how it ended is unknown.*Read the host to see/s.test(wake), row.unknown);
+      assert.strictEqual(/it could not run/.test(wake), !row.unknown && row.exitCode !== 3);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
 it.effect("a run a restart interrupted is failed and its bot told, never run again", () =>
   Effect.gen(function* () {
     const woken = yield* Deferred.make<string>();
@@ -425,7 +484,7 @@ it.effect("a run a restart interrupted is failed and its bot told, never run aga
       );
       yield* lab.start();
       const [after] = (yield* lab.state).requests;
-      assert.deepInclude(after, { status: "failed", exitCode: null });
+      assert.deepInclude(after, { status: "failed", exitCode: null, endUnknown: true });
       assert.match(after!.error ?? "", /restarted/);
       assert.match(yield* Deferred.await(woken), /not run again/);
       assert.match(

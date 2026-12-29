@@ -262,7 +262,7 @@ const make = Effect.gen(function* () {
       if (input.action === "run")
         return yield* new AutomationsError({ message: "Autopilot answers on its own." });
       return yield* desk.value
-        .pauseAutopilot(key, input.action === "pause")
+        .autopilot({ accountKey: key, paused: input.action === "pause" })
         .pipe(Effect.mapError(fail));
     }
     return yield* new AutomationsError({ message: "That automation does not exist." });

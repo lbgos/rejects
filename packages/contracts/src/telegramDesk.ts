@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
-import { ThreadId } from "./baseSchemas.ts";
+import { EndUnknown, ThreadId } from "./baseSchemas.ts";
 
 /**
  * Telegram accounts the vault holds through MTProto. `observe` only reads, whatever a chat's mode
@@ -212,6 +212,7 @@ export const TgReply = Schema.Struct({
   edited: Schema.Boolean,
   /** Why the last send did not go out: a ceiling, Telegram's wait or a refusal. */
   error: Schema.NullOr(Schema.String),
+  endUnknown: EndUnknown,
   /** A ceiling or Telegram's wait: Send works again after this time. */
   retryAt: Schema.NullOr(Schema.String),
   /** In an Auto chat: why autopilot left it to the owner. */
@@ -316,15 +317,20 @@ export const TELEGRAM_DESK_ENDPOINTS = {
     success: Ok,
     scope: AuthOrchestrationOperateScope,
   },
-  /** `until` null ends autopilot now; its chats go back to Draft. */
+  /**
+   * `until` null ends autopilot now; its chats go back to Draft. Without `until` only `paused`
+   * changes, and an autopilot that has ended stays ended.
+   */
   autopilot: {
     path: "/api/connections/tg/autopilot",
     payload: Schema.Struct({
       accountKey: Schema.String,
-      until: Schema.NullOr(Schema.String),
+      until: Schema.optional(Schema.NullOr(Schema.String)),
       paused: Schema.Boolean,
-      holding: Schema.String.check(Schema.isMaxLength(TG_HOLDING_MAX_LENGTH)),
-      fallbackMinutes: Schema.Int.check(Schema.isBetween({ minimum: 30, maximum: 1_440 })),
+      holding: Schema.optional(Schema.String.check(Schema.isMaxLength(TG_HOLDING_MAX_LENGTH))),
+      fallbackMinutes: Schema.optional(
+        Schema.Int.check(Schema.isBetween({ minimum: 30, maximum: 1_440 })),
+      ),
     }),
     success: Ok,
     scope: AuthOrchestrationOperateScope,

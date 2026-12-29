@@ -322,6 +322,8 @@ export const make = Effect.gen(function* () {
             contract: 1,
             features: [
               "switch",
+              // It checks `shown` on a linked machine's access; an engine without this ignores the field.
+              "shown",
               ...(ai === undefined ? [] : ["ai", "complete"]),
               // True once the presets have taken over the bots, so only where they really run.
               // Private chat's model is one of them.

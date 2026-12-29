@@ -16,6 +16,8 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
+import * as FileSystem from "effect/FileSystem";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -105,7 +107,22 @@ const remoteThreadRead = (activeRunId: RunId | null, pendingRequestCount: number
   items: [{ type: "assistant_message", runId, text: "Build fixed; 3 tests were flaky." }],
 });
 
+const layerPeer = (
+  answer: (
+    input: Parameters<PeerMcpClient.PeerMcpClient["Service"]["write"]>[0],
+  ) => Effect.Effect<any, OrchestratorMcpFailure | PeerMcpClient.PeerAnswerLost>,
+) =>
+  Layer.mock(PeerMcpClient.PeerMcpClient)({
+    write: answer,
+    call: (input) => answer(input).pipe(Effect.catchTags({ PeerAnswerLost: Effect.die })),
+  });
+
 const makeWorld = (options: {
+  readonly linkExpiresAt?: string | undefined;
+  /** Every call over the link fails with this. */
+  readonly peerFails?: string | undefined;
+  /** Shared by two worlds, it keeps the bridge's state file across a restart. */
+  readonly home?: Layer.Layer<ServerConfig.ServerConfig> | undefined;
   readonly grant?: BotBridgeAccess | undefined;
   readonly linkAccess?: AuthMcpClientAccess | undefined;
   readonly writeSession?: boolean | undefined;
@@ -113,11 +130,17 @@ const makeWorld = (options: {
   readonly pendingRequests?: number | undefined;
   readonly chat?: string | undefined;
   readonly memory?: ReadonlyArray<string> | undefined;
+  /** Requests an earlier server left in its file. */
+  readonly stored?: ReadonlyArray<BotBridgeRequest>;
   /** What the linked machine does with a launch before it answers. */
-  readonly launching?: () => Effect.Effect<void>;
+  readonly launching?: () => Effect.Effect<
+    void,
+    OrchestratorMcpFailure | PeerMcpClient.PeerAnswerLost
+  >;
 }) =>
   Effect.gen(function* () {
     const calls: PeerCall[] = [];
+    const notified = yield* Queue.unbounded<string>();
     const pushes: string[] = [];
     const bridged: Array<ReadonlySet<ThreadId>> = [];
     const recorded: Array<readonly [ThreadId, string]> = [];
@@ -133,18 +156,20 @@ const makeWorld = (options: {
       readonly text: string;
     }>();
     const wakeOwners = new Map<ThreadId, ThreadId>();
-    if (options.writeSession === true) {
+    const pair = (expiresAt: string) =>
       secrets.set(
         BotBridge.writeSessionSecret(main),
-        new TextEncoder().encode(
-          JSON.stringify({ token: WRITE_TOKEN, expiresAt: "2030-01-01T00:00:00.000Z" }),
-        ),
+        new TextEncoder().encode(JSON.stringify({ token: WRITE_TOKEN, expiresAt })),
       );
-    }
+    if (options.writeSession === true) pair("2030-01-01T00:00:00.000Z");
     const respond = (
       tool: string,
       args: Record<string, unknown>,
-    ): Effect.Effect<unknown, OrchestratorMcpFailure> => {
+    ): Effect.Effect<unknown, OrchestratorMcpFailure | PeerMcpClient.PeerAnswerLost> => {
+      if (options.peerFails !== undefined)
+        return Effect.fail(
+          new OrchestratorMcpFailure({ code: "capability_denied", message: options.peerFails }),
+        );
       switch (tool) {
         case "t3_thread_read":
           return Effect.succeed(
@@ -180,7 +205,7 @@ const makeWorld = (options: {
       urls: ["http://127.0.0.1:3790"],
       access: options.linkAccess ?? "read-only",
       linkedAt: DateTime.makeUnsafe(0),
-      expiresAt: DateTime.makeUnsafe("2030-01-01T00:00:00Z"),
+      expiresAt: DateTime.makeUnsafe(options.linkExpiresAt ?? "2030-01-01T00:00:00Z"),
       lastReachedAt: null,
       lastError: null,
     } as const;
@@ -189,33 +214,52 @@ const makeWorld = (options: {
       Layer.provide(
         Layer.mergeAll(
           runs.layer,
-          ServerConfig.layerTest(process.cwd(), { prefix: "t3-bot-bridge-" }),
+          (
+            options.home ?? ServerConfig.layerTest(process.cwd(), { prefix: "t3-bot-bridge-" })
+          ).pipe(
+            Layer.tap((context) =>
+              Effect.gen(function* () {
+                if (options.stored === undefined) return;
+                const fs = yield* FileSystem.FileSystem;
+                const { stateDir } = Context.get(context, ServerConfig.ServerConfig);
+                yield* fs.makeDirectory(stateDir, { recursive: true });
+                yield* fs.writeFileString(
+                  `${stateDir}/bot-bridge.json`,
+                  JSON.stringify({
+                    grants: [],
+                    requests: options.stored,
+                    started: [],
+                    watches: [],
+                  }),
+                );
+              }),
+            ),
+          ),
           Layer.mock(PeerLinks.PeerLinks)({
             get: (id) => Effect.succeed(id === main ? Option.some(link) : Option.none()),
             list: Effect.succeed([{ ...link, status: "reachable" as const }]),
           }),
-          Layer.mock(PeerMcpClient.PeerMcpClient)({
-            call: (input) =>
-              Effect.gen(function* () {
-                calls.push({
-                  tool: input.tool,
-                  arguments: input.arguments,
-                  limits: input.limits,
-                  token: input.token === undefined ? undefined : Redacted.value(input.token),
-                });
-                const response = yield* respond(input.tool, input.arguments);
-                const decode = Schema.decodeUnknownEffect(input.success);
-                return yield* decode(response).pipe(
-                  Effect.mapError(
-                    (error) =>
-                      new OrchestratorMcpFailure({
-                        code: "invalid_request",
-                        message: error.message,
-                      }),
-                  ),
-                );
-              }),
-          }),
+          layerPeer((input) =>
+            Effect.gen(function* () {
+              calls.push({
+                tool: input.tool,
+                arguments: input.arguments,
+                limits: input.limits,
+                token: input.token === undefined ? undefined : Redacted.value(input.token),
+              });
+              const response = yield* respond(input.tool, input.arguments);
+              const decode = Schema.decodeUnknownEffect(input.success);
+              return yield* decode(response).pipe(
+                Effect.mapError(
+                  (error) =>
+                    new OrchestratorMcpFailure({
+                      code: "invalid_request",
+                      message: error.message,
+                    }),
+                ),
+              );
+            }),
+          ),
           Layer.mock(ServerSecretStore.ServerSecretStore)({
             get: (name) => Effect.succeed(Option.fromNullishOr(secrets.get(name))),
             set: (name, value) => Effect.sync(() => void secrets.set(name, value)),
@@ -225,6 +269,7 @@ const makeWorld = (options: {
             get: (id) => Effect.succeed(id === agents.threadId ? agents : undefined),
             botFor: (id) => Effect.succeed(id === agents.threadId ? agents : undefined),
             setBridged: (ids) => Effect.sync(() => void bridged.push(ids)),
+            timeZone: Effect.succeed("UTC"),
             edit: (_, change) =>
               Effect.sync(() => {
                 const edited = change(agents);
@@ -243,9 +288,11 @@ const makeWorld = (options: {
           }),
           Layer.mock(Notifications.BotNotifications)({
             notify: (_, text) =>
-              Effect.sync(() => {
+              Effect.suspend(() => {
                 pushes.push(text);
-                return { delivered: 1, failed: 0, postedInChat: true };
+                return Queue.offer(notified, text).pipe(
+                  Effect.as({ delivered: 1, failed: 0, postedInChat: true }),
+                );
               }),
           }),
           Layer.mock(ThreadLaunch.ThreadLaunchService)({
@@ -308,9 +355,11 @@ const makeWorld = (options: {
       bridged,
       recorded,
       previews,
+      notified,
       waits,
       wakes,
       run,
+      pair,
       memory: () => memory?.map((note) => note.text),
     };
   });
@@ -642,6 +691,71 @@ it.effect.each([
     }),
 );
 
+it.effect.each([
+  {
+    case: "an expired link",
+    linkExpiresAt: "1970-12-05T12:00:00Z",
+    peerFails: "The link to Main expired. Link it again with a new pairing code from Main.",
+    says: "Your access to the T3 chats on Main ran out on 5 December. The user has to renew it; do not try again.",
+  },
+  {
+    case: "a refused link",
+    linkExpiresAt: undefined,
+    peerFails: PeerMcpClient.LINK_REFUSED,
+    says: "Your access to the T3 chats on Main was refused there. The user has to renew it; do not try again.",
+  },
+])("says $case plainly", ({ linkExpiresAt, peerFails, says }) =>
+  Effect.gen(function* () {
+    yield* TestClock.adjust("400 days");
+    const world = yield* makeWorld({ grant: "operate", linkExpiresAt, peerFails });
+    const outcomes = yield* world.run((bridge) =>
+      Effect.all([
+        refusal(bridge.read(asAgents, { environmentId: main, threadId: remoteThread })),
+        // Not "no such thread": the link is what failed.
+        refusal(
+          bridge.propose(asAgents, {
+            kind: "send",
+            environmentId: main,
+            threadId: remoteThread,
+            prompt: PROMPT,
+          }),
+        ),
+      ]),
+    );
+    assert.deepEqual(outcomes, [says, says]);
+  }),
+);
+
+it.effect("tells the user once, seven days before a link a bot uses runs out", () =>
+  Effect.gen(function* () {
+    const home = Layer.succeedContext(
+      yield* Layer.build(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-bot-bridge-expiry-" }).pipe(
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+    const options = { grant: "read" as const, linkExpiresAt: "1970-01-10T00:00:00Z", home };
+    const first = yield* makeWorld(options);
+    yield* first.run((bridge) =>
+      Effect.gen(function* () {
+        yield* bridge.warnExpiring;
+        assert.deepEqual(first.pushes, []);
+        yield* TestClock.adjust("3 days");
+        yield* bridge.start();
+        yield* Queue.take(first.notified);
+        yield* bridge.warnExpiring;
+      }).pipe(Effect.scoped),
+    );
+    assert.deepEqual(first.pushes, [
+      "The bots' access to the T3 chats on Main runs out on 10 January. Renew it before then.",
+    ]);
+    const restarted = yield* makeWorld(options);
+    yield* restarted.run((bridge) => bridge.warnExpiring);
+    assert.deepEqual(restarted.pushes, []);
+  }),
+);
+
 it.effect("finds older threads there by title and pages back with the cursor", () =>
   Effect.gen(function* () {
     const world = yield* makeWorld({ grant: "read" });
@@ -743,7 +857,10 @@ const work = {
   prompt: PROMPT,
 } as const;
 
-it.effect("an approval cut off after it left is not withdrawn; the next press repeats it", () =>
+it.effect.each([
+  { session: "the same write session", repaired: false },
+  { session: "another write session", repaired: true },
+])("an approval cut off after it left is pressed again on $session", ({ repaired }) =>
   Effect.gen(function* () {
     const left = yield* Deferred.make<void>();
     let answers = false;
@@ -766,17 +883,26 @@ it.effect("an approval cut off after it left is not withdrawn; the next press re
         // Nobody knows whether it runs there, so the bot is not told that it did not happen.
         assert.deepEqual(yield* world.runs.cards.withdrawnFrom([RunId.make("r1")]), []);
         const cutOff = (yield* bridge.state).requests[0]!;
-        assert.deepInclude(cutOff, { status: "pending", error: null });
+        assert.deepInclude(cutOff, { status: "pending", error: null, endUnknown: true });
         assert.isNotNull(cutOff.decidedAt);
 
         answers = true;
+        if (repaired) world.pair("2031-01-01T00:00:00.000Z");
         const again = yield* bridge.decide({ requestId: id, approve: true });
-        assert.equal(again.status, "approved");
+        assert.deepInclude(
+          again,
+          repaired
+            ? { status: "failed", endUnknown: true }
+            : { status: "approved", endUnknown: false },
+        );
+        if (repaired) assert.match(again.error ?? "", /Look on that machine first/);
+        for (const shown of [cutOff, again]) assert.notProperty(shown, "sentOn");
+        // The other side takes a repeated id for the same work only on the same session.
         assert.deepEqual(
           world.calls
             .filter((call) => call.tool === "t3_thread_launch")
             .map((call) => call.arguments.clientRequestId),
-          [`bridge-${id}`, `bridge-${id}`],
+          repaired ? [`bridge-${id}`] : [`bridge-${id}`, `bridge-${id}`],
         );
       }),
     );
@@ -817,6 +943,164 @@ it.effect("a linked machine that is slow to answer holds up no turn and no tool 
         assert.equal(
           (yield* Effect.flip(bridge.decide({ requestId: second, approve: false }))).message,
           CARD_WITHDRAWN,
+        );
+      }),
+    );
+  }),
+);
+
+it.effect.each([
+  {
+    end: "its answer is lost",
+    failure: new PeerMcpClient.PeerAnswerLost({
+      message: "The linked environment stopped answering.",
+    }),
+    unknown: true,
+  },
+  {
+    end: "the other side refuses",
+    failure: new OrchestratorMcpFailure({ code: "invalid_request", message: "No such project." }),
+    unknown: false,
+  },
+])("approved work is failed with endUnknown=$unknown when $end", ({ failure, unknown }) =>
+  Effect.gen(function* () {
+    const world = yield* makeWorld({
+      grant: "operate",
+      writeSession: true,
+      launching: () => Effect.fail(failure),
+    });
+    yield* world.run((bridge) =>
+      Effect.gen(function* () {
+        yield* bridge.propose(asAgents, work);
+        const { id } = (yield* bridge.state).requests[0]!;
+        assert.deepInclude(yield* bridge.decide({ requestId: id, approve: true }), {
+          status: "failed",
+          error: failure.message,
+          endUnknown: unknown,
+        });
+        const line = world.recorded.at(-1)?.[1] ?? "";
+        assert.include(
+          line,
+          unknown
+            ? 'It is not known whether "Fix the build" started: The linked environment stopped answering. Look on that machine before'
+            : '"Fix the build" did not start: No such project.',
+        );
+        assert.include(yield* bridge.list(asAgents, {}), `"endUnknown":${unknown}`);
+        assert.match(
+          (yield* Effect.flip(bridge.decide({ requestId: id, approve: true }))).message,
+          /already failed/,
+        );
+      }),
+    );
+  }),
+);
+
+it.effect("a Deny after an approval was cut off says that the work may have started", () =>
+  Effect.gen(function* () {
+    const left = yield* Deferred.make<void>();
+    const world = yield* makeWorld({
+      grant: "operate",
+      writeSession: true,
+      launching: () => Effect.andThen(Deferred.succeed(left, undefined), Effect.never),
+    });
+    yield* world.run((bridge) =>
+      Effect.gen(function* () {
+        yield* bridge.propose(asAgents, work);
+        const { id } = (yield* bridge.state).requests[0]!;
+        const press = yield* Effect.forkChild(bridge.decide({ requestId: id, approve: true }));
+        yield* Deferred.await(left);
+        yield* Fiber.interrupt(press);
+        assert.deepInclude(yield* bridge.decide({ requestId: id, approve: false }), {
+          status: "denied",
+          endUnknown: true,
+        });
+        assert.match(
+          world.recorded.at(-1)?.[1] ?? "",
+          /^Denied: "Fix the build"\. .*may have started/,
+        );
+      }),
+    );
+  }),
+);
+
+it.effect.each([
+  { approve: true, status: "failed" as const },
+  { approve: false, status: "denied" as const },
+])("a card an older server left cut off ends $status and unknown", ({ approve, status }) =>
+  Effect.gen(function* () {
+    const world = yield* makeWorld({
+      grant: "operate",
+      writeSession: true,
+      stored: [
+        {
+          id: "old",
+          botThreadId: agents.threadId,
+          proposal: work,
+          status: "pending",
+          createdAt: "2026-12-29T00:00:00.000Z",
+          decidedAt: "2026-12-29T00:01:00.000Z",
+          threadId: null,
+          runId: null,
+          error: null,
+        },
+      ],
+    });
+    yield* world.run((bridge) =>
+      Effect.gen(function* () {
+        assert.deepInclude((yield* bridge.state).requests[0], {
+          status: "pending",
+          endUnknown: true,
+        });
+        assert.deepInclude(yield* bridge.decide({ requestId: "old", approve }), {
+          status,
+          endUnknown: true,
+        });
+        assert.deepEqual(world.calls, []);
+      }),
+    );
+  }),
+);
+
+it.effect.each<{
+  readonly has: BotBridgeAccess | null;
+  readonly shown: BotBridgeAccess | null | undefined;
+  readonly press: BotBridgeAccess | null;
+  readonly ends: BotBridgeAccess | null | "refused";
+}>([
+  { has: null, shown: "operate", press: "read", ends: "refused" },
+  { has: null, shown: "read", press: "operate", ends: "refused" },
+  // Taking away is what the user wants whatever the screen showed.
+  { has: "read", shown: "operate", press: null, ends: null },
+  { has: "operate", shown: null, press: null, ends: null },
+  { has: "operate", shown: null, press: "read", ends: "refused" },
+  { has: null, shown: null, press: "operate", ends: "operate" },
+  { has: "operate", shown: "operate", press: "read", ends: "read" },
+  // An app that does not say what it showed: lowering works, and giving stays possible.
+  { has: "operate", shown: undefined, press: "read", ends: "read" },
+  { has: "read", shown: undefined, press: null, ends: null },
+  { has: null, shown: undefined, press: "read", ends: "read" },
+])("a bot with $has, shown as $shown, set to $press ends as $ends", (row) =>
+  Effect.gen(function* () {
+    const world = yield* makeWorld({ grant: row.has ?? undefined });
+    yield* world.run((bridge) =>
+      Effect.gen(function* () {
+        const pressed = yield* Effect.result(
+          bridge.grant({
+            botThreadId: agents.threadId,
+            environmentId: main,
+            access: row.press,
+            ...(row.shown === undefined ? {} : { shown: row.shown }),
+          }),
+        );
+        assert.equal(
+          pressed._tag === "Failure" ? pressed.failure.message : null,
+          row.ends === "refused"
+            ? "This bot's access to that machine was changed elsewhere. Open the screen again."
+            : null,
+        );
+        assert.equal(
+          (yield* bridge.state).grants[0]?.access ?? null,
+          row.ends === "refused" ? row.has : row.ends,
         );
       }),
     );

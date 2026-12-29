@@ -104,6 +104,10 @@ export class Accounts extends Context.Service<
       done: boolean,
       requestId?: string | null,
     ) => Effect.Effect<void, ConnectionsError>;
+    /**
+     * `scheduledWrites` is only ever sent to change that switch, and a stale screen can still show
+     * it: such a change never gives the account.
+     */
     readonly grant: (input: {
       readonly site: string;
       readonly botThreadId: ThreadId;
@@ -595,9 +599,12 @@ const make = Effect.gen(function* () {
     grant: Effect.fn("Accounts.grant")(function* ({ site, botThreadId, granted, scheduledWrites }) {
       if (!(yield* bots.get(botThreadId))) return yield* fail("That bot does not exist.");
       if (granted) yield* refuseOwnHostsHere([site]);
+      let takenAway = false;
       yield* asFailure(
         store.mutate((file) => {
           const current = file.accounts[site]?.find((g) => g.botThreadId === botThreadId);
+          takenAway = granted && scheduledWrites !== undefined && current === undefined;
+          if (takenAway) return file;
           const first = (file.accounts[site]?.length ?? 0) === 0;
           const next = {
             ...file,
@@ -619,6 +626,8 @@ const make = Effect.gen(function* () {
           return granted && current === undefined && first ? withCommonOrigins(next, site) : next;
         }),
       );
+      if (takenAway)
+        return yield* fail("That account was taken away from this bot. Open the screen again.");
     }),
 
     signOut: Effect.fn("Accounts.signOut")(function* (site) {

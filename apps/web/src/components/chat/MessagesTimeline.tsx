@@ -1468,7 +1468,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
             <BotTypingBubble
               startedAt={botWorkingRow.createdAt ?? null}
               status={botStatusLine(timelineEntries)}
-              activity={botLive?.activity ?? null}
+              activity={botChrome?.doing ?? botLive?.activity ?? null}
               dots={!botTurnHasText(rows)}
             />
           </TimelineRowCtx>

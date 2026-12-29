@@ -1,9 +1,14 @@
 import { assert, it } from "@effect/vitest";
-import { ScheduledTaskId, ThreadId } from "@t3tools/contracts";
+import { RunId, ScheduledTaskId, ThreadId } from "@t3tools/contracts";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import { chatLanguage, chatLanguageOf, setDefaultChatLanguage } from "./language.ts";
+import {
+  chatLanguage,
+  chatLanguageOf,
+  eitherCyrillic,
+  setDefaultChatLanguage,
+} from "./language.ts";
 
 const typed = (minute: number, text: string) => ({
   role: "user" as const,
@@ -91,6 +96,52 @@ it.each([
 ] as const)("chatLanguage: $name", (row) => {
   assert.equal(chatLanguage(row.messages, "fallback" in row ? row.fallback : "en"), row.expected);
 });
+
+it.each([
+  { text: "Какая погода завтра?", expected: true },
+  { text: "Яка погода завтра?", expected: true },
+  { text: "Сколько это стоит?", expected: false },
+  { text: "Скільки коштує доставка?", expected: false },
+  { text: "status?", expected: false },
+])("eitherCyrillic: $text", ({ text, expected }) => {
+  assert.equal(eitherCyrillic([typed(1, "що там з бекапами?"), typed(2, text)]), expected);
+});
+
+it.effect.each([
+  { name: "the bot's answer", first: "ок", runId: "2", answer: "Це дощ, і надовго", said: "uk" },
+  { name: "no answer yet", first: "ок", runId: "2", answer: "", said: "ru" },
+  {
+    name: "a line that is no answer to it",
+    first: "ок",
+    runId: "1",
+    answer: "Це готово",
+    said: "ru",
+  },
+  {
+    name: "a translation after words that tell",
+    first: "что там с бэкапами?",
+    runId: "2",
+    answer: "Резервні копії вже готові, але ще треба перевірити диск.",
+    said: "ru",
+  },
+  {
+    name: "a quoted letter after words that tell",
+    first: "що там з поштою?",
+    runId: "2",
+    answer: "Ось він: «Привет! Это мы, как и обещали. Спасибо!»",
+    said: "uk",
+  },
+])("after words that fit both languages the server writes $said, given $name", (row) =>
+  Effect.gen(function* () {
+    const messages = [
+      { ...typed(1, row.first), runId: RunId.make("1") },
+      { ...typed(2, "Покажи план на завтра"), runId: RunId.make("2") },
+      { ...typed(3, row.answer), role: "assistant" as const, runId: RunId.make(row.runId) },
+    ];
+    const threads = { getThreadRecords: () => Effect.succeed({ messages }) };
+    assert.equal(yield* chatLanguageOf(threads, ThreadId.make("bot")), row.said);
+  }),
+);
 
 it.effect("a chat with nothing typed answers in the owner's language", () =>
   Effect.gen(function* () {

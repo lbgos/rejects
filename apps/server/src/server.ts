@@ -5,6 +5,7 @@ import * as AiStore from "./ai/AiStore.ts";
 import * as AiPrivateModel from "./ai/privateModel.ts";
 import * as KeyServers from "./ai/KeyServers.ts";
 import * as BotHttp from "./bots/http.ts";
+import * as BotSigns from "./bots/BotSigns.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
 import * as Random from "effect/Random";
@@ -870,6 +871,7 @@ const layerRuntimeDependencies = Layer.merge(
   Layer.provideMerge(BotService.layer),
   Layer.provideMerge(BotComputer.layer.pipe(Layer.provideMerge(BotSandbox.layer))),
   Layer.provideMerge(BotNotifications.layer),
+  Layer.provideMerge(BotSigns.layer),
   Layer.provideMerge(WebPush.layer.pipe(Layer.provide(ServerSecretStore.layer))),
   // Below everything that picks a model for a bot; without it they silently pick as before.
   Layer.provideMerge(AiPresets.layer),

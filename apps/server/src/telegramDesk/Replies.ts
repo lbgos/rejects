@@ -196,6 +196,7 @@ interface ReplyRow {
   readonly cardMessageId: number | null;
   readonly cardState: string | null;
   readonly error: string | null;
+  readonly mayHaveSent: number;
   readonly retryAt: string | null;
   readonly createdAt: string;
   readonly decidedAt: string | null;
@@ -208,6 +209,14 @@ interface ReplyRow {
   readonly openedByRun: string | null;
 }
 
+const NO_ANSWER = "The vault did not answer in time.";
+const NOT_CONFIRMED = "Telegram did not confirm the send. Sending again never posts a second copy.";
+const endUnknown = ({ status, mayHaveSent }: Pick<ReplyRow, "status" | "mayHaveSent">) =>
+  mayHaveSent === 1 && status !== "sent"
+    ? { endUnknown: true }
+    : status === "pending" || status === "sending"
+      ? {}
+      : { endUnknown: false };
 const view = (row: ReplyRow): TgReply => ({
   id: row.id,
   chatId: row.chatId,
@@ -220,6 +229,7 @@ const view = (row: ReplyRow): TgReply => ({
   sentText: row.sentText,
   edited: row.edited === 1 || row.revised === 1,
   error: row.error,
+  ...endUnknown(row),
   retryAt: row.retryAt,
   held: row.held,
   auto: row.actor === "auto",
@@ -403,7 +413,7 @@ const make = Effect.gen(function* () {
     id, bot_thread_id AS "botThreadId", account_key AS "accountKey", chat_id AS "chatId",
     chat_title AS "chatTitle", chat_kind AS "chatKind", reply_to AS "replyTo", excerpt, draft, why,
     status, sent_text AS "sentText", edited, revised, nonce, card_message_id AS "cardMessageId",
-    card_state AS "cardState", error, retry_at AS "retryAt",
+    card_state AS "cardState", error, may_have_sent AS "mayHaveSent", retry_at AS "retryAt",
     created_at AS "createdAt", decided_at AS "decidedAt", window_ends_at AS "windowEndsAt",
     actor, held, fallback_at AS "fallbackAt", holding_at AS "holdingAt",
     opened_by_thread AS "openedByThread", opened_by_run AS "openedByRun"
@@ -531,6 +541,13 @@ const make = Effect.gen(function* () {
       )
       .pipe(Effect.result);
     const at = iso(yield* now);
+    // Kept through every later send and end of the card, until one is known to be sent.
+    if (
+      result._tag === "Failure"
+        ? result.failure.unavailable
+        : result.success.outcome === "unconfirmed"
+    )
+      yield* sql`UPDATE bot_replies SET may_have_sent = 1 WHERE id = ${row.id}`;
     if (result._tag === "Failure") {
       // The vault may have sent before the answer was lost: the row stays `sending` and the
       // next tick asks again with the same key, which the vault answers without a second send.
@@ -611,7 +628,7 @@ const make = Effect.gen(function* () {
       sent.outcome === "unconfirmed" ? null : iso(Date.parse(at) + (sent.retryAfter ?? 60) * 1000);
     const error =
       sent.outcome === "unconfirmed"
-        ? "Telegram did not confirm the send. Sending again never posts a second copy."
+        ? NOT_CONFIRMED
         : sent.peerFlood
           ? "Telegram limited this account's messages for a day."
           : "Telegram's limits hold this reply for now.";
@@ -928,13 +945,17 @@ const make = Effect.gen(function* () {
       for (const row of stuck) {
         if (row.windowEndsAt <= iso(at)) {
           yield* sql`
-            UPDATE bot_replies SET status = 'failed', error = 'The vault did not answer in time.'
+            UPDATE bot_replies SET status = 'failed', error = ${NO_ANSWER},
+              may_have_sent = MAX(may_have_sent, retry_at IS NULL)
             WHERE id = ${row.id} AND status = 'sending'
           `;
           continue;
         }
+        // Without a time to retry at, the server ended before it heard how the send went.
         yield* sql`
-          UPDATE bot_replies SET decided_at = ${iso(at)}, retry_at = NULL WHERE id = ${row.id}
+          UPDATE bot_replies SET decided_at = ${iso(at)}, retry_at = NULL,
+            may_have_sent = MAX(may_have_sent, retry_at IS NULL)
+          WHERE id = ${row.id}
         `;
         yield* deliver(row, row.sentText ?? row.draft);
         // Her tap finished in the background: the notice makes her open card read it again.
@@ -945,7 +966,9 @@ const make = Effect.gen(function* () {
             row.botThreadId,
             done.status === "sent"
               ? `Reply sent to ${row.chatTitle}`
-              : `Reply to ${row.chatTitle} did not go out`,
+              : done.endUnknown
+                ? `It is not known whether the reply to ${row.chatTitle} went out`
+                : `Reply to ${row.chatTitle} did not go out`,
             true,
           );
       }
