@@ -1,6 +1,6 @@
 /** No endpoint here returns a secret. */
 import * as Schema from "effect/Schema";
-import { CardRun, ThreadId } from "./baseSchemas.ts";
+import { CardRun, EndUnknown, ThreadId } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
 
@@ -90,6 +90,7 @@ export const MailSendRequest = Schema.Struct({
   createdAt: Schema.String,
   decidedAt: Schema.NullOr(Schema.String),
   error: Schema.NullOr(Schema.String),
+  endUnknown: EndUnknown,
 });
 export type MailSendRequest = typeof MailSendRequest.Type;
 

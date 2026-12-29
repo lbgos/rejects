@@ -63,6 +63,8 @@ export type LabDocker = typeof LabDocker.Type;
 const RESTARTED =
   "The server restarted during the run, so its result is unknown. It is not run again.";
 
+const READ_FIRST = "Read the host to see what it did before proposing anything.";
+
 const Settings = Schema.Struct({
   /** The one bot that holds `lab_shell`. */
   bot: Schema.String,
@@ -228,6 +230,7 @@ const make = Effect.gen(function* () {
     command: string,
     timeoutMs: number,
     outputCap: SshOutputCap,
+    connectedFile?: string,
   ) =>
     runSshCommand(
       { alias: address, hostname: address, username: user, port: null },
@@ -249,6 +252,7 @@ const make = Effect.gen(function* () {
         timeoutMs,
         keepErrorOutputTail: true,
         outputCap,
+        ...(connectedFile === undefined ? {} : { connectedFile }),
       },
     ).pipe(
       Effect.map((result) => ({
@@ -298,20 +302,46 @@ const make = Effect.gen(function* () {
       return { requests: requests.filter((r) => !drop.has(r.id)) };
     });
 
+  const notRun = (message: string) => ({ message, unknown: false });
   const execute = Effect.fn("LabShell.execute")(function* (request: LabChangeRequest) {
-    const lab = yield* settings.pipe(Effect.mapError((e) => e.message));
+    const lab = yield* settings.pipe(Effect.mapError((e) => notRun(e.message)));
     // The owner may have moved the lab to another bot after this one proposed the change.
     if (lab.bot !== request.botThreadId)
-      return yield* Effect.fail("The lab no longer belongs to this bot.");
-    const address = yield* addressOf(lab, request.host).pipe(Effect.mapError((e) => e.message));
-    return yield* run(lab, address, CHANGE_USER, request.script, CHANGE_TIMEOUT_MS, CHANGE_CAP);
-  });
+      return yield* Effect.fail(notRun("The lab no longer belongs to this bot."));
+    const address = yield* addressOf(lab, request.host).pipe(
+      Effect.mapError((e) => notRun(e.message)),
+    );
+    const connected = path.join(
+      yield* fs
+        .makeTempDirectoryScoped({ prefix: "rejects-lab-" })
+        .pipe(Effect.mapError(() => notRun("Could not prepare the run."))),
+      "connected",
+    );
+    return yield* run(
+      lab,
+      address,
+      CHANGE_USER,
+      request.script,
+      CHANGE_TIMEOUT_MS,
+      CHANGE_CAP,
+      connected,
+    ).pipe(
+      // Past the sign-in, the script may have run in part or in full, or still be running.
+      Effect.catch((message) =>
+        fs.exists(connected).pipe(
+          Effect.orElseSucceed(() => true),
+          Effect.flatMap((unknown) => Effect.fail({ message, unknown })),
+        ),
+      ),
+    );
+  }, Effect.scoped);
 
   /** Runs an approved request and wakes its bot with the outcome. */
   const finish = Effect.fn("LabShell.finish")(function* (request: LabChangeRequest) {
     const outcome = yield* Effect.result(execute(request));
     const exitCode = outcome._tag === "Success" ? outcome.success.exitCode : null;
-    const error = outcome._tag === "Failure" ? outcome.failure : null;
+    const { message: error, unknown } =
+      outcome._tag === "Failure" ? outcome.failure : { message: null, unknown: false };
     yield* audit({
       bot: request.botThreadId,
       host: request.host,
@@ -322,9 +352,12 @@ const make = Effect.gen(function* () {
       exitCode,
       approvedBy: "user",
     });
-    yield* settle(request.id, { status: exitCode === 0 ? "done" : "failed", exitCode, error }).pipe(
-      Effect.ignore({ log: true }),
-    );
+    yield* settle(request.id, {
+      status: exitCode === 0 ? "done" : "failed",
+      exitCode,
+      error,
+      endUnknown: unknown,
+    }).pipe(Effect.ignore({ log: true }));
     yield* continueTask({
       id: `lab:change:${request.id}`,
       botThreadId: request.botThreadId,
@@ -333,7 +366,9 @@ const make = Effect.gen(function* () {
       line:
         outcome._tag === "Success"
           ? `The user approved your change on ${request.host} ("${request.why}") and it ran once as root. Result: ${hostOutput({ host: request.host, user: CHANGE_USER, ...outcome.success })}`
-          : `The user approved your change on ${request.host} ("${request.why}"), but it could not run: ${error}`,
+          : unknown
+            ? `The user approved your change on ${request.host} ("${request.why}"), but how it ended is unknown: ${error} It may have run in part or in full, or still be running. ${READ_FIRST}`
+            : `The user approved your change on ${request.host} ("${request.why}"), but it could not run: ${error}`,
     });
   });
 
@@ -487,7 +522,7 @@ const make = Effect.gen(function* () {
         requests: file.requests.map((r) => {
           if (r.status !== "running") return r;
           interrupted.push(r);
-          return { ...r, status: "failed", error: RESTARTED };
+          return { ...r, status: "failed", error: RESTARTED, endUnknown: true };
         }),
       })).pipe(Effect.ignore({ log: true }));
       yield* forkParked(
@@ -499,7 +534,7 @@ const make = Effect.gen(function* () {
               botThreadId: request.botThreadId,
               writes: false,
               title: `Change on ${request.host}`,
-              line: `The user approved your change on ${request.host} ("${request.why}"), but ${RESTARTED} Read the host to see what it did before proposing anything.`,
+              line: `The user approved your change on ${request.host} ("${request.why}"), but ${RESTARTED} ${READ_FIRST}`,
             }),
           { discard: true },
         ),

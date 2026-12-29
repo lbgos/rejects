@@ -274,7 +274,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         expect(unlinked.capabilities.agentActivityPublishing).toBe(false);
         expect(unlinked.capabilities.superlab).toEqual({
           contract: 1,
-          features: ["switch"],
+          features: ["switch", "shown"],
           switchRevision: 0,
           switchEnabled: true,
           switchChangedAt: null,
@@ -316,6 +316,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
           );
           expect(withStore.capabilities.superlab?.features).toEqual([
             "switch",
+            "shown",
             "ai",
             "complete",
             ...(presetsImported ? ["presets", "private"] : []),

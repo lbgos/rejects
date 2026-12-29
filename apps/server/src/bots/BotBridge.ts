@@ -55,6 +55,8 @@ import { CallPolicy } from "../policy/CallPolicy.ts";
 const WAIT_CHUNK_MS = 50_000;
 const MAX_WATCHES_PER_BOT = 10;
 const MAX_PENDING_PER_BOT = 5;
+/** How long before a link runs out the user hears of it. */
+const WARN_AHEAD = Duration.days(7);
 const KEPT_REQUESTS = 200;
 const AUDIT_SHOWN = 100;
 const REPLY_CHARS = 1_500;
@@ -80,13 +82,24 @@ const Watch = Schema.Struct({
 });
 type Watch = typeof Watch.Type;
 
+const StoredRequest = Schema.Struct({
+  ...BotBridgeRequest.fields,
+  /** When the write session runs out that its call last went out on, which names that session. */
+  sentOn: Schema.optionalKey(Schema.String),
+});
+type StoredRequest = typeof StoredRequest.Type;
+const withoutSession = ({ sentOn: _sentOn, ...request }: StoredRequest): BotBridgeRequest =>
+  request;
+
 const State = Schema.Struct({
   grants: Schema.Array(BotBridgeGrant),
-  requests: Schema.Array(BotBridgeRequest),
+  requests: Schema.Array(StoredRequest),
   started: Schema.Array(
     Schema.Struct({ botThreadId: ThreadId, environmentId: EnvironmentId, threadId: ThreadId }),
   ),
   watches: Schema.Array(Watch),
+  /** Expiries the user was told about, as `environmentId:expiresAt`. */
+  warned: Schema.optional(Schema.Array(Schema.String)),
 });
 type State = typeof State.Type;
 const emptyState: State = { grants: [], requests: [], started: [], watches: [] };
@@ -262,11 +275,14 @@ export class BotBridge extends Context.Service<
       readonly botThreadId: ThreadId;
       readonly environmentId: EnvironmentId;
       readonly access: BotBridgeAccess | null;
+      readonly shown?: BotBridgeAccess | null | undefined;
     }) => Effect.Effect<void, BotBridgeError>;
     readonly decide: (input: {
       readonly requestId: string;
       readonly approve: boolean;
     }) => Effect.Effect<BotBridgeRequest, BotBridgeError>;
+    /** Tells the user, once per expiry, of a link a bot uses that runs out within a week. */
+    readonly warnExpiring: Effect.Effect<void, BotBridgeError>;
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
   }
 >()("t3/bots/BotBridge") {}
@@ -315,6 +331,15 @@ const make = Effect.gen(function* () {
   const auditFile = path.join(config.stateDir, "bot-bridge-audit.jsonl");
   let state: State = yield* fs.readFileString(stateFile).pipe(
     Effect.flatMap(Schema.decodeUnknownEffect(Schema.fromJsonString(State))),
+    // A press that was cut off before `endUnknown` existed left only its time.
+    Effect.map((stored) => ({
+      ...stored,
+      requests: stored.requests.map((request) =>
+        request.status === "pending" && request.decidedAt !== null
+          ? { ...request, endUnknown: true }
+          : request,
+      ),
+    })),
     Effect.orElseSucceed(() => emptyState),
   );
   const publishBridged = (current: State) =>
@@ -426,44 +451,87 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const dayIn = (locale: string, at: DateTime.Utc) =>
+    bots.timeZone.pipe(
+      Effect.map((timeZone) =>
+        new Intl.DateTimeFormat(locale, { day: "numeric", month: "long", timeZone }).format(
+          DateTime.toEpochMillis(at),
+        ),
+      ),
+    );
+
+  /** An expired or refused link, in words the bot can pass to the user; other failures as they are. */
+  const plainly = Effect.fn("BotBridge.plainly")(function* (
+    environmentId: EnvironmentId,
+    error: OrchestratorMcpFailure,
+  ) {
+    const link = yield* links.get(environmentId).pipe(Effect.orElseSucceed(() => Option.none()));
+    if (Option.isNone(link)) return yield* error;
+    const { label, expiresAt } = link.value;
+    const what = DateTime.isLessThanOrEqualTo(expiresAt, yield* DateTime.now)
+      ? `ran out on ${yield* dayIn("en-GB", expiresAt)}`
+      : error.message === PeerMcpClient.LINK_REFUSED
+        ? "was refused there"
+        : undefined;
+    if (what === undefined) return yield* error;
+    return yield* refuse(
+      `Your access to the T3 chats on ${label} ${what}. The user has to renew it; do not try again.`,
+    );
+  });
+
   const remoteRead = <S extends Schema.Decoder<unknown>>(
     environmentId: EnvironmentId,
     tool: string,
     args: Record<string, unknown>,
     success: S,
-  ) => peers.call({ environmentId, tool, arguments: args, limits: READ_LIMITS, success });
+  ) =>
+    peers.call({ environmentId, tool, arguments: args, limits: READ_LIMITS, success }).pipe(
+      Effect.catchTags({
+        OrchestratorMcpFailure: (error) => plainly(environmentId, error),
+      }),
+    );
 
-  const writeToken = Effect.fn("BotBridge.writeToken")(function* (environmentId: EnvironmentId) {
+  const writeSession = Effect.fn("BotBridge.writeSession")(function* (
+    environmentId: EnvironmentId,
+  ) {
     const stored = yield* secrets
       .get(writeSessionSecret(environmentId))
       .pipe(Effect.orElseSucceed(() => Option.none<Uint8Array>()));
-    const session = Option.flatMap(stored, (bytes) =>
-      decodeWriteSession(new TextDecoder().decode(bytes)),
-    );
-    if (Option.isNone(session)) return Option.none<Redacted.Redacted<string>>();
+    return Option.flatMap(stored, (bytes) => decodeWriteSession(new TextDecoder().decode(bytes)));
+  });
+
+  const writeToken = Effect.fn("BotBridge.writeToken")(function* (environmentId: EnvironmentId) {
+    const session = yield* writeSession(environmentId);
+    if (Option.isNone(session)) return Option.none();
     const expired = DateTime.isLessThanOrEqualTo(
       DateTime.makeUnsafe(session.value.expiresAt),
       yield* DateTime.now,
     );
-    return expired ? Option.none() : Option.some(Redacted.make(session.value.token));
+    const { token, expiresAt } = session.value;
+    return expired ? Option.none() : Option.some({ token: Redacted.make(token), expiresAt });
   });
 
   const remoteWrite = Effect.fn("BotBridge.remoteWrite")(function* <
     S extends Schema.Decoder<unknown>,
-  >(environmentId: EnvironmentId, tool: string, args: Record<string, unknown>, success: S) {
-    const token = yield* writeToken(environmentId);
-    if (Option.isNone(token)) {
+  >(
+    environmentId: EnvironmentId,
+    session: Effect.Success<ReturnType<typeof writeToken>>,
+    tool: string,
+    args: Record<string, unknown>,
+    success: S,
+  ) {
+    if (Option.isNone(session)) {
       return yield* refuse(
         "Approved runs there have no write session, or it expired. The user sets it up again.",
       );
     }
-    return yield* peers.call({
+    return yield* peers.write({
       environmentId,
       tool,
       arguments: args,
       limits: WRITE_LIMITS,
       success,
-      token: token.value,
+      token: session.value.token,
     });
   });
 
@@ -726,7 +794,7 @@ const make = Effect.gen(function* () {
 
   const runCards = yield* RunCards.RunCards;
   const withdrawStopped = yield* runCards.attach(
-    RunCards.requestStore<BotBridgeRequest>({
+    RunCards.requestStore<StoredRequest>({
       kind: ({ proposal: { kind } }) => ({
         what: "work on a linked machine",
         tool: `bridge_${kind}`,
@@ -737,7 +805,62 @@ const make = Effect.gen(function* () {
     }),
   );
 
+  const warnOf = Effect.fn("BotBridge.warnOf")(function* (environmentId: EnvironmentId) {
+    // A deleted bot's grant uses nothing, and could not be told.
+    const grants = yield* Effect.filter(
+      state.grants.filter((grant) => grant.environmentId === environmentId),
+      (grant) => bots.get(grant.botThreadId).pipe(Effect.map((bot) => bot !== undefined)),
+    );
+    const link = yield* links.get(environmentId).pipe(Effect.orElseSucceed(() => Option.none()));
+    const botThreadId = grants[0]?.botThreadId;
+    if (Option.isNone(link) || botThreadId === undefined) return;
+    const session = grants.some((grant) => grant.access === "operate")
+      ? yield* writeSession(environmentId)
+      : Option.none<typeof WriteSession.Type>();
+    const time = yield* DateTime.now;
+    // The soonest end still ahead; one already past has its own words when a bot meets it.
+    const [expiresAt] = [
+      link.value.expiresAt,
+      ...Option.toArray(session).map((held) => DateTime.makeUnsafe(held.expiresAt)),
+    ]
+      .filter((end) => DateTime.isGreaterThan(end, time))
+      .toSorted(DateTime.Order);
+    if (
+      expiresAt === undefined ||
+      DateTime.isGreaterThan(expiresAt, DateTime.addDuration(time, WARN_AHEAD))
+    )
+      return;
+    const key = `${environmentId}:${DateTime.formatIso(expiresAt)}`;
+    if (state.warned?.includes(key)) return;
+    // Recorded first: a push that fails must not repeat the chat line every hour.
+    yield* mutate((current) => ({
+      ...current,
+      warned: [...(current.warned ?? []), key].slice(-KEPT_REQUESTS),
+    }));
+    const language = yield* chatLanguageOf(threads, botThreadId);
+    const day = yield* dayIn({ en: "en-GB", ru: "ru-RU", uk: "uk-UA" }[language], expiresAt);
+    const { label } = link.value;
+    yield* notifications
+      .notify(
+        botThreadId,
+        {
+          en: `The bots' access to the T3 chats on ${label} runs out on ${day}. Renew it before then.`,
+          ru: `Доступ ботов к чатам T3 на ${label} закончится ${day}. Продлите его заранее.`,
+          uk: `Доступ ботів до чатів T3 на ${label} закінчиться ${day}. Поновіть його заздалегідь.`,
+        }[language],
+        { always: true },
+      )
+      .pipe(Effect.ignore({ log: true }));
+  });
+
+  const warnExpiring = Effect.suspend(() =>
+    Effect.forEach(new Set(state.grants.map((grant) => grant.environmentId)), warnOf, {
+      discard: true,
+    }),
+  );
+
   return BotBridge.of({
+    warnExpiring,
     access: (botThreadId) =>
       Effect.sync(() => {
         const granted = state.grants.filter((grant) => grant.botThreadId === botThreadId);
@@ -765,13 +888,14 @@ const make = Effect.gen(function* () {
         const requests = state.requests
           .filter((request) => request.botThreadId === bot.threadId)
           .slice(-10)
-          .map(({ id, status, proposal, threadId, error }) => ({
+          .map(({ id, status, proposal, threadId, error, endUnknown }) => ({
             id,
             status,
             kind: proposal.kind,
             environmentId: proposal.environmentId,
             threadId,
             error,
+            ...(endUnknown === undefined ? {} : { endUnknown }),
           }));
         yield* audit({
           botThreadId: bot.threadId,
@@ -919,14 +1043,18 @@ const make = Effect.gen(function* () {
               { limit: 100 },
               RemoteProjects,
             )).projects.find((project) => project.id === proposal.projectId)?.title
-          : (yield* remoteRead(
+          : yield* remoteRead(
               proposal.environmentId,
               "t3_thread_read",
               { threadId: proposal.threadId, view: "messages", limit: 1 },
               RemoteThread,
-            ).pipe(Effect.option)).pipe(
-              Option.map((read) => read.thread.title),
-              Option.getOrUndefined,
+            ).pipe(
+              Effect.map((read) => read.thread.title),
+              // A link that no longer works is said as such, not as a missing thread.
+              Effect.catchIf(
+                (error) => error.code !== "capability_denied",
+                () => Effect.undefined,
+              ),
             );
       if (targetTitle === undefined) {
         yield* audit({
@@ -1017,6 +1145,7 @@ const make = Effect.gen(function* () {
         input.threadId,
         remoteWrite(
           input.environmentId,
+          yield* writeToken(input.environmentId),
           "t3_thread_interrupt",
           {
             threadId: input.threadId,
@@ -1024,6 +1153,11 @@ const make = Effect.gen(function* () {
             clientRequestId: `bridge-stop-${input.threadId}-${yield* now}`,
           },
           RemoteStop,
+        ).pipe(
+          Effect.mapError(PeerMcpClient.asRefusal),
+          Effect.catchTags({
+            OrchestratorMcpFailure: (error) => plainly(input.environmentId, error),
+          }),
         ),
       );
       return json(stopped);
@@ -1046,7 +1180,7 @@ const make = Effect.gen(function* () {
       return {
         environments,
         grants: state.grants,
-        requests: state.requests.slice(-50),
+        requests: state.requests.slice(-50).map(withoutSession),
         audit: yield* readAudit,
       };
     }),
@@ -1059,20 +1193,33 @@ const make = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => Option.none()));
       if (input.access !== null && Option.isNone(link))
         return yield* new BotBridgeError({ message: "That environment is not linked here." });
-      const { access } = input;
-      yield* mutate((current) => ({
-        ...current,
-        grants: [
-          ...current.grants.filter(
-            (grant) =>
-              grant.botThreadId !== input.botThreadId ||
-              grant.environmentId !== input.environmentId,
-          ),
-          ...(access === null
-            ? []
-            : [{ botThreadId: input.botThreadId, environmentId: input.environmentId, access }]),
-        ],
-      }));
+      const { access, shown } = input;
+      let changed = false;
+      yield* mutate((current) => {
+        changed =
+          access !== null &&
+          shown !== undefined &&
+          shown !== (accessOf(input.botThreadId, input.environmentId) ?? null);
+        if (changed) return current;
+        return {
+          ...current,
+          grants: [
+            ...current.grants.filter(
+              (grant) =>
+                grant.botThreadId !== input.botThreadId ||
+                grant.environmentId !== input.environmentId,
+            ),
+            ...(access === null
+              ? []
+              : [{ botThreadId: input.botThreadId, environmentId: input.environmentId, access }]),
+          ],
+        };
+      });
+      if (changed)
+        return yield* new BotBridgeError({
+          message:
+            "This bot's access to that machine was changed elsewhere. Open the screen again.",
+        });
       yield* audit({
         botThreadId: input.botThreadId,
         environmentId: input.environmentId,
@@ -1097,10 +1244,11 @@ const make = Effect.gen(function* () {
             const { proposal } = request;
             const target = proposal.kind === "start" ? proposal.projectId : proposal.threadId;
             const decidedAt = yield* now;
+            const cutOff = request.endUnknown === true;
             const settle = Effect.fn("BotBridge.settle")(function* (
-              change: Partial<BotBridgeRequest>,
+              change: Partial<StoredRequest>,
             ) {
-              const settled: BotBridgeRequest = { ...request, decidedAt, ...change };
+              const settled: StoredRequest = { ...request, decidedAt, ...change };
               yield* save({
                 ...state,
                 requests: state.requests.map((candidate) =>
@@ -1114,13 +1262,27 @@ const make = Effect.gen(function* () {
                   request.targetTitle ?? { en: "a thread", ru: "тред", uk: "тред" }[language];
                 const name = `"${proposal.kind === "start" ? proposal.title : { en: `Message to ${target}`, ru: `Сообщение в ${target}`, uk: `Повідомлення в ${target}` }[language]}"`;
                 const id = `bots:bridge-decided:${request.id}`;
-                const text =
-                  settled.status === "denied"
-                    ? {
-                        en: `Denied: ${name}.`,
-                        ru: `Отклонено: ${name}.`,
-                        uk: `Відхилено: ${name}.`,
+                const denied = {
+                  en: `Denied: ${name}.`,
+                  ru: `Отклонено: ${name}.`,
+                  uk: `Відхилено: ${name}.`,
+                }[language];
+                const text = settled.endUnknown
+                  ? settled.status === "denied"
+                    ? `${denied} ${
+                        {
+                          en: "An earlier approval was cut off, so it may have started all the same.",
+                          ru: "Прошлое одобрение оборвалось, поэтому работа могла все же начаться.",
+                          uk: "Попереднє схвалення обірвалося, тож робота могла все ж початися.",
+                        }[language]
+                      }`
+                    : {
+                        en: `It is not known whether ${name} started: ${settled.error ?? ""} Look on that machine before asking for it again.`,
+                        ru: `Неизвестно, началась ли работа ${name}: ${settled.error ?? ""} Прежде чем просить об этом снова, посмотрите на той машине.`,
+                        uk: `Невідомо, чи почалася робота ${name}: ${settled.error ?? ""} Перш ніж просити про це знову, подивіться на тій машині.`,
                       }[language]
+                  : settled.status === "denied"
+                    ? denied
                     : {
                         en: `${name} did not start: ${settled.error ?? "no error reported."}`,
                         ru: `${name} не запустился: ${settled.error ?? "причина не указана."}`,
@@ -1161,7 +1323,7 @@ const make = Effect.gen(function* () {
                     })
                     .pipe(Effect.ignore({ log: true }));
               }
-              return settled;
+              return withoutSession(settled);
             });
             if (!input.approve) {
               yield* audit({
@@ -1186,6 +1348,7 @@ const make = Effect.gen(function* () {
               return yield* settle({
                 status: "failed",
                 error: "The bot no longer has runs on that environment.",
+                endUnknown: cutOff,
               });
             }
             // The call policy may have changed after the bot proposed this.
@@ -1199,16 +1362,40 @@ const make = Effect.gen(function* () {
                 status: "refused",
                 detail: "call policy",
               });
-              return yield* settle({ status: "failed", error: refused.value });
+              return yield* settle({
+                status: "failed",
+                error: refused.value,
+                endUnknown: cutOff,
+              });
+            }
+            const session = yield* writeToken(proposal.environmentId);
+            const sentOn = Option.getOrUndefined(session)?.expiresAt;
+            // The other side knows an id only within its session: on another one it is new work.
+            if (cutOff && (sentOn === undefined || sentOn !== request.sentOn)) {
+              yield* audit({
+                botThreadId: request.botThreadId,
+                environmentId: proposal.environmentId,
+                op: `run_${proposal.kind}`,
+                target,
+                status: "refused",
+                detail: "cut off on another write session",
+              });
+              return yield* settle({
+                status: "failed",
+                error:
+                  "An earlier approval was cut off, and approving again could start the work twice. Look on that machine first.",
+                endUnknown: true,
+              });
             }
             // Once the call is out, nobody can say that the work did not start. The card stays
             // pending, so that a press after a cut-off repeats the call under the same id.
-            yield* settle({});
+            yield* settle({ endUnknown: true, ...(sentOn === undefined ? {} : { sentOn }) });
             // The exact payload the user read; the run there cannot exceed approval-required.
             const ran = yield* (
               proposal.kind === "start"
                 ? remoteWrite(
                     proposal.environmentId,
+                    session,
                     "t3_thread_launch",
                     {
                       projectId: proposal.projectId,
@@ -1223,6 +1410,7 @@ const make = Effect.gen(function* () {
                   )
                 : remoteWrite(
                     proposal.environmentId,
+                    session,
                     "t3_thread_send",
                     {
                       threadId: proposal.threadId,
@@ -1242,7 +1430,11 @@ const make = Effect.gen(function* () {
                 status: "failed",
                 detail: ran.failure.message,
               });
-              return yield* settle({ status: "failed", error: ran.failure.message });
+              return yield* settle({
+                status: "failed",
+                error: ran.failure.message,
+                endUnknown: cutOff || ran.failure._tag === "PeerAnswerLost",
+              });
             }
             const { threadId, runId } = ran.success;
             yield* audit({
@@ -1253,7 +1445,12 @@ const make = Effect.gen(function* () {
               status: "approved",
               detail: proposal.kind === "start" ? proposal.modelSelection.model : null,
             });
-            const settled = yield* settle({ status: "approved", threadId, runId });
+            const settled = yield* settle({
+              status: "approved",
+              threadId,
+              runId,
+              endUnknown: false,
+            });
             if (
               proposal.kind === "start" &&
               !startedBy(request.botThreadId, proposal.environmentId, threadId)
@@ -1302,6 +1499,16 @@ const make = Effect.gen(function* () {
         Effect.forEach(state.watches, (watch) => startFollowing(watchKey(watch)), {
           discard: true,
         }),
+      ).pipe(
+        Effect.andThen(
+          forkParked(
+            warnExpiring.pipe(
+              Effect.ignoreCause({ log: true }),
+              Effect.repeat(Schedule.spaced("1 hour")),
+              botSwitch.whileOn,
+            ),
+          ),
+        ),
       ),
   });
 });

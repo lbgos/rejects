@@ -24,6 +24,7 @@ import * as BotRecordings from "./BotRecordings.ts";
 import * as BotSandbox from "./BotSandbox.ts";
 import * as BotService from "./BotService.ts";
 import * as BotSetup from "./BotSetup.ts";
+import * as BotSigns from "./BotSigns.ts";
 import * as BotStore from "./BotStore.ts";
 import { BotsOffError, BotSwitch } from "./BotSwitch.ts";
 import { layer, route, routeWithScopes, setupRoute } from "./http.ts";
@@ -188,6 +189,7 @@ describe("Bots off", () => {
         Layer.mergeAll(
           Layer.mock(WebPush.WebPush)({}),
           Layer.mock(BotService.BotService)({}),
+          Layer.mock(BotSigns.BotSigns)({ describe: Effect.succeed }),
           Layer.mock(BotSetup.BotSetup)({
             approve: () => Effect.sync(() => void calls.push("approve")),
             release: () => Effect.sync(() => void calls.push("release")),

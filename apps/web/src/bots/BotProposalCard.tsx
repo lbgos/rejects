@@ -2,7 +2,7 @@ import type { BotBridgeRequest } from "@t3tools/contracts";
 import { ChevronRightIcon } from "lucide-react";
 import { Button } from "../components/ui/button";
 import { useMediaQuery } from "../hooks/useMediaQuery";
-import { CardWithdrawn } from "../connections/rows";
+import { CardEndUnknown, CardWithdrawn } from "../connections/rows";
 import { t } from "../i18n";
 import { runModel } from "./BotBridgePanel";
 
@@ -45,6 +45,7 @@ export function BotProposalCard({
       <p className="mt-0.5 truncate text-xs text-muted-foreground max-md:text-bot-footnote">
         {facts.join(" · ")}
       </p>
+      {request.endUnknown ? <CardEndUnknown /> : null}
       {request.status === "pending" ? (
         <div className="mt-3.5 flex gap-2 md:mt-2.5">
           <Button
@@ -65,7 +66,7 @@ export function BotProposalCard({
             {deciding === "deny" ? t("Denying…") : t("Deny")}
           </Button>
         </div>
-      ) : (
+      ) : request.endUnknown ? null : (
         <CardWithdrawn />
       )}
     </div>

@@ -32,6 +32,37 @@ export interface PeerCallLimits {
   readonly interactionMode: ProviderInteractionMode;
 }
 
+interface PeerCall<S> {
+  readonly environmentId: EnvironmentId;
+  readonly tool: string;
+  readonly arguments: Record<string, unknown>;
+  readonly limits: PeerCallLimits;
+  /** The thread here the call is made for, sent as `T3-Sender-Thread`. */
+  readonly sender?: OrchestrationV2LinkedSender;
+  readonly success: S;
+  /**
+   * A session of its own instead of the link's, such as the bot bridge's write session.
+   * The link still gives the address. Its failures are not recorded on the link.
+   */
+  readonly token?: Redacted.Redacted<string> | undefined;
+}
+
+/** The call went out and no answer came that can be read, so the peer may have done what it asks. */
+export class PeerAnswerLost extends Schema.TaggedError<PeerAnswerLost>()("PeerAnswerLost", {
+  code: OrchestratorMcpFailure.fields.code.pipe(
+    Schema.withConstructorDefault(Effect.succeed("orchestration_error" as const)),
+  ),
+  message: Schema.String,
+  /** What the link records, when it says more. */
+  detail: Schema.optionalKey(Schema.String),
+}) {}
+
+/** For a caller to whom a lost answer is a failure like any other. */
+export const asRefusal = (error: OrchestratorMcpFailure | PeerAnswerLost) =>
+  error._tag === "PeerAnswerLost"
+    ? new OrchestratorMcpFailure({ code: error.code, message: error.message })
+    : error;
+
 /**
  * Calls a linked environment's T3 MCP tools as this environment's outside
  * agent. Each call carries the calling agent's limits in `T3-Mode-Limit`, so
@@ -41,20 +72,13 @@ export class PeerMcpClient extends Context.Service<
   PeerMcpClient,
   {
     /** Calls `tool` on the peer and decodes its structured result with `success`. */
-    readonly call: <S extends Schema.Decoder<unknown>>(input: {
-      readonly environmentId: EnvironmentId;
-      readonly tool: string;
-      readonly arguments: Record<string, unknown>;
-      readonly limits: PeerCallLimits;
-      /** The thread here the call is made for, sent as `T3-Sender-Thread`. */
-      readonly sender?: OrchestrationV2LinkedSender;
-      readonly success: S;
-      /**
-       * A session of its own instead of the link's, such as the bot bridge's write session.
-       * The link still gives the address. Its failures are not recorded on the link.
-       */
-      readonly token?: Redacted.Redacted<string> | undefined;
-    }) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
+    readonly call: <S extends Schema.Decoder<unknown>>(
+      input: PeerCall<S>,
+    ) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
+    /** `call` for work that must not be done twice: it tells a lost answer from a refusal. */
+    readonly write: <S extends Schema.Decoder<unknown>>(
+      input: PeerCall<S>,
+    ) => Effect.Effect<S["Type"], OrchestratorMcpFailure | PeerAnswerLost>;
   }
 >()("t3/peer/PeerMcpClient") {}
 
@@ -77,6 +101,10 @@ const decodeFailure = Schema.decodeUnknownOption(
   ),
 );
 
+/** The peer no longer takes the link's token. */
+export const LINK_REFUSED =
+  "The linked environment no longer accepts this link. It may have been revoked there; link it again.";
+
 /** A peer link problem, as the agent that asked hears it. */
 const fromLinkError = (error: PeerLinkError) =>
   new OrchestratorMcpFailure({
@@ -96,10 +124,21 @@ const linkedEnvironmentsOffThere = new OrchestratorMcpFailure({
     "The linked environment has Linked environments turned off. Turn it on in its Settings → Sharing & access.",
 });
 
+const STOPPED_ANSWERING = "The linked environment stopped answering.";
 const stoppedAnswering = new OrchestratorMcpFailure({
   code: "orchestration_error",
-  message: "The linked environment stopped answering.",
+  message: STOPPED_ANSWERING,
 });
+
+/** System errors of a connection that was never made, so nothing went out on it. */
+const NEVER_CONNECTED = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
 
 /** The body of an MCP response: JSON, or a single server-sent event carrying JSON. */
 const responseJson = (contentType: string | undefined, text: string) =>
@@ -154,7 +193,7 @@ const make = Effect.gen(function* () {
           code: initialized.status === 401 ? "capability_denied" : "orchestration_error",
           message:
             initialized.status === 401
-              ? "The linked environment no longer accepts this link. It may have been revoked there; link it again."
+              ? LINK_REFUSED
               : `The linked environment refused to start an MCP session (HTTP ${initialized.status}).`,
         });
       }
@@ -170,7 +209,7 @@ const make = Effect.gen(function* () {
     (effect, url) => Effect.timeout(effect, PeerLinks.probeTimeout(url)),
   );
 
-  const call: PeerMcpClient["Service"]["call"] = Effect.fn("PeerMcpClient.call")(
+  const write: PeerMcpClient["Service"]["write"] = Effect.fn("PeerMcpClient.write")(
     function* (input) {
       const linked = yield* links.resolve(input.environmentId).pipe(Effect.mapError(fromLinkError));
       const resolved =
@@ -209,6 +248,13 @@ const make = Effect.gen(function* () {
             "mcp-session-id": sessionId,
             "mcp-protocol-version": PROTOCOL_VERSION,
           },
+        ).pipe(
+          Effect.mapError((error) =>
+            error.reason._tag === "TransportError" &&
+            NEVER_CONNECTED.has(PeerLinks.connectionCode(error.reason.cause) ?? "")
+              ? error
+              : new PeerAnswerLost({ message: STOPPED_ANSWERING, detail: error.message }),
+          ),
         );
       const existing = (yield* Ref.get(sessions)).get(sessionKey);
       const sessionId = existing ?? (yield* openSession(resolved.url, resolved.token, limitHeader));
@@ -225,14 +271,12 @@ const make = Effect.gen(function* () {
       if (response.status === 401) {
         return yield* new OrchestratorMcpFailure({
           code: "capability_denied",
-          message:
-            "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
+          message: LINK_REFUSED,
         });
       }
       if (response.status === 403) return yield* linkedEnvironmentsOffThere;
       if (response.status !== 200) {
-        return yield* new OrchestratorMcpFailure({
-          code: "orchestration_error",
+        return yield* new PeerAnswerLost({
           message: `The linked environment answered HTTP ${response.status}.`,
         });
       }
@@ -241,8 +285,7 @@ const make = Effect.gen(function* () {
       ).pipe(
         Effect.mapError(
           () =>
-            new OrchestratorMcpFailure({
-              code: "orchestration_error",
+            new PeerAnswerLost({
               message: "The linked environment answered in an unexpected shape.",
             }),
         ),
@@ -253,7 +296,7 @@ const make = Effect.gen(function* () {
         );
       }
       if (body.result === undefined) {
-        return yield* new OrchestratorMcpFailure({
+        return yield* new PeerAnswerLost({
           code: "invalid_request",
           message: "The linked environment returned no result.",
         });
@@ -279,8 +322,7 @@ const make = Effect.gen(function* () {
         Effect.map(Result.succeed),
         Effect.mapError(
           () =>
-            new OrchestratorMcpFailure({
-              code: "orchestration_error",
+            new PeerAnswerLost({
               message:
                 "The linked environment's answer did not match this version. Update both environments.",
             }),
@@ -291,7 +333,10 @@ const make = Effect.gen(function* () {
       effect.pipe(
         Effect.tapError((error) =>
           input.token === undefined
-            ? links.recordOutcome(input.environmentId, { error: error.message })
+            ? links.recordOutcome(input.environmentId, {
+                error:
+                  (error._tag === "PeerAnswerLost" ? error.detail : undefined) ?? error.message,
+              })
             : Effect.void,
         ),
         Effect.tap(() =>
@@ -308,7 +353,10 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return PeerMcpClient.of({ call });
+  return PeerMcpClient.of({
+    write,
+    call: Effect.fn("PeerMcpClient.call")((input) => write(input).pipe(Effect.mapError(asRefusal))),
+  });
 });
 
 export const layer = Layer.effect(PeerMcpClient, make);

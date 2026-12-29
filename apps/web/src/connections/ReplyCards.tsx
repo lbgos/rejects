@@ -16,7 +16,7 @@ import { Textarea } from "../components/ui/textarea";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { t, uiLocales, type UiText } from "../i18n";
 import { usePreparedConnection } from "../state/session";
-import { failed } from "./rows";
+import { END_UNKNOWN, failed } from "./rows";
 
 function useReplies(environmentId: EnvironmentId, threadId: ThreadId, key: string | null) {
   const [replies, setReplies] = useState<ReadonlyArray<TgReply>>([]);
@@ -68,10 +68,15 @@ const waiting = (reply: TgReply): string | null => {
     reply.holdingAt === null
       ? null
       : t("Holding reply sent at {time}", { time: clock(reply.holdingAt) });
-  return [why, holding].filter((part) => part !== null).join(" · ") || null;
+  return (
+    [reply.endUnknown ? t(END_UNKNOWN) : null, why, holding]
+      .filter((part) => part !== null)
+      .join(" · ") || null
+  );
 };
 
 const outcome = (reply: TgReply): string | null => {
+  if (reply.endUnknown && reply.status !== "pending") return t(END_UNKNOWN);
   switch (reply.status) {
     case "pending":
       return waiting(reply);

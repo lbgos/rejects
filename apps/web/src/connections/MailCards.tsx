@@ -13,7 +13,7 @@ import { Button } from "../components/ui/button";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { t } from "../i18n";
 import { usePreparedConnection } from "../state/session";
-import { cardShown, CardWithdrawn, failed } from "./rows";
+import { CardEndUnknown, cardShown, CardWithdrawn, failed } from "./rows";
 
 /** Every bot's mail accounts and send requests, read again whenever `key` changes. */
 function useMailState(environmentId: EnvironmentId, key: string | null) {
@@ -93,6 +93,7 @@ export function MailSendCards({
               {request.bcc ? <p>{t("Bcc {bcc}", { bcc: request.bcc })}</p> : null}
               <p>{t("From {from}", { from: request.address })}</p>
             </div>
+            {request.endUnknown ? <CardEndUnknown /> : null}
             {request.status === "pending" ? (
               <div className="mt-3.5 flex gap-2 md:mt-2.5">
                 <Button
@@ -113,7 +114,7 @@ export function MailSendCards({
                   {t("Don’t send")}
                 </Button>
               </div>
-            ) : (
+            ) : request.endUnknown ? null : (
               <CardWithdrawn />
             )}
           </div>

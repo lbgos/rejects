@@ -41,23 +41,23 @@ export function TelegramAutopilot({
   const [now] = useState(() => Date.now());
   const end = pilot.until === null ? null : Date.parse(pilot.until);
   const running = end !== null && end > now;
-  const save = (fields: { until?: string | null; paused?: boolean }) => {
-    const typed = Date.parse(until);
+  const send = (fields: Omit<typeof TG.autopilot.payload.Type, "accountKey">) => {
     setBusy(true);
-    botRequest(environmentId, TG.autopilot, {
-      accountKey: account.key,
-      until:
-        fields.until !== undefined
-          ? fields.until
-          : Number.isNaN(typed)
-            ? null
-            : new Date(typed).toISOString(),
-      paused: fields.paused ?? pilot.paused,
+    botRequest(environmentId, TG.autopilot, { accountKey: account.key, ...fields })
+      .then(() => undefined, failed)
+      .finally(() => {
+        setBusy(false);
+        onChanged();
+      });
+  };
+  const save = () => {
+    const typed = Date.parse(until);
+    send({
+      until: Number.isNaN(typed) ? null : new Date(typed).toISOString(),
+      paused: running && pilot.paused,
       holding,
       fallbackMinutes: wait,
-    })
-      .then(onChanged, failed)
-      .finally(() => setBusy(false));
+    });
   };
   const status =
     pilot.until === null
@@ -119,7 +119,7 @@ export function TelegramAutopilot({
         </ToggleGroup>
       </li>
       <li className={ACTION_ROW}>
-        <Button size="sm" disabled={busy || until === ""} onClick={() => save({})}>
+        <Button size="sm" disabled={busy || until === ""} onClick={save}>
           {t("Save")}
         </Button>
         {running ? (
@@ -128,7 +128,8 @@ export function TelegramAutopilot({
               size="sm"
               variant="outline"
               disabled={busy}
-              onClick={() => save({ paused: !pilot.paused })}
+              // The server knows whether it still runs; this screen may be out of date.
+              onClick={() => send({ paused: !pilot.paused })}
             >
               {pilot.paused ? t("Resume") : t("Pause")}
             </Button>
@@ -138,7 +139,7 @@ export function TelegramAutopilot({
               disabled={busy}
               onClick={() => {
                 setUntil("");
-                save({ until: null, paused: false });
+                send({ until: null, paused: false, holding, fallbackMinutes: wait });
               }}
             >
               {t("End now")}

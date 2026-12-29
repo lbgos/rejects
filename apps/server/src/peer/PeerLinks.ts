@@ -187,7 +187,7 @@ const peerOrigin = (url: string) => {
 };
 
 /** The system error under a failed connection, such as ECONNREFUSED or ENOTFOUND. */
-const connectionCode = (cause: unknown) =>
+export const connectionCode = (cause: unknown) =>
   [cause, Predicate.hasProperty(cause, "cause") ? cause.cause : undefined]
     .map((error) => (Predicate.hasProperty(error, "code") ? error.code : undefined))
     .find(Predicate.isString);

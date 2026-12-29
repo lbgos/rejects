@@ -496,12 +496,9 @@ it.effect.each([
     });
   return Effect.gen(function* () {
     const accounts = yield* Accounts.Accounts;
-    yield* accounts.grant({
-      site: "olx.ua",
-      botThreadId: research.threadId,
-      granted: true,
-      scheduledWrites: "standing" in row,
-    });
+    const grant = { site: "olx.ua", botThreadId: research.threadId, granted: true };
+    yield* accounts.grant(grant);
+    yield* accounts.grant({ ...grant, scheduledWrites: "standing" in row });
     yield* browse(row.thread, "type");
     const act = vaultCalls.find((c) => c.path === "/account/act");
     assert.deepInclude(act?.body, { site: "olx.ua", actor: "Research", writes: row.writes });
@@ -727,6 +724,40 @@ it.effect("an account connected before origins existed gets none on a later gran
       url: "https://drive.google.com/",
     });
     assert.deepEqual(vaultCalls[0]?.body.origins, []);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each([
+  { on: false, taken: "from the bot" },
+  { on: true, taken: "from the bot" },
+  { on: false, taken: "from all by Disconnect" },
+  { on: true, taken: "from all by Disconnect" },
+])("scheduled writes set to $on on a stale screen give nothing back taken $taken", (row) => {
+  const { layer } = setup({ createdBy: "user" });
+  return Effect.gen(function* () {
+    const accounts = yield* Accounts.Accounts;
+    const store = yield* Store.ConnectionStore;
+    const bot = { site: "drive.google.com", botThreadId: research.threadId };
+    yield* accounts.grant({ ...bot, granted: true });
+    yield* accounts.grant({ ...bot, granted: true, scheduledWrites: true });
+    // Another device takes the account away; this screen still shows the switch.
+    yield* row.taken === "from the bot"
+      ? accounts.grant({ ...bot, granted: false })
+      : accounts.revoke(bot.site);
+    const before = yield* store.read;
+    const pressed = yield* Effect.result(
+      accounts.grant({ ...bot, granted: true, scheduledWrites: row.on }),
+    );
+    assert.deepEqual(yield* store.read, before);
+    assert.equal(
+      pressed._tag === "Failure" ? pressed.failure.message : "given back",
+      "That account was taken away from this bot. Open the screen again.",
+    );
+    // Giving it again is a press of its own, and starts without scheduled writes.
+    yield* accounts.grant({ ...bot, granted: true });
+    assert.deepEqual((yield* store.read).accounts[bot.site], [
+      { botThreadId: research.threadId, scheduledWrites: false },
+    ]);
   }).pipe(Effect.provide(layer));
 });
 

@@ -290,7 +290,11 @@ it.effect.each([
       const error = (yield* Effect.flip(mail.decideSend(request!.id, true))).message;
       assert.include(error, message);
       assert.strictEqual(/may have been sent: look in Sent/.test(error), maybeSent);
-      assert.deepInclude((yield* mail.state).sends[0], { status: "failed", error });
+      assert.deepInclude((yield* mail.state).sends[0], {
+        status: "failed",
+        error,
+        endUnknown: maybeSent,
+      });
       assert.lengthOf(launched, 1);
       assert.include(launched[0], message);
       assert.strictEqual(/it was not sent/.test(launched[0]!), !maybeSent);
@@ -329,7 +333,7 @@ it.effect("a send under way is not called sent, and a closed page does not cut i
       yield* Deferred.await(started);
       // What a server stop at this moment leaves: the store saves a change before it shows it.
       const [underWay] = (yield* mail.state).sends;
-      assert.strictEqual(underWay?.status, "failed");
+      assert.deepInclude(underWay, { status: "failed", endUnknown: true });
       assert.match(underWay?.error ?? "", /may have been sent: look in Sent/);
       assert.match(
         (yield* Effect.flip(mail.decideSend(request!.id, true))).message,
@@ -339,7 +343,11 @@ it.effect("a send under way is not called sent, and a closed page does not cut i
       yield* Fiber.interrupt(page);
       yield* Deferred.succeed(answer, undefined);
       assert.match(yield* Deferred.await(woken), /Sent to anna@example.com/);
-      assert.deepInclude((yield* mail.state).sends[0], { status: "sent", error: null });
+      assert.deepInclude((yield* mail.state).sends[0], {
+        status: "sent",
+        error: null,
+        endUnknown: false,
+      });
       assert.lengthOf(
         ops.filter((o) => o.op === "send"),
         1,

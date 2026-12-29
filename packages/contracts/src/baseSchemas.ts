@@ -268,6 +268,11 @@ export const CardRun = Schema.Struct({ threadId: ThreadId, runId: RunId });
 export type CardRun = typeof CardRun.Type;
 /** The error of a card that its run's stop withdrew. */
 export const CARD_WITHDRAWN = "Withdrawn: you stopped the run that asked for this.";
+/**
+ * On a card's row: true when what it asked for may have happened and nobody knows, false when its
+ * end is known. Absent on a card without an end and on rows older than the field.
+ */
+export const EndUnknown = Schema.optionalKey(Schema.Boolean);
 export const RunAttemptId = makeEntityId("RunAttemptId");
 export type RunAttemptId = typeof RunAttemptId.Type;
 export const NodeId = makeEntityId("NodeId");

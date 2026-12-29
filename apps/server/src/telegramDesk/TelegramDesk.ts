@@ -23,6 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import { ConnectionStore } from "../connections/ConnectionStore.ts";
 import * as Vault from "../connections/VaultClient.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -46,6 +47,15 @@ import {
   sharedMessageIds,
   TelegramDeskStore,
 } from "./TelegramDeskStore.ts";
+
+interface AutopilotInput {
+  readonly accountKey: string;
+  readonly until?: string | null | undefined;
+  readonly paused: boolean;
+  readonly holding?: string | undefined;
+  readonly fallbackMinutes?: number | undefined;
+}
+export const AUTOPILOT_ENDED = "Autopilot has already ended. Open the screen again.";
 
 export class TelegramDeskError extends Schema.TaggedError<TelegramDeskError>()(
   "TelegramDeskError",
@@ -116,19 +126,11 @@ export class TelegramDesk extends Context.Service<
       readonly accountKey: string;
       readonly paused: boolean;
     }) => Effect.Effect<void, TelegramDeskError>;
-    /** `until` is an ISO time, or null to end autopilot now. */
-    readonly autopilot: (input: {
-      readonly accountKey: string;
-      readonly until: string | null;
-      readonly paused: boolean;
-      readonly holding: string;
-      readonly fallbackMinutes: number;
-    }) => Effect.Effect<void, TelegramDeskError>;
-    /** Pause or resume autopilot and keep its other settings. */
-    readonly pauseAutopilot: (
-      accountKey: string,
-      paused: boolean,
-    ) => Effect.Effect<void, TelegramDeskError>;
+    /**
+     * `until` is an ISO time, or null to end autopilot now. Without it only `paused` changes, and
+     * an autopilot that has ended stays ended.
+     */
+    readonly autopilot: (input: AutopilotInput) => Effect.Effect<void, TelegramDeskError>;
     readonly disconnect: (accountKey: string) => Effect.Effect<TgSessionEnd, TelegramDeskError>;
     /** One `/tg/wait` round: the only caller of it. */
     readonly pumpOnce: Effect.Effect<void, TelegramDeskError>;
@@ -400,18 +402,30 @@ export const make = Effect.gen(function* () {
   const thenSync = (path: string, body: object) =>
     passThrough(path, body).pipe(Effect.andThen(sync), Effect.asVoid);
 
-  const autopilot = Effect.fn("TelegramDesk.autopilot")(function* (input: {
-    readonly accountKey: string;
-    readonly until: string | null;
-    readonly paused: boolean;
-    readonly holding: string;
-    readonly fallbackMinutes: number;
-  }) {
-    const until = input.until === null ? null : Date.parse(input.until);
+  /** One change at a time: an end between another's read and write would be written over. */
+  const autopilotLock = yield* Semaphore.make(1);
+  const autopilot = Effect.fn("TelegramDesk.autopilot")(function* (input: AutopilotInput) {
+    const { accountKey, paused } = input;
+    const stored = (yield* sync).accounts.find((account) => account.key === accountKey)?.autopilot;
+    if (input.until === undefined && !stored)
+      return yield* fail({ message: "This account has no autopilot." });
+    const ended = !stored?.until || Date.parse(stored.until) <= (yield* now);
+    // A screen starts a new one with `paused` as it is stored, so this one pauses an old one.
+    const stale = paused && input.until !== null && stored?.paused !== true;
+    if (ended && (input.until === undefined || (stored && stale)))
+      return yield* fail({ message: AUTOPILOT_ENDED });
+    const wanted = input.until === undefined ? (stored?.until ?? null) : input.until;
+    const until = wanted === null ? null : Date.parse(wanted);
     if (until !== null && Number.isNaN(until))
       return yield* fail({ message: "That end time is not a date." });
-    yield* thenSync("/tg/autopilot", { ...input, until });
-  });
+    yield* thenSync("/tg/autopilot", {
+      accountKey,
+      paused,
+      until,
+      holding: input.holding ?? stored?.holding ?? "",
+      fallbackMinutes: input.fallbackMinutes ?? stored?.fallbackMinutes ?? 180,
+    });
+  }, autopilotLock.withPermit);
 
   return TelegramDesk.of({
     state,
@@ -447,12 +461,6 @@ export const make = Effect.gen(function* () {
     move,
     pause: Effect.fn("TelegramDesk.pause")((input) => passThrough("/tg/pause", input)),
     autopilot,
-    pauseAutopilot: Effect.fn("TelegramDesk.pauseAutopilot")(function* (accountKey, paused) {
-      const pilot = (yield* sync).accounts.find((account) => account.key === accountKey)?.autopilot;
-      if (pilot === undefined || pilot === null)
-        return yield* fail({ message: "This account has no autopilot." });
-      yield* autopilot({ ...pilot, accountKey, paused });
-    }),
     disconnect: Effect.fn("TelegramDesk.disconnect")((accountKey) =>
       call("/tg/disconnect", { accountKey }, TgSessionEnd).pipe(Effect.tap(() => sync)),
     ),
@@ -481,6 +489,11 @@ export const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(TelegramDesk, make);
 
+const ENDED = {
+  en: "Autopilot has already ended.",
+  uk: "Автопілот уже завершився.",
+  ru: "Автопилот уже завершился.",
+} as const;
 const PAUSED = {
   en: "Autopilot paused. Replies wait for you.",
   uk: "Автопілот на паузі. Відповіді чекають на вас.",
@@ -503,9 +516,15 @@ export const autopilotCards = Layer.effectDiscard(
       prefix: AUTOPILOT_PREFIX,
       tap: (data) => {
         const accountKey = data.slice(AUTOPILOT_PREFIX.length);
-        return desk.pauseAutopilot(accountKey, true).pipe(
-          Effect.andThen(languageOf(accountKey)),
-          Effect.map((language) => PAUSED[language]),
+        return desk.autopilot({ accountKey, paused: true }).pipe(
+          Effect.as(PAUSED),
+          Effect.catchIf(
+            (error) => error.message === AUTOPILOT_ENDED,
+            () => Effect.succeed(ENDED),
+          ),
+          Effect.flatMap((said) =>
+            Effect.map(languageOf(accountKey), (language): string => said[language]),
+          ),
           Effect.catch((error) => Effect.succeed(error.message)),
         );
       },

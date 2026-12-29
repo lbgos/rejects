@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { CardRun, EnvironmentId, ProjectId, RunId, ThreadId } from "./baseSchemas.ts";
+import { CardRun, EndUnknown, EnvironmentId, ProjectId, RunId, ThreadId } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "./auth.ts";
 
@@ -49,6 +49,7 @@ export const BotBridgeRequest = Schema.Struct({
   threadId: Schema.NullOr(ThreadId),
   runId: Schema.NullOr(RunId),
   error: Schema.NullOr(Schema.String),
+  endUnknown: EndUnknown,
 });
 export type BotBridgeRequest = typeof BotBridgeRequest.Type;
 
@@ -95,6 +96,11 @@ export const BOT_BRIDGE_ENDPOINTS = {
       botThreadId: ThreadId,
       environmentId: EnvironmentId,
       access: Schema.NullOr(BotBridgeAccess),
+      /**
+       * The access the screen showed, null for none. When it is no longer true, nothing changes,
+       * except that taking access away always works.
+       */
+      shown: Schema.optional(Schema.NullOr(BotBridgeAccess)),
     }),
     success: Schema.Struct({}),
     scope: AuthOrchestrationOperateScope,

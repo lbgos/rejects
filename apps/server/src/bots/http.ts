@@ -45,6 +45,7 @@ import * as BotDreams from "./BotDreams.ts";
 import * as LinkPreviews from "./LinkPreviews.ts";
 import * as StuckControls from "./StuckControls.ts";
 import { BotSandbox } from "./BotSandbox.ts";
+import * as BotSigns from "./BotSigns.ts";
 import { collectReadiness } from "./readiness.ts";
 import * as ServerConfig from "../config.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -172,6 +173,7 @@ export const layer = Layer.unwrap(
     const push = yield* WebPush.WebPush;
     const bots = yield* Bots.BotService;
     const setup = yield* BotSetup.BotSetup;
+    const signs = yield* BotSigns.BotSigns;
     const botStore = yield* BotStore.BotStore;
     const memory = yield* BotMemoryStore.BotMemoryStore;
     const dreams = yield* BotDreams.BotDreams;
@@ -227,7 +229,7 @@ export const layer = Layer.unwrap(
         ]).pipe(
           Effect.andThen(
             Effect.all({
-              list: botStore.list,
+              list: botStore.list.pipe(Effect.flatMap(signs.describe)),
               runs: dreams.runs.pipe(Effect.orElseSucceed((): ReadonlyArray<BotDreamRun> => [])),
               on: botSwitch.enabled,
               // Left out when unreadable, so no reader takes a failure for "none".

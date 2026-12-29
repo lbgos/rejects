@@ -1,4 +1,4 @@
-import type { OrchestrationV2ConversationMessage, ThreadId } from "@t3tools/contracts";
+import type { OrchestrationV2ConversationMessage, RunId, ThreadId } from "@t3tools/contracts";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   replaceComposerContextReferences,
@@ -57,15 +57,28 @@ export const setDefaultChatLanguage = (language: ChatLanguage) => {
   defaultLanguage = language;
 };
 
-export const chatLanguage = (
-  messages: ReadonlyArray<Message>,
-  fallback: ChatLanguage = defaultLanguage,
-): ChatLanguage => {
-  const typed = messages
+/** What the user wrote or said, newest first. */
+const ownWords = (messages: ReadonlyArray<Message>) =>
+  messages
     .filter((m) => m.role === "user" && m.createdBy === "user" && m.scheduledTaskId === undefined)
     .map((m) => ({ text: typedText(m.text), createdAt: m.createdAt }))
     .filter((m) => LETTER.test(m.text))
     .toSorted((a, b) => DateTime.Order(b.createdAt, a.createdAt));
+
+/**
+ * Whether the newest words are Russian or Ukrainian and nothing here tells which, as in "Какая
+ * погода завтра?". `chatLanguage` then names the one before; a model can tell from the words.
+ */
+export const eitherCyrillic = (messages: ReadonlyArray<Message>) => {
+  const newest = ownWords(messages)[0]?.text ?? "";
+  return CYRILLIC.test(newest) && cyrillicLanguage(newest) === undefined;
+};
+
+export const chatLanguage = (
+  messages: ReadonlyArray<Message>,
+  fallback: ChatLanguage = defaultLanguage,
+): ChatLanguage => {
+  const typed = ownWords(messages);
   if (typed[0] === undefined) return fallback;
   if (!CYRILLIC.test(typed[0].text)) return "en";
   for (const message of typed) {
@@ -75,22 +88,51 @@ export const chatLanguage = (
   return fallback === "uk" ? "uk" : "ru";
 };
 
-export const chatLanguageOf = <E>(
-  threads: {
-    getThreadRecords(
-      threadId: ThreadId,
-      fields: ReadonlyArray<"messages">,
-      filter: {
-        readonly messageRoles: ReadonlyArray<"user">;
-        readonly turnItemTypes: ReadonlyArray<never>;
-      },
-    ): Effect.Effect<{ readonly messages: ReadonlyArray<Message> }, E>;
+/**
+ * The chat's language for what the server writes and for wakes, which see no chat. When all the
+ * user's words fit Russian and Ukrainian, the bot's answer to the newest tells. It never overrules
+ * words that tell: an answer can be a translation or quote a letter.
+ */
+export const chatLanguageOf = Effect.fn("chatLanguageOf")(
+  function* <E>(
+    threads: {
+      getThreadRecords(
+        threadId: ThreadId,
+        fields: ReadonlyArray<"messages">,
+        filter: {
+          readonly messageRoles: ReadonlyArray<"user" | "assistant">;
+          readonly messageRunIds?: ReadonlyArray<RunId>;
+          readonly turnItemTypes: ReadonlyArray<never>;
+        },
+      ): Effect.Effect<
+        {
+          readonly messages: ReadonlyArray<
+            Message & Pick<OrchestrationV2ConversationMessage, "runId">
+          >;
+        },
+        E
+      >;
+    },
+    botThreadId: ThreadId,
+  ) {
+    const { messages } = yield* threads.getThreadRecords(botThreadId, ["messages"], {
+      messageRoles: ["user"],
+      turnItemTypes: [],
+    });
+    const language = chatLanguage(messages);
+    const words = ownWords(messages);
+    if (!eitherCyrillic(messages) || words.some(({ text }) => cyrillicLanguage(text)))
+      return language;
+    const newest = words[0]?.createdAt;
+    const runId = messages.find((m) => m.createdAt === newest)?.runId;
+    if (!runId) return language;
+    const answer = yield* threads.getThreadRecords(botThreadId, ["messages"], {
+      messageRoles: ["assistant"],
+      messageRunIds: [runId],
+      turnItemTypes: [],
+    });
+    const said = answer.messages.filter((m) => m.role === "assistant" && m.runId === runId);
+    return cyrillicLanguage(said.map((m) => m.text).join("\n")) ?? language;
   },
-  botThreadId: ThreadId,
-) =>
-  threads
-    .getThreadRecords(botThreadId, ["messages"], { messageRoles: ["user"], turnItemTypes: [] })
-    .pipe(
-      Effect.map((records) => chatLanguage(records.messages)),
-      Effect.orElseSucceed(() => defaultLanguage),
-    );
+  Effect.orElseSucceed(() => defaultLanguage),
+);

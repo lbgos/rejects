@@ -16,28 +16,33 @@ export const clock = (at: string) =>
     hour12: false,
   });
 
-/** Open, or withdrawn by a stop since the chat's newest run began: it stays until the chat goes on. */
+/**
+ * Open, or since the chat's newest run began withdrawn by a stop or ended in a way nobody knows:
+ * such a card stays until the chat goes on.
+ */
 export const cardShown = (
   card: {
     readonly status: string;
     readonly error: string | null;
     readonly decidedAt: string | null;
+    readonly endUnknown?: boolean;
   },
   since: string | null,
 ) =>
   card.status === "pending" ||
-  (card.error === CARD_WITHDRAWN &&
+  ((card.error === CARD_WITHDRAWN || card.endUnknown === true) &&
     since !== null &&
     card.decidedAt !== null &&
     Date.parse(card.decidedAt) >= Date.parse(since));
 
+const CARD_LINE = "mt-1.5 text-xs text-muted-foreground max-md:text-bot-footnote";
 /** In place of a withdrawn card's buttons. */
 export function CardWithdrawn() {
-  return (
-    <p className="mt-1.5 text-xs text-muted-foreground max-md:text-bot-footnote">
-      {t(CARD_WITHDRAWN)}
-    </p>
-  );
+  return <p className={CARD_LINE}>{t(CARD_WITHDRAWN)}</p>;
+}
+export const END_UNKNOWN = "It is not known whether this happened.";
+export function CardEndUnknown() {
+  return <p className={CARD_LINE}>{t(END_UNKNOWN)}</p>;
 }
 
 export const failed = (error: unknown) =>

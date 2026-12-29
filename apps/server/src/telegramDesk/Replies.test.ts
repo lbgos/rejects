@@ -17,6 +17,7 @@ import Migration094 from "../persistence/Migrations/094_TelegramLearn.ts";
 import Migration095 from "../persistence/Migrations/095_TelegramReplies.ts";
 import Migration096 from "../persistence/Migrations/096_TelegramAutopilot.ts";
 import Migration098 from "../persistence/Migrations/098_TelegramReplyOpenedBy.ts";
+import Migration099 from "../persistence/Migrations/099_TelegramReplyDoubt.ts";
 import type { CardButton } from "../telegram/Telegram.ts";
 import { autopilotDigest, type NewReply, Replies, layer as RepliesLayer } from "./Replies.ts";
 import * as Store from "./TelegramDeskStore.ts";
@@ -100,6 +101,7 @@ const setup = Effect.gen(function* () {
   yield* Migration095;
   yield* Migration096;
   yield* Migration098;
+  yield* Migration099;
   for (const [chatId, kind] of [
     [PARENTS, "group"],
     [OKSANA, "dm"],
@@ -410,12 +412,115 @@ describe("Replies", () => {
       const unconfirmed = yield* replies.decide({ id: other.id, action: "send" });
       assert.strictEqual(unconfirmed.status, "pending");
       assert.match(unconfirmed.error ?? "", /did not confirm/);
-      assert.strictEqual((yield* replies.decide({ id: other.id, action: "send" })).status, "sent");
+      assert.isTrue(unconfirmed.endUnknown);
+      assert.isFalse(answered.endUnknown);
+      assert.deepInclude(yield* replies.decide({ id: other.id, action: "send" }), {
+        status: "sent",
+        endUnknown: false,
+      });
       assert.deepStrictEqual(
         vault.sends.map((sent) => sent.key),
         [group.id, other.id, other.id],
       );
     }));
+
+  test("a send the vault never answered ends unknown after 48 hours, an unsent card does not", () =>
+    Effect.gen(function* () {
+      const { vault, replies } = yield* setup;
+      const at = iso(NOW - 47 * 3_600_000);
+      const group = yield* replies.create(card(PARENTS, { at }));
+      const other = yield* replies.create(card(OKSANA, { at }));
+      assert.notProperty(other, "endUnknown");
+      vault.answers.push("unavailable");
+      yield* replies.decide({ id: group.id, action: "send" });
+      yield* TestClock.adjust("2 hours");
+      yield* replies.tick;
+      const ends = new Map(
+        (yield* replies.list(BOT)).map((reply) => [reply.id, [reply.status, reply.endUnknown]]),
+      );
+      assert.deepStrictEqual(ends.get(group.id), ["failed", true]);
+      assert.deepStrictEqual(ends.get(other.id), ["lapsed", false]);
+    }));
+
+  const nothing = { messageId: null, retryAfter: null, peerFlood: false };
+  const unconfirmed: SendAnswer = { ...nothing, outcome: "unconfirmed" };
+  it.effect.each<{
+    readonly when: string;
+    readonly answers: ReadonlyArray<SendAnswer>;
+    readonly press: ReadonlyArray<"send" | "skip" | "tick">;
+    readonly ends: readonly [string, boolean];
+  }>([
+    {
+      when: "a limit holds the second send",
+      answers: [unconfirmed, { ...nothing, retryAfter: 3600 }],
+      press: ["send", "send"],
+      ends: ["pending", true],
+    },
+    {
+      when: "she skips it after a limit",
+      answers: [unconfirmed, { ...nothing, retryAfter: 3600 }],
+      press: ["send", "send", "skip"],
+      ends: ["skipped", true],
+    },
+    {
+      when: "the second send is refused",
+      answers: [unconfirmed, { refused: "This chat moved." }],
+      press: ["send", "send"],
+      ends: ["failed", true],
+    },
+    {
+      when: "the vault's answer was lost and the retry is refused",
+      answers: ["unavailable", { refused: "This chat moved." }],
+      press: ["send", "tick"],
+      ends: ["failed", true],
+    },
+    {
+      when: "the second send goes out",
+      answers: [unconfirmed],
+      press: ["send", "send"],
+      ends: ["sent", false],
+    },
+    {
+      when: "the only send is refused",
+      answers: [{ refused: "This chat moved." }],
+      press: ["send"],
+      ends: ["failed", false],
+    },
+  ])("a send that may have landed stays in doubt until one is sent: $when", (row) =>
+    Effect.gen(function* () {
+      const { vault, replies } = yield* setup;
+      const { id } = yield* replies.create(card(OKSANA));
+      vault.answers.push(...row.answers);
+      for (const action of row.press)
+        if (action === "tick") {
+          yield* TestClock.adjust("10 minutes");
+          yield* replies.tick;
+        } else yield* replies.decide({ id, action });
+      const reply = (yield* replies.list(BOT))[0];
+      assert.deepStrictEqual<unknown>([reply?.status, reply?.endUnknown], row.ends);
+    }).pipe(Effect.provide(database)),
+  );
+
+  it.effect.each([
+    { when: "the retry is refused", hours: 1 },
+    { when: "the message is too old to answer", hours: 49 },
+  ])("a send the server was stopped in ends unknown when $when", ({ hours }) =>
+    Effect.gen(function* () {
+      const { sql, vault, replies } = yield* setup;
+      const { id } = yield* replies.create(card(OKSANA));
+      yield* sql`
+        UPDATE bot_replies SET status = 'sending', decided_at = ${iso(NOW)} WHERE id = ${id}
+      `;
+      vault.answers.push({ refused: "This chat moved." });
+      yield* TestClock.adjust(`${hours} hours`);
+      yield* replies.tick;
+      const rows = yield* sql<{
+        readonly status: string;
+        readonly doubt: number;
+      }>`SELECT status, may_have_sent AS doubt FROM bot_replies`;
+      assert.deepStrictEqual(rows, [{ status: "failed", doubt: 1 }]);
+    }).pipe(Effect.provide(database)),
+  );
 
   test("an edit after an unconfirmed send that had landed says which words went out", () =>
     Effect.gen(function* () {

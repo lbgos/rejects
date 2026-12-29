@@ -18,7 +18,12 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import {
+  HttpClient,
+  HttpClientError,
+  type HttpClientRequest,
+  HttpClientResponse,
+} from "effect/http";
 
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -48,7 +53,10 @@ const toolkit = Toolkit.make(
 );
 
 /** One `probe` call to a linked peer at a remote address, answered by `http`. */
-const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
+const probeThrough = Effect.fn(function* (
+  http: HttpClient.HttpClient,
+  method: "call" | "write" = "call",
+) {
   const box = descriptorOf("environment-box", "Box");
   const context = yield* Layer.build(
     PeerMcpClient.layer.pipe(
@@ -77,7 +85,7 @@ const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
       ),
     ),
   );
-  return Context.get(context, PeerMcpClient.PeerMcpClient).call({
+  return Context.get(context, PeerMcpClient.PeerMcpClient)[method]({
     environmentId: box.environmentId,
     tool: "probe",
     arguments: {},
@@ -381,5 +389,55 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
     yield* TestClock.adjust(Duration.minutes(1));
     yield* Deferred.succeed(answer, undefined);
     expect(yield* Fiber.join(waiting)).toEqual({ modes: "approval-required/plan" });
+  }),
+);
+
+const transport = (code: string) => (request: HttpClientRequest.HttpClientRequest) =>
+  Effect.fail(
+    new HttpClientError.HttpClientError({
+      reason: new HttpClientError.TransportError({
+        request,
+        cause: Object.assign(new Error(code), { code }),
+      }),
+    }),
+  );
+const answers = (status: number, body: unknown) => (request: HttpClientRequest.HttpClientRequest) =>
+  Effect.succeed(
+    HttpClientResponse.fromWeb(request, new Response(JSON.stringify(body), { status })),
+  );
+it.effect.each([
+  { end: "the connection breaks", answer: transport("ECONNRESET"), lost: true },
+  { end: "the machine is off", answer: transport("ECONNREFUSED"), lost: false },
+  { end: "the machine is asleep", answer: transport("UND_ERR_CONNECT_TIMEOUT"), lost: false },
+  { end: "a proxy answers for it", answer: answers(502, {}), lost: true },
+  { end: "the answer has another shape", answer: answers(200, "?"), lost: true },
+  { end: "the answer has no result", answer: answers(200, {}), lost: true },
+  {
+    end: "the result does not match",
+    answer: answers(200, { result: { content: [{ type: "text", text: "{}" }] } }),
+    lost: true,
+  },
+  { end: "the link was revoked", answer: answers(401, {}), lost: false },
+  {
+    end: "it refuses the call",
+    answer: answers(200, { error: { code: -32602, message: "No such tool." } }),
+    lost: false,
+  },
+])("a write's answer is lost=$lost when $end", ({ answer, lost }) =>
+  Effect.gen(function* () {
+    let requests = 0;
+    const http = HttpClient.make((request) =>
+      // Initialize, its notification, then the call.
+      requests++ < 2
+        ? Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response("", { status: 200, headers: { "mcp-session-id": "session" } }),
+            ),
+          )
+        : answer(request),
+    );
+    const failure = yield* Effect.flip(yield* probeThrough(http, "write"));
+    expect(failure._tag).toBe(lost ? "PeerAnswerLost" : "OrchestratorMcpFailure");
   }),
 );

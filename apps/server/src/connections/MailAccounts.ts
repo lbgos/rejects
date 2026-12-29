@@ -433,6 +433,7 @@ const make = Effect.gen(function* () {
                 ...s,
                 status: approve ? "failed" : "denied",
                 error: approve ? NO_RESULT : null,
+                ...(approve ? { endUnknown: true } : {}),
                 decidedAt,
               });
             }),
@@ -459,7 +460,9 @@ const make = Effect.gen(function* () {
         if (outcome._tag === "Failure") {
           const { message, unknown } = outcome.failure;
           const error = unknown ? `${message} ${MAYBE_SENT}` : message;
-          yield* settle(id, { status: "failed", error }).pipe(Effect.ignore({ log: true }));
+          yield* settle(id, { status: "failed", error, endUnknown: unknown }).pipe(
+            Effect.ignore({ log: true }),
+          );
           yield* continueTask({
             id: `mail:send:${id}`,
             botThreadId: request.botThreadId,
@@ -470,7 +473,9 @@ const make = Effect.gen(function* () {
           });
           return yield* fail(error);
         }
-        yield* settle(id, { status: "sent", error: null }).pipe(Effect.ignore({ log: true }));
+        yield* settle(id, { status: "sent", error: null, endUnknown: false }).pipe(
+          Effect.ignore({ log: true }),
+        );
         yield* continueTask({
           id: `mail:send:${id}`,
           botThreadId: request.botThreadId,
@@ -478,7 +483,7 @@ const make = Effect.gen(function* () {
           title: `Sent to ${recipients(request)}`,
           line: `The user confirmed and the email "${request.subject}" to ${recipients(request)} was sent from ${request.address}.`,
         });
-        return withoutCard({ ...request, status: "sent", decidedAt });
+        return withoutCard({ ...request, status: "sent", endUnknown: false, decidedAt });
       },
       // Held here, not by the request: the send outlives a closed page, and Off must wait for it.
       (decision, _id, approve) => (approve ? botSwitch.hold(decision) : decision),

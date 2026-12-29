@@ -677,6 +677,7 @@ export const RU = {
   Skip: "Пропустить",
   Skipped: "Пропущено",
   "Held by Telegram’s limits until {time}": "Telegram придерживает ответ до {time}",
+  "It is not known whether this happened.": "Неизвестно, произошло ли это.",
   "Withdrawn: you stopped the run that asked for this.":
     "Отозвано: вы остановили запуск, который об этом просил.",
   "Closed: a newer message, your own answer or a move replaced it":

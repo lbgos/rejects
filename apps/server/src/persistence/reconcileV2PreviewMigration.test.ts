@@ -78,6 +78,7 @@ describe("V2 preview upgrade", () => {
         [96, "TelegramAutopilot"],
         [97, "ScheduledTaskByUser"],
         [98, "TelegramReplyOpenedBy"],
+        [99, "TelegramReplyDoubt"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -199,6 +200,7 @@ describe("V2 preview upgrade", () => {
         [96, "TelegramAutopilot"],
         [97, "ScheduledTaskByUser"],
         [98, "TelegramReplyOpenedBy"],
+        [99, "TelegramReplyDoubt"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

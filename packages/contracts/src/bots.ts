@@ -472,6 +472,8 @@ export const BotSummary = Schema.Struct({
   stopped: Schema.Boolean,
   resumesAt: Schema.NullOr(Schema.String),
   main: Schema.optional(Schema.Boolean),
+  /** One short line on a run of the owner's that has shown nothing for a while. */
+  doing: Schema.optional(Schema.String),
   /** Its switched-on schedules that still have a run ahead, webhooks included. */
   schedules: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 10_000 }))),
   /** Set while the bots switch is off. */

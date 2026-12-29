@@ -678,6 +678,7 @@ export const UK = {
   Skip: "Пропустити",
   Skipped: "Пропущено",
   "Held by Telegram’s limits until {time}": "Telegram притримує відповідь до {time}",
+  "It is not known whether this happened.": "Невідомо, чи це сталося.",
   "Withdrawn: you stopped the run that asked for this.":
     "Відкликано: ви зупинили запуск, який про це просив.",
   "Closed: a newer message, your own answer or a move replaced it":

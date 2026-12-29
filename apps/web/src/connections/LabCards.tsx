@@ -12,7 +12,7 @@ import { Button } from "../components/ui/button";
 import { useMediaQuery } from "../hooks/useMediaQuery";
 import { t } from "../i18n";
 import { usePreparedConnection } from "../state/session";
-import { cardShown, CardWithdrawn, failed } from "./rows";
+import { CardEndUnknown, cardShown, CardWithdrawn, failed } from "./rows";
 
 /**
  * Changes the bot proposed for a lab host, at the end of its chat: the host, the bot's one line
@@ -83,6 +83,7 @@ export function LabChangeCards({
             <pre className="mt-2 max-h-64 overflow-y-auto font-mono text-xs whitespace-pre-wrap wrap-anywhere">
               {request.script}
             </pre>
+            {request.endUnknown ? <CardEndUnknown /> : null}
             {request.status === "pending" ? (
               <div className="mt-3.5 flex gap-2 md:mt-2.5">
                 <Button
@@ -103,7 +104,7 @@ export function LabChangeCards({
                   {t("Don’t run")}
                 </Button>
               </div>
-            ) : (
+            ) : request.endUnknown ? null : (
               <CardWithdrawn />
             )}
           </div>
